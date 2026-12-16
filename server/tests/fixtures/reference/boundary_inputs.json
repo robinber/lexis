@@ -1,0 +1,48 @@
+{
+  "negative": [
+    "Je contacte Mme. Martin en premier.","Je conseille Mlle. Dupont pour ce poste.",
+    "Le docteur consulte le Prof. Martin dès demain.",
+    "Je prépare du papier, des crayons, etc. Notre réunion est demain.",
+    "Elle dit « Première phrase. Seconde phrase. »","Il a dit « Attends ici. Nous reviendrons demain.",
+    "Il faut citer “Notre projet. Notre mission.”"
+  ],
+  "samples": [
+    {
+      "left": "Le dernier courrier est arrivé ce matin. La mairie nous confirme que le marché restera ouvert pendant les travaux. Les commerçants pourront installer leurs étals dans la rue voisine.",
+      "right": "des samedis. La circulation sera limitée pendant toute la matinée."
+    },
+    {
+      "left": "Je viens de télécharger la version 5.2 du logiciel. Les tests de l'API REST se terminent sans erreur. Peux-tu ouvrir le projet sur JET pour relire ?",
+      "right": "les dernières modifications, le bilan doit être disponible avant dimanche."
+    },
+    {
+      "left": "Notre train vient de quitter la gare de Lyon. Nous avons réservé une table près du lac pour ce soir. Avant de partir, appelle ta sœur pour lui donner l'adresse du restaurant.",
+      "right": "Elle a prévu de nous rejoindre directement sur place."
+    },
+    {
+      "left": "Je voulais vérifier avec toi si la dernière version de notre outil de dictée permet de relire une phrase particulièrement longue sans attendre que toute la transcription soit terminée.",
+      "right": "Avant de commencer à corriger les fautes de français et de ponctuation.",
+      "repair": {
+        "cut": 144000,
+        "end": 211487,
+        "reason": "limit",
+        "raw": "Je voulais vérifier avec toi si la dernière version de notre outil de dictée permet de relire une phrase particulièrement longue sans attendre que toute la transcription soit terminée. Avant de commencer à corriger les fautes de français et de ponctuation."
+      }
+    },
+    {
+      "left": "Après avoir comparé les deux versions de cette application, je me dis que...",
+      "right": "Nous pourrions encore améliorer la dictée.",
+      "repair": {
+        "cut": 76160,
+        "end": 113355,
+        "reason": "pause",
+        "raw": "Après avoir comparé les deux versions de cette application, je me dis que... Nous pourrions encore améliorer la dictée."
+      }
+    },
+    {"left":"La première partie de la présentation est maintenant terminée.","right":"La deuxième partie commence demain."},
+    {
+      "left": "Je propose de réunir toute notre équipe pour préparer la livraison jeudi matin.",
+      "right": "Enfin non, ce sera vendredi matin à 10h."
+    }
+  ]
+}

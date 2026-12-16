@@ -1,0 +1,67 @@
+{
+  "reference": "25a4a179afa36454c8a17537792da22754fa657c",
+  "input_sha256": "b749b271e52b81fca4b8dc75805baa7b46b42934c6bcc6488197b95476bc7445",
+  "response": {
+    "budgets": [[1,64],[1,64],[1,64],[1,64],[3,64],[100,232],[1000,1024]],
+    "word_bounds": [true,false,true,true,true,true,true,true,false,true],
+    "validate": [
+      ["Keep 42.","ok",false],["Keep 42","protected_value",false],["͸/doc","protected_value",false],
+      ["Keep 42","invalid",false],["Keep 42","invalid",false],["Keep 42","incomplete",true],
+      ["Keep 42","incomplete",false]
+    ],
+    "round_tenths_bits": [
+      0,9223372036854775808,9223372036854775808,4591870180066957722,4591870180066957722,4591870180066957722,
+      4596373779694328218,4599075939470750515,4602678819172646912,4603579539098121011,4604480259023595110,
+      4605380978949069210,4605380978949069210,4606281698874543309,4623282787467866931,4653144203864309760,
+      13815242216921733530,13815242216921733530,0,9223372036854775808,4831355200913801217
+    ],
+    "trace_enabled": [
+      false,false,true,true,false,false,true,true,true,false,false,false,false,false,true,false,false,false,false,true,
+      true,false,false
+    ],
+    "segment_trace": null,
+    "trace_events": [
+      {"lexis_trace":"open","dictionary_size":3},{"lexis_trace":"preview","elapsed_ms":250.4},
+      {
+        "lexis_trace": "segment",
+        "start_ms": 0,
+        "end_ms": 77,
+        "reason": "pause",
+        "status": "retried_empty",
+        "decode_ms": 12.5,
+        "verified_tokens": 3,
+        "characters": 25,
+        "dictionary_hits": 2,
+        "new_hits": 1,
+        "broken_join": false
+      },
+      {
+        "lexis_trace": "segment",
+        "start_ms": 77,
+        "end_ms": 154,
+        "reason": "release",
+        "status": "normal",
+        "decode_ms": 0,
+        "verified_tokens": 0,
+        "characters": 15,
+        "dictionary_hits": 0,
+        "new_hits": null,
+        "broken_join": true
+      },
+      {
+        "lexis_trace": "correction",
+        "early": false,
+        "cause": "output_budget",
+        "elapsed_ms": 45.6,
+        "input_tokens": 10,
+        "prompt_tokens": 120,
+        "budget": 64,
+        "output_tokens": 64,
+        "usage_reported": true
+      },
+      {"lexis_trace":"decode","backend":"graph","verified_tokens":3},
+      {"lexis_trace":"end","review":false,"status":"ok","correction_ms":45.6,"retries":1,"early_jobs":0},
+      {"lexis_trace":"cancel"}
+    ]
+  }
+}

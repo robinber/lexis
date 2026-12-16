@@ -1,0 +1,256 @@
+//! Single-session Lexis dictation client. Only the validated transcript goes to
+//! stdout by default. JSON mode emits events with English status codes and local timings.
+
+mod preview;
+mod session;
+
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, ensure};
+use clap::{ArgGroup, Parser};
+use preview::PreviewDisplay;
+use serde_json::{Value, json};
+
+const MAX_SAMPLES: u32 = 30 * 60 * 16_000;
+const MAX_OPEN: usize = 64 * 1024;
+
+#[derive(Parser)]
+#[command(version, about = "Dictate on macOS or replay a WAV file in real time")]
+#[command(group(ArgGroup::new("source").required(true).args(["wav", "mic"])))]
+struct Args {
+    /// Replay up to 30 minutes of mono 16 kHz PCM16 audio.
+    #[arg(long)]
+    wav: Option<PathBuf>,
+    /// Capture the Mac microphone with FFmpeg. Press Ctrl+C to finish.
+    #[arg(long)]
+    mic: bool,
+    /// AVFoundation microphone index. Defaults to the system microphone.
+    #[arg(long, requires = "mic")]
+    device: Option<u16>,
+    /// Lexis server URL. Use an SSH tunnel for a remote server.
+    #[arg(long, default_value = "ws://127.0.0.1:8765/v1/dictation")]
+    url: String,
+    #[arg(long, default_value = "codex", value_parser = ["codex", "terminal", "conversation"])]
+    profile: String,
+    #[arg(long, default_value = "clean", value_parser = ["clean", "verbatim"])]
+    mode: String,
+    /// Ask Qwen to proofread the final transcript.
+    #[arg(long)]
+    correction: bool,
+    /// Request previews every 20 to 65535 ms after the first preview at 240 ms.
+    #[arg(long, default_value_t = 480, value_parser = clap::value_parser!(u16).range(20..))]
+    preview_ms: u16,
+    /// Render terminal previews immediately or defer one unconfirmed trailing word.
+    #[arg(long, value_enum, default_value_t = PreviewDisplay::Replace)]
+    preview_display: PreviewDisplay,
+    /// Read a UTF-8 dictionary with one term per line.
+    #[arg(long)]
+    dictionary: Option<PathBuf>,
+    /// Add a dictionary term. Repeat for each term.
+    #[arg(long, allow_hyphen_values = true)]
+    term: Vec<String>,
+    /// Write one JSON event per line.
+    #[arg(long)]
+    json: bool,
+}
+
+impl Args {
+    fn request(&self) -> Result<Value> {
+        let file_terms = if let Some(path) = &self.dictionary {
+            let mut bytes = Vec::new();
+            File::open(path)
+                .with_context(|| format!("could not open dictionary {path:?}"))?
+                .take(MAX_OPEN as u64 + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("could not read dictionary {path:?}"))?;
+            ensure!(bytes.len() <= MAX_OPEN, "dictionary exceeds 64 KiB");
+            String::from_utf8(bytes)
+                .with_context(|| format!("could not read UTF-8 dictionary {path:?}"))?
+        } else {
+            String::new()
+        };
+        let terms: Vec<_> = file_terms
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .chain(self.term.iter().map(|s| s.trim()))
+            .collect();
+        ensure!(
+            terms.len() <= 512,
+            "each dictation supports up to 512 terms"
+        );
+        for term in &terms {
+            ensure!(
+                !term.is_empty() && term.len() <= 256 && !term.contains(char::is_control),
+                "each term must contain 1 to 256 bytes and no control characters"
+            );
+        }
+        let request = json!({
+            "op": "open", "id": format!("cli-{}", std::process::id()),
+            "profile": self.profile, "mode": self.mode, "correction": self.correction,
+            "dictionary": terms, "first_preview_ms": 240, "preview_ms": self.preview_ms,
+        });
+        ensure!(
+            request.to_string().len() <= MAX_OPEN,
+            "session request exceeds 64 KiB"
+        );
+        Ok(request)
+    }
+}
+
+fn wav_pcm_capacity(duration: u32, file_len: usize) -> usize {
+    usize::try_from(duration)
+        .ok()
+        .and_then(|samples| samples.checked_mul(2))
+        .unwrap_or(usize::MAX)
+        .min(file_len)
+}
+
+fn read_wav(path: &Path) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    let mut wav = hound::WavReader::new(BufReader::new(file))?;
+    let spec = wav.spec();
+    ensure!(
+        spec.channels == 1
+            && spec.sample_rate == 16_000
+            && spec.bits_per_sample == 16
+            && spec.sample_format == hound::SampleFormat::Int,
+        "expected mono 16 kHz PCM16 audio"
+    );
+    ensure!(
+        (1..=MAX_SAMPLES).contains(&wav.duration()),
+        "WAV file is empty or longer than 30 minutes"
+    );
+    let mut pcm = Vec::with_capacity(wav_pcm_capacity(wav.duration(), file_len));
+    for sample in wav.samples::<i16>() {
+        pcm.extend(sample?.to_le_bytes());
+    }
+    Ok(pcm)
+}
+
+fn start(args: Args) -> Result<()> {
+    let request = args.request()?;
+    let wav = args
+        .wav
+        .as_deref()
+        .map(|path| read_wav(path).with_context(|| format!("could not read WAV file {path:?}")))
+        .transpose()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(session::dictate(&args, &request, wav.as_deref()));
+    // Avoid blocking exit on a cancelled `tokio::io::stdout()` write to a stalled pipe.
+    runtime.shutdown_background();
+    result
+}
+
+/// Run the CLI. Invalid arguments exit with 2, runtime failures with 1.
+pub fn run() -> ExitCode {
+    match start(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.downcast_ref::<session::StdoutBrokenPipe>().is_some() => {
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            // Best-effort diagnostic output; never panic when stderr is a closed pipe.
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "Lexis — {error:#}");
+            let _ = stderr.flush();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        // Relaxed is sufficient because this counter only generates unique file names.
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "lexis-cli-unit-{}-{label}-{id}",
+            std::process::id()
+        ))
+    }
+
+    fn wav_header_claiming(samples: u32) -> [u8; 44] {
+        let data_bytes = samples * 2;
+        let riff_size = data_bytes + 36;
+        let mut header = [0_u8; 44];
+        header[0..4].copy_from_slice(b"RIFF");
+        header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        header[8..12].copy_from_slice(b"WAVE");
+        header[12..16].copy_from_slice(b"fmt ");
+        header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+        header[20..22].copy_from_slice(&1_u16.to_le_bytes()); // PCM
+        header[22..24].copy_from_slice(&1_u16.to_le_bytes()); // mono
+        header[24..28].copy_from_slice(&16_000_u32.to_le_bytes()); // 16 kHz
+        header[28..32].copy_from_slice(&32_000_u32.to_le_bytes()); // byte rate
+        header[32..34].copy_from_slice(&2_u16.to_le_bytes()); // block align
+        header[34..36].copy_from_slice(&16_u16.to_le_bytes()); // 16 bits
+        header[36..40].copy_from_slice(b"data");
+        header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+        header
+    }
+
+    #[test]
+    fn wav_pcm_capacity_bounds_header_duration_by_file_length() {
+        assert_eq!(wav_pcm_capacity(MAX_SAMPLES, 44), 44);
+        assert_eq!(wav_pcm_capacity(u32::MAX, 44), 44);
+        assert_eq!(wav_pcm_capacity(100, 1024), 200);
+        assert_eq!(wav_pcm_capacity(100, 0), 0);
+    }
+
+    #[test]
+    fn read_wav_rejects_truncated_44_byte_wav_claiming_max_samples() -> Result<()> {
+        let path = unique_temp_path("truncated-wav");
+        fs::write(&path, wav_header_claiming(MAX_SAMPLES))?;
+        let result = read_wav(&path);
+        fs::remove_file(&path)?;
+        assert!(result.is_err(), "truncated WAV must fail to read samples");
+        Ok(())
+    }
+
+    #[test]
+    fn request_reports_size_limit_when_utf8_char_straddles_64_kib_boundary() -> Result<()> {
+        let path = unique_temp_path("utf8-split-dict");
+        // Byte 65_536 is the leading byte of 'é' (0xC3) and byte 65_537 is 0xA9, so
+        // reading 65_537 bytes splits the multi-byte character.
+        let mut content = vec![b'\n'; MAX_OPEN];
+        content.extend_from_slice("é".as_bytes());
+        assert_eq!(content.len(), MAX_OPEN + 2);
+        fs::write(&path, &content)?;
+        let args = Args::parse_from(["lexis-cli", "--mic", "--dictionary", path.to_str().unwrap()]);
+        let err = args.request().unwrap_err();
+        fs::remove_file(&path)?;
+        assert!(
+            err.to_string().contains("dictionary exceeds 64 KiB"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn request_rejects_invalid_utf8_within_64_kib_dictionary() -> Result<()> {
+        let path = unique_temp_path("invalid-utf8-dict");
+        fs::write(&path, [0xff_u8, 0xfe, b'\n'])?;
+        let args = Args::parse_from(["lexis-cli", "--mic", "--dictionary", path.to_str().unwrap()]);
+        let err = args.request().unwrap_err();
+        fs::remove_file(&path)?;
+        assert!(
+            err.to_string().contains("could not read UTF-8 dictionary"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+}

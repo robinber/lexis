@@ -1,0 +1,336 @@
+# Dictate from a Mac
+
+[Home](../README.md) · [Native engine](../engine/README.md)
+
+## Try dictation
+
+These commands use the container created by
+[`docker/start.sh`](#build-and-start-the-server) through the
+[Mac launcher](#set-up-the-mac).
+
+```bash
+./scripts/lexis --mic --profile terminal --dictionary examples/terminal.txt
+./scripts/lexis --mic --profile conversation --correction
+./scripts/lexis --wav /path/to/dictation.wav --term Tailscale --term /doc --json
+```
+
+The first two commands use the Mac microphone through FFmpeg and AVFoundation. Wait for “Microphone active.” Speak, then press **Ctrl+C** to finish. The terminal shows previews. Once the client validates the full transcript, it prints it to standard output. The third command replays a 16 kHz mono PCM16 WAV file in real time.
+
+You can also open [Dictate with Lexis.command](../scripts/Dictate%20with%20Lexis.command) from Finder. It uses the `codex` profile and the small example dictionary and displays the transcript in the terminal. To select a microphone by index, add `--device 0` to a microphone command. To list devices, run `ffmpeg -f avfoundation -list_devices true -i ""`.
+
+### Dictionaries and options
+
+Use a UTF-8 dictionary file with one written form per line. Each `--term` adds one entry. You can switch dictionaries or use an empty list for the next session without reloading the model. Keep personal dictionaries in `.local/`. Even when the server accepts the list, the decoder may retry without it. The segment status then reads `retried_empty`.
+
+Dictionary entries are spelling hints. Qwen may change them during proofreading, including words such as `high`. Lexis checks the spelling and order of numeric literals and slash commands in each proofread block. Numeric literals include attached signs and exponents, as in `−12,5` and `1e-3`. A hyphen in `tool-2` or `1-3` is a separator. The check also protects compound commands such as `/agent:explain` and version tags such as `v1.2.3-beta.1`. A space-delimited slash command inside a sentence allows early proofreading. A path or quoted command keeps the split provisional.
+
+Include the full spelling of each command, such as `/doc` or `/inspect`. Test both the command and an ordinary phrase to catch accidental slashes. In one pilot dictation, the speaker asks someone to send the documentation. Lexis should leave out the slash.
+
+| Option | Effect |
+|---|---|
+| `--profile codex` | Selects the default profile. The other profiles are `terminal` and `conversation`. |
+| `--mode clean` | Selects the default transcription mode. Use `verbatim` to retain more features of spoken language. |
+| `--correction` | Requests proofreading. The server must have Qwen loaded. In clean mode, the worker starts proofreading completed sentences during speech. |
+| `--preview-ms 960` | Requests an update every 960 ms of audio after the first request at 240 ms. The default interval is 480 ms. Accepted values range from 20 to 65,535 ms. |
+| `--preview-display defer-one` | Hides an unconfirmed trailing word in terminal previews until the next preview agrees or the segment commits, while showing a single-word preview immediately. The default is `replace`. JSON events and the final transcript stay unchanged. |
+| `--json` | Prints one JSON event per line, including local timings. Events can contain dictated text. |
+
+If a segment still cannot be decoded, the command fails. In text mode, the client withholds partial transcripts from standard output. In JSON mode, events remain available for diagnosis. The client exits with code 1 for a session error and 2 for invalid command-line syntax.
+
+## Use Bloop
+
+[Bloop](https://github.com/robinber/bloop) is a macOS menu bar dictation app. **Use its Lexis test build only.** The example launchers use [the local `lexis-health` binary](#set-up-the-mac) to reject workers that do not report French. Rebuild the client after updating the checkout. The Bloop branch `feat/core-dictation` supports `BLOOP_CORE_PORT`. Older versions can ignore this variable and send audio to their usual provider.
+
+On a configured Mac, quit Bloop from the menu bar and open [Bloop with Lexis.command](../examples/bloop/Bloop%20with%20Lexis.command). Check that the menu shows **Core** (the previous working name used by this Bloop branch). Hold **Right Command** to dictate. Bloop handles microphone capture and text insertion. The launcher refuses to start a second copy. To switch back, quit the test build and open the installed version of Bloop.
+
+The test provider uses French, the `codex` profile, `clean` mode, and the written forms from the current Bloop dictionary. The default launcher disables proofreading. To request local Qwen proofreading, use [Bloop with Lexis Proofreading.command](../examples/bloop/Bloop%20with%20Lexis%20Proofreading.command) with a compatible build. Check that the menu says **Core · French · Proofreading**. Both launchers bypass Mistral. A Lexis error interrupts dictation. The test build shares Bloop’s configuration files and macOS identity. Keep settings unchanged during a comparison.
+
+On a new Mac, build the test branch in its own directory and sign the application bundle. From the Lexis repository root, point `.local/bloop-core` to the executable inside that bundle.
+
+```bash
+mkdir -p .local
+ln -s /path/to/Bloop.app/Contents/MacOS/Bloop .local/bloop-core
+ln -s /path/to/correction-enabled/Bloop.app/Contents/MacOS/Bloop .local/bloop-proofread
+```
+
+## Set up Docker on the Spark
+
+### Writing resources
+
+French (`fr`) is the only language shipped and supported today. Each worker
+uses one language for its entire lifetime. Use `--language CODE`
+on the server or `LEXIS_LANGUAGE=CODE` in Docker. A code is a lower-case
+Cohere language token, not a writing profile. The native tokenizer checks
+that the selected model contains the marker. `unklang` requests the model's
+unknown-language mode. It cannot select a writing pack automatically.
+
+A built-in pack is selected by an exact code match. To supply your own,
+copy [the French JSON](../resources/languages/fr.json) outside the checkout
+and edit the copy. Pass its absolute file path with `--language-pack` or
+`LEXIS_LANGUAGE_PACK`. Docker requires a readable regular file with a
+`.json` extension and mounts it read-only. The server reads it once before
+loading either model. Recreate the container to change the language or the
+mounted path.
+A supplied pack must match the configured language and overrides the built-in
+pack. Missing, mismatched and malformed overrides stop startup. The server
+never falls back to another language.
+
+```bash
+LEXIS_MODEL=/models/cohere-decoder-bf16.gguf \
+LEXIS_MMPROJ=/models/cohere-mmproj-bf16.gguf \
+LEXIS_LANGUAGE=fr \
+LEXIS_LANGUAGE_PACK=/models/writing/fr.json \
+bash docker/start.sh
+```
+
+All fields are required. The UTF-8 JSON object may be at most 64 KiB.
+Duplicate and unknown keys are rejected.
+
+| Field | Contract |
+|---|---|
+| `version` | Integer 1 |
+| `code` | Two or three lowercase ASCII letters matching the speech language. The control marker `pnc` is reserved. |
+| `profile_prefix` | Cohere context template, up to 256 bytes with exactly one `{profile}` placeholder. A single terminal LF is allowed. Preserve the exact format used to train a LoRA. |
+| `warmup` | Short proofreading example, up to 512 bytes |
+| `correction_prompt` | Qwen system instruction, up to 8,192 bytes. Treat transcript text as data and preserve language, meaning and protected values. |
+| `correction_fields` | Three distinct, nonempty JSON key names for `profile`, `dictionary` and `transcript`, up to 64 bytes each with no surrounding whitespace |
+| `abbreviations` | Up to 256 alphabetic forms without periods, up to 64 bytes each and unique after Unicode case folding |
+| `join` | `space` adds a single space between audio segments. `compact` concatenates them directly. |
+| `progressive` | Boolean. Start with `false` for final-only proofreading. Enable early work only after checking sentence boundaries on representative text. |
+
+Use trusted resources and keep personal vocabulary in separate profiles.
+The spoken language, the adapter's learned context and the proofreader's
+instructions serve different purposes. Lexis never translates a LoRA
+prefix or chooses an adapter based on the pack. New languages require a
+compatible speech model and evaluation of both raw and corrected output.
+A successful warmup alone checks configuration and model availability.
+
+A successful `/health` includes the speech `language` and a `language_pack`
+object with `code`, `version` and `source` (`builtin` or `external`). The pack
+field is null for neutral transcription. Neither prompts, file paths nor
+personal vocabulary are included. This does not change the v1 WebSocket
+request or its events.
+
+### Build and start the server
+
+The [Dockerfile](../docker/Dockerfile) builds the Rust server in release mode
+with CUDA 13.0.1 and GPU architecture 121 for GB10. It pins the image digests,
+Ubuntu build package snapshot, llama.cpp revision and Cargo lockfile.
+The image carries only the three CUDA libraries the server links against.
+The driver comes from the NVIDIA container runtime.
+
+On the Spark, use absolute, readable paths. Only the decoder and matching
+audio encoder are required. The adapter, proofreading model and profiles are optional.
+For base-model transcription with proofreading, set `LEXIS_QWEN` and leave
+`LEXIS_ADAPTER` unset. Expect `"qwen":true` and `"adapter_sha256":null` in
+`/health`. The client still chooses `--correction` per dictation.
+
+For a base Cohere checkpoint, use the converter in
+[llama.cpp at the pinned revision](https://github.com/ggml-org/llama.cpp/tree/6790357d4f99d81e3ead72b4e7f64e33467d6066).
+Run these offline preparation commands from its checkout with the converter's
+Python dependencies installed. Set `CHECKPOINT` to the checkpoint directory
+and `OUTPUT` to a new directory outside the repository.
+
+```bash
+mkdir "$OUTPUT"
+python3 convert_hf_to_gguf.py "$CHECKPOINT" --outtype bf16 --outfile "$OUTPUT/cohere-decoder-bf16.gguf"
+python3 convert_hf_to_gguf.py "$CHECKPOINT" --mmproj --outtype bf16 --outfile "$OUTPUT/cohere-mmproj-bf16.gguf"
+```
+
+The optional prior adapter has a separate, private training and export workflow.
+The runtime accepts the resulting GGUF directly. Build the image from the
+Lexis checkout and adjust the example paths to the prepared files.
+
+```bash
+docker build --target native -t lexis:native -f docker/Dockerfile .
+unset LEXIS_ADAPTER
+LEXIS_MODEL=/models/cohere-decoder-bf16.gguf \
+LEXIS_MMPROJ=/models/cohere-mmproj-bf16.gguf \
+LEXIS_QWEN=/models/Qwen3.5-4B-Q4_K_M.gguf \
+LEXIS_PROFILES="$PWD/examples/profiles.json" \
+bash docker/start.sh
+```
+
+To load a LoRA at startup, replace `unset LEXIS_ADAPTER` with
+`export LEXIS_ADAPTER=/models/prior-adapter.gguf`.
+
+`LEXIS_MODEL` and `LEXIS_MMPROJ` are required for the decoder and audio encoder. Use `LEXIS_LANGUAGE` to select
+a supported Cohere language token (default `fr`). Use a [matching writing pack](#writing-resources) or unset `LEXIS_QWEN` when none is available. Keep personal profiles
+outside Git. To select
+another local image, set `LEXIS_SERVICE_IMAGE`. Configure a different build
+parallelism with `--build-arg BUILD_JOBS=6` or GPU architecture with
+`--build-arg LLAMA_CUDA_ARCH=...`. Only GB10 has been tested here.
+
+`docker/start.sh` names the container `lexis-server` and publishes
+it on `127.0.0.1:8765`. Set `LEXIS_CONTAINER` and `LEXIS_PORT` to change them.
+The root filesystem and model mounts are read-only. Run as the unprivileged
+host user who can read the files. A temporary filesystem is mounted at
+`/tmp`. The native server owns Cohere and optional Qwen in one process.
+See [health and cancellation](#run-the-native-server) for details.
+
+On the Mac, use the SSH alias and build steps in [Mac setup](#set-up-the-mac).
+Use these commands to manage this container.
+
+```bash
+./scripts/lexis start
+./scripts/lexis status
+./scripts/lexis --wav /path/to/dictation.wav --json --correction
+./scripts/lexis stop
+```
+
+Omit `--correction` without Qwen. Do not tag a trial image with the name of
+your rollback image.
+
+## Streaming behavior and worker options
+
+In `clean` mode, the worker enables these behaviors by default, chosen from pause, preview and progressive proofreading tests kept in the private research archive:
+
+- **440 ms pause commits** (240 ms in `verbatim`; release still closes the segment immediately, with the nine-second limit unchanged).
+- **Verified previews**, rechecking the active draft against the latest audio before decoding from the first mismatch.
+- **Progressive proofreading with lookahead** when Qwen is loaded and `--correction` is enabled, starting edits on completed sentences while speech continues.
+
+Export these optional settings on the GPU host before creating a container with `docker/start.sh`:
+
+| Variable | Effect |
+|---|---|
+| `LEXIS_PROFILES=/absolute/path/to/profiles.json` | Mount optional spelling hints read-only. See the [example file](../examples/profiles.json). Use a dedicated worker for a personal profile. All clients on that worker share its configured hints. |
+| `LEXIS_TRACE_UNTIL` | Unix timestamp in seconds. Worker metrics go to standard error while the deadline is in the next 24 hours. An absent, invalid or expired value disables them. Restarting a container keeps the same deadline. |
+
+Queued audio takes priority over previews. Pause and duration cuts restart the preview interval at the cut. The CLI requests the first 240 ms preview only once per dictation. Later previews normally follow every 480 ms of audio.
+
+Quiet frames count toward the preview interval. A preview during a pause can confirm a sentence for early proofreading. If a segment ends when a preview is due, the commit takes priority. Release processes the complete segment, including any partial frame.
+
+These intervals describe audio positions. Actual display times depend on transport and decoding. When the decoder takes longer than the interval, pending work can delay the final transcript and even the reading of a cancellation request. Avoid short intervals on a shared worker.
+
+An audio cut can occur in the middle of a sentence. ICU4X proposes sentence boundaries. Progressive proofreading checks both sides before scheduling an edit. The writing pack controls the separator between audio segments and whether early proofreading runs. A split within a segment preserves the exact separator from the committed text, including an empty separator. It keeps ambiguous endings such as abbreviations, dotted numbers and quoted text together. The edit stays provisional until the next committed segment confirms the break. If the continuation contradicts the preview, Lexis drops the edit and any dependent draft, then proofreads the combined text. Audio offsets and the raw transcript stay unchanged.
+
+Lookahead gives committed text priority and runs one Qwen job at a time. If a different opening sentence passes the same two-preview check, Lexis can replace a finished attempt once per segment. At commit, the opening must match exactly, including punctuation, and the next sentence must still be visible. Otherwise Lexis discards the attempt and proofreads the full committed text as usual. When the committed text invalidates an active draft, Lexis asks Qwen to stop that job at the next token boundary. It waits for the current model call to exit before starting another. The corrected block shares the original deadline. A GPU operation already in progress can still delay release. A timeout, unavailable backend or invalid output restores the full raw transcript. Cancellation discards the result.
+
+Lexis compares the exact spelling and order of recognized numbers, versions and slash commands. This includes Arabic decimal and grouping separators and combining marks in commands. A command adjacent to ideographic text can still be protected. Ordinary prose outside the protected span remains editable. These checks do not repair a value misheard during speech recognition.
+
+When Qwen changes a protected value, Lexis keeps that confirmed block verbatim. It retains independent edits only if the original blocks reconstruct the raw transcript exactly and the assembled result passes the literal check. A mixed result uses `ok` when it contains a valid edit. If the check fails or no edit survives the rejection, the client receives raw text with `protected_value`. The progressive `final` event and `end` trace count blocks kept verbatim for this reason in `protected_fallback_blocks`.
+
+The progressive `final` event counts all background jobs in `early_jobs`. It reports speculative attempts in `prefix_attempts` and those used in the final correction in `prefix_reused`. The difference is `prefix_rejected`, which includes superseded attempts and all attempts on fallback.
+
+For example, set `export LEXIS_TRACE_UNTIL=$(($(date +%s) + 3600))` for one hour. Inspect with `docker logs lexis-server 2>&1 | grep lexis_trace`, substituting your container name. Events contain segment offsets, boundary reason, decode duration, token and dictionary match counts and review flags. They omit audio, text, terms and client identifiers. A match counts a spelling present in the output. A new match since the previous preview can be correct or incorrect. A suspected broken join means a stop followed by lowercase text in the next segment. These signals need manual validation. Expiration stops collection. Docker keeps earlier records according to its log retention settings.
+
+Each `correction` trace describes one Qwen attempt. It records whether the call ran in the background (`early`), its elapsed time, an estimated input size, prompt and output counts, and the output budget. When `usage_reported` is false, `output_tokens` counts nonempty content chunks as an estimate. The maximum of 1,024 generated tokens applies to each call. The `cause` field separates confirmed output exhaustion (`output_budget`), another or unconfirmed length stop (`length`), the shared release deadline (`deadline`), insufficient context (`context_too_long`) and rejected edits to numbers or slash commands (`protected_value`). A superseded draft can still lead to a successful final result. The `end` trace reports the final `status` and counts successful empty-dictionary retries in `retries`.
+
+In clean mode, a nonempty client dictionary can receive additional spellings from the selected profile. Lexis keeps the requested entries in order and appends missing forms case-insensitively. It skips additions that exceed the entry limit or the decoder budget. An empty dictionary stays empty. The `opened` response reports the original `dictionary_size` and a separate `profile_terms_added`. An empty-dictionary retry drops both lists. Leave profiles unset for baseline comparisons.
+
+## Set up the Mac
+
+Use Rust 1.100, FFmpeg and an SSH alias for the Spark that works without an interactive prompt. Run these commands from the Lexis repository root and replace `spark` with that alias. The launcher validates the health response with the local `lexis-health` binary. It keeps the tunnel open and the models loaded between calls.
+
+```bash
+mkdir -p .local
+printf '%s\n' spark > .local/host
+cargo build --release --locked -p lexis-cli -j 3
+./scripts/lexis start
+./scripts/lexis status
+```
+
+The launcher manages the `lexis-server` container on port 8765 by default. It checks that Docker publishes container port 8765 only on the selected loopback address and reserves the local port before starting a stopped container. A cold start can take more than a minute. If startup fails, the launcher closes any tunnel it just opened. Check the container on the Spark if it started but failed the health check.
+
+Run `./scripts/lexis stop` between dictations to free GPU resources. The launcher requires a matching tunnel and a ready, idle worker. It stops the verified container by ID, then closes the tunnel. If the tunnel dropped while Lexis was running, reconnect with `./scripts/lexis start` first. The next session restarts a stopped container.
+
+This builds both `lexis-cli` and the launcher’s local JSON validator, `lexis-health`. Repeat the release build command after updating the source. The standalone client `target/release/lexis-cli` also accepts `--url` for an existing server or tunnel.
+
+To select another pre-created container after stopping the launcher, write its name and remote loopback port with `printf '%s\n' 'lexis-iteration 18768' > .local/service`. Run `./scripts/lexis start`. The Mac keeps local port 8765. To return to the default, stop the selected service, move `.local/service` aside and start again.
+
+## Run the native server
+
+Configure the [pinned native build](../engine/README.md#reproduce-the-checks)
+on the GPU host first. Keep `LEXIS_NATIVE_DIR` exported. Set `LEXIS_MODEL_DIR`
+to the directory containing the converted Cohere GGUFs and `LEXIS_QWEN` to
+the Qwen GGUF file. Choose an unused loopback port on the trusted host.
+
+```bash
+cargo build --locked -p lexis-server --features native-gpu
+target/debug/lexis-server --listen 127.0.0.1:8766 \
+    --model "$LEXIS_MODEL_DIR/cohere-decoder-bf16.gguf" \
+    --mmproj "$LEXIS_MODEL_DIR/cohere-mmproj-bf16.gguf" \
+    --adapter "$LEXIS_MODEL_DIR/prior-adapter.gguf" \
+    --qwen "$LEXIS_QWEN" --profiles examples/profiles.json
+```
+
+Only `--model` and `--mmproj` are required for native recognition. Omitting
+`--adapter` selects the base decoder. Omitting `--qwen` disables proofreading
+and a request for correction fails at open. The language token defaults to
+`fr`. The built-in writing pack and the measured replay are French.
+A language without a matching pack (including `unklang`) uses the glossary
+without a profile prefix. Omit `--qwen` in this case. Requesting Qwen without
+matching instructions fails at startup. The model still validates the speech
+language token. The writing pack does not translate an adapter's trained prefix.
+On the Mac, forward the separate port using the trusted SSH alias. Keep the
+SSH command running while testing and close it with Ctrl+C afterward.
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 spark
+```
+
+In another terminal, wait for `ready=true`, `backend=native` and `busy=false`.
+
+```bash
+curl -fsS http://127.0.0.1:8766/health
+target/release/lexis-cli --url ws://127.0.0.1:8766/v1/dictation \
+    --wav "$SAMPLE_WAV" --correction --json
+```
+
+The native owner loads and warms the models off the HTTP runtime. If startup
+times out after 600 seconds, the server requests cancellation, closes the
+HTTP listener and gives the loader up to five more seconds to stop. The
+executable then exits with an error even if the native call is still blocked.
+
+The health endpoint reports configured capabilities. The
+`opened.correction_ready` field indicates availability for the current session,
+including recovery.
+
+The server forwards PCM directly to the resident session. A bounded input
+queue holds 64 audio messages and reserves one slot for `finish`. Output is
+bounded to 32 events. Overflow cancels the session. A blocked socket write
+has a five-second limit. The WebSocket transport drives the stream
+processor through `DictationSession` without a separate capture thread.
+
+## WebSocket protocol
+
+Each connection to `ws://127.0.0.1:8765/v1/dictation` carries one dictation session. The server rejects a second client while busy. It also rejects requests with a browser `Origin` header.
+
+1. Open a session with a JSON text message like the example below.
+2. Wait for `opened` and check its session ID. Send binary messages containing 16 kHz mono PCM16 little-endian samples. A 20 ms packet contains 640 bytes. Each message must have an even length between 2 and 32,768 bytes.
+3. Replace the active draft on each `preview`. Append each `commit` exactly once. A `quiet_tail` commit counts up to 100 ms of residual silence after a pause and contains no text. Record any `review` event.
+4. Send `{"op":"finish"}`. The server may send additional commits before `raw`, `final`, and `end`. Before inserting text, confirm that no `review` occurred, `raw.needs_review` is false, the session ID matches, and `end.end` equals the sample count sent. If present, `end.status` must be `"normal"`. The CLI accepts older replies that omit this field. An `error` or premature disconnect invalidates the session.
+
+```json
+{"op":"open","id":"demo","profile":"terminal","mode":"clean","correction":false,"dictionary":["/doc","Tokio","Tokyo"],"first_preview_ms":240,"preview_ms":480}
+```
+
+### Proofreading time budget and cancellation
+
+Once final speech recognition decoding finishes and the worker emits `raw`, a 15-second proofreading release budget starts (so slow final ASR decoding does not consume Qwen’s 15-second budget). Both final and progressive proofreading share this post-`raw` deadline. If Qwen runs out of time, Lexis discards all edits and returns the complete raw transcript with status `incomplete`. The `correction_ms` field counts only the wait after `raw`.
+
+To cancel during capture, send `{"op":"cancel"}`. The worker signals any background generation to stop and waits for it to exit. The server replies with `end` and status `cancelled`, without `raw` or `final`. Closing the connection during capture also cancels the session. Discard its drafts and commits.
+
+After `finish`, keep the WebSocket open until `end` to use the result. If the connection drops during proofreading, the server asks the worker to stop generation and waits for the worker to finish cleanup before admitting another client. The server also accepts an explicit `cancel` after `finish` while work
+is pending. It discards queued results and waits for cleanup before sending
+`end` with status `cancelled`. Ignore any text already received for an
+abandoned session.
+
+Qwen checks the deadline and cancellation between tokens. A running GPU operation or speech recognition step can take longer. The server allows 45 seconds in total after `finish` to drain speech recognition and proofreading cleanup. Treat a timeout or a missing `end` as a failed session. The server keeps the slot reserved until cleanup completes, including after a timeout. It continues serving health checks while waiting.
+
+### Proofreading results
+
+The `final.status` field describes proofreading. The transcript stays in the language of the recording.
+
+| Status | Meaning |
+|---|---|
+| `disabled` | Proofreading was off. The final text matches the raw transcript. |
+| `ok` | Qwen returned a complete result that passed the checks. |
+| `silence` | There was no text to proofread. |
+| `needs_review` | A segment could not be decoded. Do not insert this result. |
+| `incomplete` | Proofreading ran out of time or stopped before completing the output. Lexis kept the raw transcript. |
+| `unavailable`, `context_too_long`, `invalid`, `protected_value` | Lexis kept the raw transcript because proofreading failed, exceeded the context limit, or changed a protected value. |
+
+The opening message may contain up to 64 KiB, with up to 512 dictionary entries of 256 UTF-8 bytes each. The full dictionary must fit the decoder's token budget, so a shorter list may be necessary.
+
+After `opened`, the server cancels capture if it receives no valid audio for 60 seconds. Each accepted PCM packet resets the timer, including recorded silence. WebSocket pings, pongs and worker previews leave the timer unchanged. The server also rejects audio beyond 30 minutes. This transport limit says nothing about accuracy on long recordings.

@@ -1,0 +1,13 @@
+[
+  ["执行/build-東京", "执行/build-大阪"],
+  ["执行/build_東京", "执行/build_大阪"],
+  ["Lancer /build-東京", "Lancer /build-大阪"],
+  ["الحرارة−١٫٥", "الحرارة+١٫٥"],
+  ["/src/read中文A.txt", "/src/read中文B.log"],
+  ["用/doc继续", "用/test继续"],
+  ["اضبط ١٫٥", "اضبط ١ ٥"],
+  ["استخدم ١٬٠٠٠", "استخدم ١٠٠٠"],
+  ["Lancer /cafe\u0301x", "Lancer /cafe\u0301y"],
+  ["Lancer /cafe\u0301x", "Lancer /caféx"],
+  ["Version v1.2.3-beta et /agent:sync", "Version v1.2.3-beta et /agent:stop"]
+]

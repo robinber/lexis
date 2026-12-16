@@ -1,0 +1,209 @@
+{
+  "reference": "25a4a179afa36454c8a17537792da22754fa657c",
+  "input_sha256": "f57e71720703ebb2db4eb59896a8a1783621f3147fb0fd9179e7de3a2df2db05",
+  "response": [
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 1,
+        "mode": "clean",
+        "correction": false,
+        "correction_ready": false
+      },
+      {"id":"same","kind":"preview","start":0,"end":3840,"text":"clean codex A,B 7680 0","reason":"","status":"normal"},
+      {"id":"same","kind":"preview","start":0,"end":11520,"text":"clean codex A,B 23040 0","reason":"","status":"normal"},
+      {
+        "id": "same",
+        "kind": "commit",
+        "start": 0,
+        "end": 11520,
+        "text": "clean codex A,B 23040 1",
+        "reason": "release",
+        "status": "normal"
+      },
+      {"id":"same","kind":"raw","text":"clean codex A,B 23040 1","needs_review":false},
+      {"id":"same","kind":"final","text":"clean codex A,B 23040 1","status":"disabled","correction_ms":0,"early_jobs":0},
+      {"id":"same","kind":"end","start":11520,"end":11520,"text":"","reason":"","status":"normal"}
+    ],
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 1,
+        "mode": "clean",
+        "correction": true,
+        "correction_ready": true
+      },
+      {"id":"same","kind":"preview","start":0,"end":3840,"text":"clean codex A,B 7680 0","reason":"","status":"normal"},
+      {"id":"same","kind":"preview","start":0,"end":11520,"text":"clean codex A,B 23040 0","reason":"","status":"normal"},
+      {
+        "id": "same",
+        "kind": "commit",
+        "start": 0,
+        "end": 11520,
+        "text": "clean codex A,B 23040 1",
+        "reason": "release",
+        "status": "normal"
+      },
+      {"id":"same","kind":"raw","text":"clean codex A,B 23040 1","needs_review":false},
+      {
+        "id": "same",
+        "kind": "final",
+        "text": "CLEAN CODEX A,B 23040 1",
+        "status": "ok",
+        "correction_ms": 0,
+        "early_jobs": 0,
+        "prefix_attempts": 0,
+        "prefix_reused": 0,
+        "prefix_rejected": 0,
+        "protected_fallback_blocks": 0
+      },
+      {"id":"same","kind":"end","start":11520,"end":11520,"text":"","reason":"","status":"normal"}
+    ],
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 0,
+        "mode": "clean",
+        "correction": true,
+        "correction_ready": true
+      },
+      {"id":"same","kind":"preview","start":0,"end":3840,"text":"clean terminal A 7680 0","reason":"","status":"normal"},
+      {"id":"same","kind":"preview","start":0,"end":11520,"text":"clean terminal A 23040 0","reason":"","status":"normal"},
+      {
+        "id": "same",
+        "kind": "commit",
+        "start": 0,
+        "end": 11520,
+        "text": "clean terminal A 23040 1",
+        "reason": "release",
+        "status": "normal"
+      },
+      {"id":"same","kind":"raw","text":"clean terminal A 23040 1","needs_review":false},
+      {
+        "id": "same",
+        "kind": "final",
+        "text": "clean terminal A 23040 1",
+        "status": "protected_value",
+        "correction_ms": 0,
+        "early_jobs": 0,
+        "prefix_attempts": 0,
+        "prefix_reused": 0,
+        "prefix_rejected": 0,
+        "protected_fallback_blocks": 1
+      },
+      {"id":"same","kind":"end","start":11520,"end":11520,"text":"","reason":"","status":"normal"}
+    ],
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 0,
+        "mode": "verbatim",
+        "correction": true,
+        "correction_ready": true
+      },
+      {"id":"same","kind":"preview","start":0,"end":3840,"text":"verbatim codex A 7680 0","reason":"","status":"normal"},
+      {"id":"same","kind":"preview","start":0,"end":11520,"text":"verbatim codex A 23040 0","reason":"","status":"normal"},
+      {
+        "id": "same",
+        "kind": "commit",
+        "start": 0,
+        "end": 11520,
+        "text": "verbatim codex A 23040 1",
+        "reason": "release",
+        "status": "normal"
+      },
+      {"id":"same","kind":"raw","text":"verbatim codex A 23040 1","needs_review":false},
+      {"id":"same","kind":"final","text":"VERBATIM CODEX A 23040 1","status":"ok","correction_ms":0,"early_jobs":0},
+      {"id":"same","kind":"end","start":11520,"end":11520,"text":"","reason":"","status":"normal"}
+    ],
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 1,
+        "mode": "clean",
+        "correction": true,
+        "correction_ready": false
+      },
+      {"id":"same","kind":"preview","start":0,"end":3840,"text":"clean codex A,B 7680 0","reason":"","status":"normal"},
+      {"id":"same","kind":"preview","start":0,"end":11520,"text":"clean codex A,B 23040 0","reason":"","status":"normal"},
+      {
+        "id": "same",
+        "kind": "commit",
+        "start": 0,
+        "end": 11520,
+        "text": "clean codex A,B 23040 1",
+        "reason": "release",
+        "status": "normal"
+      },
+      {"id":"same","kind":"raw","text":"clean codex A,B 23040 1","needs_review":false},
+      {"id":"same","kind":"final","text":"clean codex A,B 23040 1","status":"unavailable","correction_ms":0,"early_jobs":0},
+      {"id":"same","kind":"end","start":11520,"end":11520,"text":"","reason":"","status":"normal"}
+    ],
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 1,
+        "mode": "clean",
+        "correction": true,
+        "correction_ready": true
+      },
+      {"id":"same","kind":"preview","start":0,"end":3840,"text":"clean codex A,B 7680 0","reason":"","status":"normal"},
+      {"id":"same","kind":"preview","start":0,"end":11520,"text":"clean codex A,B 23040 0","reason":"","status":"normal"},
+      {"id":"same","kind":"review","start":0,"end":11520,"text":"","reason":"release","status":"unresolved"},
+      {"id":"same","kind":"raw","text":"","needs_review":true},
+      {
+        "id": "same",
+        "kind": "final",
+        "text": "",
+        "status": "needs_review",
+        "correction_ms": 0,
+        "early_jobs": 0,
+        "prefix_attempts": 0,
+        "prefix_reused": 0,
+        "prefix_rejected": 0,
+        "protected_fallback_blocks": 0
+      },
+      {"id":"same","kind":"end","start":11520,"end":11520,"text":"","reason":"","status":"normal"}
+    ],
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 1,
+        "mode": "clean",
+        "correction": true,
+        "correction_ready": true
+      },
+      {"id":"same","kind":"preview","start":0,"end":3840,"text":"clean codex A,B 7680 0","reason":"","status":"normal"},
+      {"id":"same","kind":"preview","start":0,"end":11520,"text":"clean codex A,B 23040 0","reason":"","status":"normal"},
+      {"kind":"end","id":"same","status":"cancelled"}
+    ],
+    [
+      {
+        "kind": "opened",
+        "id": "same",
+        "dictionary_size": 1,
+        "profile_terms_added": 1,
+        "mode": "clean",
+        "correction": false,
+        "correction_ready": false
+      },
+      {"id":"same","kind":"raw","text":"","needs_review":false},
+      {"id":"same","kind":"final","text":"","status":"silence","correction_ms":0,"early_jobs":0},
+      {"id":"same","kind":"end","start":0,"end":0,"text":"","reason":"","status":"normal"}
+    ]
+  ]
+}

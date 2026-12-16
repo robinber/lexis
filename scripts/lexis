@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Mac launcher for a pre-created Lexis container, with an SSH control socket
+# owned by this checkout. Only forward the service on loopback.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cli="$root/target/release/lexis-cli"
+fail() { echo "$1" >&2; exit 1; }
+
+if [[ "${1:-}" == "--help" || $# == 0 ]]; then
+    echo "Usage: scripts/lexis start | status | stop | --mic [options] | --wav PATH [options]"
+    echo "LEXIS_HOST must name your SSH host, or save it in .local/host."
+    if [[ -x "$cli" ]]; then "$cli" --help; fi
+    exit 0
+fi
+umask 077
+state="$root/.local"
+host="${LEXIS_HOST:-}"
+if [[ -z "$host" && -r "$state/host" ]]; then host="$(cat "$state/host")"; fi
+[[ "$host" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ]] || { echo "Set LEXIS_HOST to your SSH alias." >&2; exit 1; }
+container=lexis-server
+port=8765
+local_port=8765
+case "$1" in
+    start|status|stop) [[ $# == 1 ]] || fail "Unexpected arguments after $1." ;;
+esac
+if [[ -f "$state/service" ]]; then
+    read -r container port extra < "$state/service" || { echo "Invalid service file." >&2; exit 1; }
+    if [[ ! "$container" =~ ^lexis-[a-zA-Z0-9_.-]+$ || ! "$port" =~ ^[1-9][0-9]{0,4}$ || -n "$extra" ]] || ((port > 65535)); then
+        echo "Expected a Lexis container name and a remote TCP port." >&2
+        exit 1
+    fi
+fi
+destination="$host:$port/$container"
+# Build the health checker before opening a tunnel or starting a worker.
+build_client() { cargo build --manifest-path "$root/Cargo.toml" --target-dir "$root/target" --locked --release -p lexis-cli -j 3; }
+check=("$root/target/release/lexis-health")
+if [[ ! -x "${check[0]}" ]]; then
+    build_client
+    [[ -x "${check[0]}" ]] || fail "Missing target/release/lexis-health."
+fi
+if [[ "$1" == stop ]]; then check+=(--stop); fi
+mkdir -p "$state"
+sock="$state/lexis-ssh"
+ssh_opts=(-o BatchMode=yes -o ConnectTimeout=8 -o ControlPersist=no -S "$sock")
+# Reuse an existing socket, but only the explicit forward may create it.
+remote() { ssh "${ssh_opts[@]}" -n -o ControlMaster=no "$host" "$@"; }
+tunnel() { ssh "${ssh_opts[@]}" -O check "$host" 2>/dev/null; }
+health() { curl -q --noproxy '*' -sf --max-time 2 "http://127.0.0.1:$local_port/health"; }
+
+# Stopped containers only have configured bindings. Check the effective
+# publication on running containers, including immediately after a cold start.
+inspect() {
+    local format row binding address
+    address='{{.HostIp}}:{{.HostPort}} {{end}}'
+    format='{{.Id}} {{.State.Status}} {{if .State.Running}}'
+    format+='{{range index .NetworkSettings.Ports "8765/tcp"}}'"$address"
+    format+='{{else}}{{range index .HostConfig.PortBindings "8765/tcp"}}'"$address"'{{end}}'
+    # The template is constant and the container name is restricted above.
+    row="$(remote "docker container inspect --format '$format' $container")"
+    read -r id phase binding <<<"$row"
+    [[ "$id" =~ ^[0-9a-f]{64}$ && "$binding" == "127.0.0.1:$port" ]] ||
+        fail "Cannot verify $container on 127.0.0.1:$port for Lexis port 8765."
+}
+
+verify_running() {
+    local expected="$id"
+    inspect
+    [[ "$phase" == running && "$id" == "$expected" ]] ||
+        fail "Cannot verify the original $container instance is running."
+}
+
+# Only the full hex ID from inspect is allowed on the remote command line.
+control() {
+    remote docker "$1" "$id"
+}
+
+connected=false
+if tunnel; then
+    [[ -r "$state/connected" && "$(cat "$state/connected")" == "$destination" ]] ||
+        fail "This tunnel belongs to another service. Restore its settings and stop it before switching."
+    connected=true
+elif [[ "$1" == stop || "$1" == status ]]; then
+    fail "The SSH tunnel is closed. Reconnect with scripts/lexis start."
+fi
+inspect
+if [[ "$1" == stop || "$1" == status ]]; then
+    [[ "$phase" == running ]] || fail "$container is not running."
+    response="$(health)" || fail "Lexis is unavailable or still loading."
+else
+    case "$phase" in
+        created|exited|running) ;;
+        *) fail "Cannot start $container in state $phase." ;;
+    esac
+    # Reserve the local port before starting the GPU. Roll back only our own tunnel.
+    if ! "$connected"; then
+        ssh "${ssh_opts[@]}" -fNM -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
+            -L "127.0.0.1:$local_port:127.0.0.1:$port" "$host"
+        trap 'ssh "${ssh_opts[@]}" -O exit "$host"' EXIT
+    fi
+    if [[ "$phase" != running ]]; then
+        control start >&2
+        verify_running
+    fi
+    if ! response="$(health)"; then
+        echo "Loading Lexis on the Spark..." >&2
+        for ((i=0; i<180; ++i)); do
+            sleep 2
+            if response="$(health)"; then break; fi
+        done
+        ((i < 180)) || fail "Lexis is unavailable. Run docker logs $container on the Spark."
+        verify_running
+    fi
+fi
+"${check[@]}" <<<"$response"
+
+if ! "$connected"; then
+    printf '%s\n' "$destination" > "$state/connected"
+    trap - EXIT
+fi
+
+case "$1" in
+    stop)
+        # Address the checked instance even if the name is reused.
+        control stop
+        exec ssh "${ssh_opts[@]}" -O exit "$host"
+        ;;
+    status|start) printf '%s\n' "$response"; exit 0 ;;
+esac
+if [[ ! -x "$cli" ]]; then
+    build_client
+fi
+exec "$cli" "$@"

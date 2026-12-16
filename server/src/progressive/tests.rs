@@ -1,0 +1,1235 @@
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use serde::Deserialize;
+
+use super::*;
+use crate::{
+    diagnostics::{TraceClock, TraceConfig, Tracer, VecSink},
+    language::{self, LanguagePack},
+    prompts::{ContextTooLong, PromptError, TranscriptionMode, WritingProfile},
+    streaming::{
+        BoundaryReason, DecodedSegment, FRAME, FRAME_BYTES, SegmentRecognizer, SegmentStatus,
+        Segmenter, StreamError, Update,
+    },
+};
+
+struct FakeClock {
+    ms: AtomicU64,
+}
+
+impl FakeClock {
+    fn new(ms: u64) -> Self {
+        Self {
+            ms: AtomicU64::new(ms),
+        }
+    }
+
+    fn set_ms(&self, ms: u64) {
+        self.ms.store(ms, Ordering::Release);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.ms.load(Ordering::Acquire))
+    }
+}
+
+impl TraceClock for FakeClock {
+    fn now_epoch_secs(&self) -> f64 {
+        100.0
+    }
+
+    fn now_monotonic(&self) -> Duration {
+        self.now()
+    }
+}
+
+struct FnBackend<F>(F);
+
+impl<F> ProofreadBackend for FnBackend<F>
+where
+    F: Fn(
+            &str,
+            &[String],
+            WritingProfile,
+            &CorrectionContext<'_>,
+        ) -> Result<(String, CorrectionStatus), ProofreadError>
+        + Send
+        + Sync,
+{
+    fn apply(
+        &self,
+        raw: &str,
+        terms: &[String],
+        profile: WritingProfile,
+        ctx: &CorrectionContext<'_>,
+    ) -> Result<(String, CorrectionStatus), ProofreadError> {
+        (self.0)(raw, terms, profile, ctx)
+    }
+}
+
+struct ConstDecoder(DecodedSegment);
+
+impl SegmentRecognizer for ConstDecoder {
+    fn decode(&mut self, _pcm: &[u8], _final: bool) -> Result<DecodedSegment, StreamError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn speculative_split_retains_committed_separator_and_utf8_tail() -> Result<(), Box<dyn Error>> {
+    let cases: Vec<[String; 4]> =
+        serde_json::from_str(include_str!("../../tests/fixtures/assembly.json"))?;
+    for [join, prefix, separator, tail] in cases {
+        let mut data = language::test_pack();
+        data["code"] = "xx".into();
+        data["join"] = join.into();
+        let pack = Arc::new(LanguagePack::parse(&serde_json::to_vec(&data)?)?);
+        let backend = Arc::new(FnBackend(
+            |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                Ok((format!("({raw})"), CorrectionStatus::Ok))
+            },
+        ));
+        let window = Arc::new(CorrectionWindow::with_system_clock(backend));
+        let mut reader = Proofreader::with_pack(window, vec![], WritingProfile::Codex, pack)?;
+        let raw = format!("{prefix}{separator}{tail}");
+        let preview = format!("{prefix} {tail}");
+        for end in [320, 640] {
+            reader.observe(&Update::preview(0, end, &preview));
+        }
+        assert!(reader.wait_active(Duration::from_secs(2)));
+        assert_eq!(reader.sent_early(), 1);
+        reader.observe(&Update::commit(
+            0,
+            960,
+            &raw,
+            Some(BoundaryReason::Release),
+            SegmentStatus::Normal,
+        ));
+        assert_eq!(
+            reader.apply(&raw, &[], WritingProfile::Codex),
+            (
+                format!("({prefix}){separator}({tail})"),
+                CorrectionStatus::Ok
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_commits_join_without_spaces_with_and_without_final_correction()
+-> Result<(), Box<dyn Error>> {
+    let mut data = language::test_pack();
+    data["code"] = "xx".into();
+    data["join"] = "compact".into();
+    data["progressive"] = false.into();
+    let pack = Arc::new(LanguagePack::parse(&serde_json::to_vec(&data)?)?);
+    for correction in [false, true] {
+        let mut config = SessionConfig::new("compact");
+        config.correction = correction;
+        let backend = Arc::new(FnBackend(
+            |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                Ok((format!("{raw}!"), CorrectionStatus::Ok))
+            },
+        ));
+        let mut session = DictationSession::open_with(
+            config,
+            SessionResources {
+                pack: Some(Arc::clone(&pack)),
+                profiles: &BTreeMap::new(),
+                corrector: Some(backend),
+                clock: Arc::new(FakeClock::new(0)),
+                tracer: Arc::new(Tracer::disabled()),
+            },
+            |_, _, _| Ok(ConstDecoder(DecodedSegment::normal("b"))),
+            None,
+            Some(|_| Segmenter::new(crate::streaming::Policy::Fixed, 10, 20, 10, 0.0)),
+            |_| {},
+        )?;
+        assert!(session.progressive.is_none());
+        for _ in 0..2 {
+            session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), true, None, |_| {})?;
+        }
+        let mut events = Vec::new();
+        session.finish(None, |event| events.push(event))?;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Raw {text, ..} if text == "bb"))
+        );
+        let expected = if correction {
+            ("bb!", CorrectionStatus::Ok)
+        } else {
+            ("bb", CorrectionStatus::Disabled)
+        };
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Final {text, status, early_jobs: 0, ..} if (text.as_str(), *status) == expected)));
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_abbreviations_load_cleanly() -> Result<(), language::LanguagePackError> {
+    let abbrevs = language::french()?.abbreviations();
+    assert!(abbrevs.contains("mme"));
+    assert!(abbrevs.contains("etc"));
+    assert!(abbrevs.contains("réf"));
+    Ok(())
+}
+
+#[test]
+fn sentence_prefix_and_boundary_handle_abbreviations_quotes_and_commands() {
+    assert!(complete("First sentence."));
+    assert!(!complete("Mme."));
+    assert!(!complete("Wait.."));
+    assert!(!complete("Wait\u{2026}."));
+    assert!(!complete("Dr."));
+    assert!(complete("OK!"));
+
+    assert_eq!(
+        sentence_prefix("I've installed 5.2 today. Next step."),
+        Some("I've installed 5.2 today.")
+    );
+    assert_eq!(
+        sentence_prefix("Run /read now. Next task."),
+        Some("Run /read now.")
+    );
+    assert_eq!(sentence_prefix("Run /folder/file now. Next task."), None);
+    assert_eq!(sentence_prefix("Run \"/read\" now. Next task."), None);
+    assert_eq!(sentence_prefix("Je contacte Mme. Martin en premier."), None);
+    assert_eq!(
+        sentence_prefix("Visit example.org to continue. Next step."),
+        None
+    );
+}
+
+#[test]
+fn token_budget_and_output_validation_match_post_py() {
+    assert_eq!(estimated_input_tokens(""), 1);
+    assert_eq!(estimated_input_tokens("a"), 1);
+    assert_eq!(proofread_token_budget("bonjour"), 64);
+    assert_eq!(proofread_token_budget(&"a".repeat(3000)), 1024);
+
+    assert_eq!(
+        validate_correction_output("Keep 42", "Keep 42.", Some("stop")),
+        ("Keep 42.".to_owned(), CorrectionStatus::Ok, false)
+    );
+    assert_eq!(
+        validate_correction_output("Keep 42", "Keep 43.", Some("stop")),
+        (
+            "Keep 42".to_owned(),
+            CorrectionStatus::ProtectedValue,
+            false
+        )
+    );
+    assert_eq!(
+        validate_correction_output("Keep 42", "bad\u{fffd}", Some("stop")),
+        ("Keep 42".to_owned(), CorrectionStatus::Invalid, false)
+    );
+    assert_eq!(
+        validate_correction_output("Keep 42", "partial", Some("length")),
+        ("Keep 42".to_owned(), CorrectionStatus::Incomplete, true)
+    );
+    assert_eq!(
+        validate_correction_output("Keep 42", "partial", None),
+        ("Keep 42".to_owned(), CorrectionStatus::Incomplete, false)
+    );
+}
+
+#[test]
+fn deadline_starts_on_release_and_discards_late_result() {
+    let clock = Arc::new(FakeClock::new(100_000));
+    let clock_clone = Arc::clone(&clock);
+    let backend = Arc::new(FnBackend(
+        move |raw: &str,
+              _terms: &[String],
+              _profile: WritingProfile,
+              ctx: &CorrectionContext<'_>| {
+            assert!(!ctx.stopped());
+            clock_clone.set_ms(115_000);
+            assert_eq!(ctx.stop_reason(), Some(StopReason::Deadline));
+            Ok((format!("edited {raw}"), CorrectionStatus::Ok))
+        },
+    ));
+    let window = CorrectionWindow::new(backend, Arc::clone(&clock) as Arc<dyn Clock>, None);
+    assert_eq!(window.deadline(), None);
+    window.release();
+    assert_eq!(window.deadline(), Some(Duration::from_secs(115)));
+    assert_eq!(
+        window.apply("text", &[], WritingProfile::Codex),
+        ("text".to_owned(), CorrectionStatus::Incomplete)
+    );
+    // Subsequent call after expiry does not invoke backend.
+    assert_eq!(window.stop_reason(), Some(StopReason::Deadline));
+}
+
+#[test]
+fn progressive_lookahead_reuses_stable_prefix_and_replaces_at_most_once() -> Result<(), SessionError>
+{
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_ref = Arc::clone(&calls);
+    let backend = Arc::new(FnBackend(
+        move |raw: &str,
+              _terms: &[String],
+              _profile: WritingProfile,
+              _ctx: &CorrectionContext<'_>| {
+            if let Ok(mut guard) = calls_ref.lock() {
+                guard.push(raw.to_owned());
+            }
+            Ok((raw.to_owned(), CorrectionStatus::Ok))
+        },
+    ));
+    let mut reader = Proofreader::with_backend(backend, Vec::new(), WritingProfile::Codex)?;
+    reader.observe(&Update::preview(0, 320, "Text here. Second draft"));
+    reader.observe(&Update::preview(0, 640, "Text here. Second draft grows."));
+    assert!(reader.wait_active(Duration::from_secs(2)));
+    reader.observe(&Update::preview(0, 960, "Text here, now longer. Next item"));
+    reader.observe(&Update::preview(
+        0,
+        1280,
+        "Text here, now longer. Next item grows.",
+    ));
+    assert!(reader.wait_active(Duration::from_secs(2)));
+    // Third revision must NOT trigger a second replacement in the same segment.
+    reader.observe(&Update::preview(0, 1600, "Third choice. Next item."));
+    reader.observe(&Update::preview(0, 1920, "Third choice. Next item."));
+    let raw = "Text here, now longer. Confirmed ending.";
+    reader.observe(&Update::commit(
+        0,
+        2240,
+        raw,
+        Some(BoundaryReason::Release),
+        SegmentStatus::Normal,
+    ));
+    assert_eq!(
+        reader.apply(raw, &[], WritingProfile::Codex),
+        (raw.to_owned(), CorrectionStatus::Ok)
+    );
+    let counters = reader.counters(CorrectionStatus::Ok);
+    assert_eq!(counters.prefix_attempts, 2);
+    assert_eq!(counters.prefix_reused, 1);
+    assert_eq!(counters.prefix_rejected, 1);
+    if let Ok(guard) = calls.lock() {
+        assert_eq!(
+            *guard,
+            vec!["Text here.", "Text here, now longer.", "Confirmed ending."]
+        );
+    }
+    reader.close()?;
+    Ok(())
+}
+
+#[test]
+fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), SessionError> {
+    let clock = Arc::new(FakeClock::new(100_000));
+    let sink = Arc::new(VecSink::new());
+    let tracer = Arc::new(Tracer::new(
+        TraceConfig::until(200),
+        Arc::clone(&clock) as Arc<dyn TraceClock>,
+        Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
+    ));
+    let mut profiles = BTreeMap::new();
+    profiles.insert(WritingProfile::Codex, vec!["Rust".to_owned()]);
+
+    let backend = Arc::new(FnBackend(
+        |raw: &str, _terms: &[String], _profile: WritingProfile, _ctx: &CorrectionContext<'_>| {
+            Ok((raw.to_uppercase(), CorrectionStatus::Ok))
+        },
+    ));
+
+    // First session: ContextTooLong on expanded terms falls back to requested terms, then cancels.
+    let mut cfg1 = SessionConfig::new("shared");
+    cfg1.dictionary = vec!["git".to_owned()];
+    cfg1.correction = true;
+    let mut events1 = Vec::new();
+    let mut session1 = DictationSession::open(
+        cfg1,
+        &profiles,
+        |_mode, _profile, terms| {
+            if terms.len() > 1 {
+                return Err(SessionError::ContextTooLong(ContextTooLong::new("budget")));
+            }
+            Ok(ConstDecoder(DecodedSegment::normal("stale text")))
+        },
+        Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
+        None,
+        None::<fn(u32) -> Result<Segmenter, StreamError>>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::clone(&tracer),
+        |ev| events1.push(ev),
+    )?;
+    assert_eq!(session1.effective_terms(), &["git"]);
+    session1.push_audio_chunk(&vec![1u8; FRAME * 2], true, None, |ev| events1.push(ev))?;
+    session1.cancel(|ev| events1.push(ev))?;
+    assert!(matches!(
+        events1.last(),
+        Some(SessionEvent::EndCancelled { id }) if id == "shared"
+    ));
+
+    // Second session with identical ID starts clean with fresh dictionary.
+    let mut cfg2 = SessionConfig::new("shared");
+    cfg2.dictionary = vec!["fresh".to_owned()];
+    cfg2.correction = true;
+    let mut events2 = Vec::new();
+    let mut session2 = DictationSession::open(
+        cfg2,
+        &profiles,
+        |_mode, _profile, _terms| Ok(ConstDecoder(DecodedSegment::normal("new"))),
+        Some(backend as Arc<dyn ProofreadBackend>),
+        None,
+        None::<fn(u32) -> Result<Segmenter, StreamError>>,
+        clock as Arc<dyn Clock>,
+        tracer,
+        |ev| events2.push(ev),
+    )?;
+    session2.push_audio_chunk(&vec![1u8; FRAME * 2], true, None, |ev| events2.push(ev))?;
+    session2.finish(None, |ev| events2.push(ev))?;
+
+    let final_ev = events2.iter().find_map(|ev| match ev {
+        SessionEvent::Final { text, status, .. } => Some((text.as_str(), *status)),
+        _ => None,
+    });
+    assert_eq!(final_ev, Some(("NEW", CorrectionStatus::Ok)));
+    Ok(())
+}
+
+#[test]
+fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Result<(), SessionError>
+{
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    for trigger_at_finish in [false, true] {
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let finished_bg = Arc::clone(&finished);
+
+        let backend = Arc::new(FnBackend(
+            move |_raw: &str,
+                  _terms: &[String],
+                  _profile: WritingProfile,
+                  ctx: &CorrectionContext<'_>| {
+                {
+                    let (lock, cvar) = &*started_bg;
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = true;
+                        cvar.notify_all();
+                    }
+                }
+                assert!(ctx.wait_cancelled(Duration::from_secs(2)));
+                finished_bg.store(true, Ordering::Release);
+                Ok(("discarded".to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+
+        let mut cfg = SessionConfig::new("err-terminal");
+        cfg.mode = TranscriptionMode::Clean;
+        cfg.correction = true;
+        cfg.preview_ms = 20;
+        cfg.first_preview_ms = Some(20);
+        let mut events = Vec::new();
+        let flushed = AtomicBool::new(false);
+        let mut obs = |_frame: &[u8], flush: bool| {
+            if flush {
+                flushed.store(true, Ordering::Release);
+            }
+        };
+        let mut session = DictationSession::open(
+            cfg,
+            &BTreeMap::new(),
+            |_m, _p, _t| {
+                Ok(ConstDecoder(DecodedSegment::normal(
+                    "Text here. Next task.",
+                )))
+            },
+            Some(backend as Arc<dyn ProofreadBackend>),
+            None,
+            None::<fn(u32) -> Result<Segmenter, StreamError>>,
+            Arc::new(FakeClock::new(1000)) as Arc<dyn Clock>,
+            Arc::new(Tracer::disabled()),
+            |ev| events.push(ev),
+        )?;
+        let win = session.window();
+        // Two previews start an active background proofreader job.
+        session.push_packet(&loud, true, Some(&mut obs), |ev| events.push(ev))?;
+        session.push_packet(&loud, true, Some(&mut obs), |ev| events.push(ev))?;
+        {
+            let (lock, cvar) = &*started;
+            if let Ok(guard) = lock.lock() {
+                let waited = cvar.wait_timeout_while(guard, Duration::from_secs(2), |s| !*s);
+                assert!(waited.is_ok_and(|(g, _)| *g));
+            }
+        }
+
+        events.clear();
+        if trigger_at_finish {
+            // Append one unpaired byte, then finish.
+            session.push_packet(&[0x01], true, Some(&mut obs), |ev| events.push(ev))?;
+            let err = session.finish(Some(&mut obs), |ev| events.push(ev));
+            assert!(matches!(
+                err,
+                Err(SessionError::Stream(StreamError::UnpairedTrailingByte))
+            ));
+        } else {
+            let oversized = vec![0u8; FRAME_BYTES + 1];
+            let err = session.push_packet(&oversized, true, Some(&mut obs), |ev| events.push(ev));
+            assert!(matches!(
+                err,
+                Err(SessionError::Stream(StreamError::PacketTooLarge { .. }))
+            ));
+        }
+
+        // Worker must already be cancelled and joined BEFORE the error returned.
+        assert!(win.as_ref().is_some_and(|w| w.is_cancelled()));
+        assert!(finished.load(Ordering::Acquire));
+        assert!(!flushed.load(Ordering::Acquire));
+        assert!(events.is_empty());
+
+        // Subsequent push/finish calls must return Terminated with zero events/flushes.
+        assert!(matches!(
+            session.push_packet(&loud, true, Some(&mut obs), |ev| events.push(ev)),
+            Err(SessionError::Terminated)
+        ));
+        assert!(matches!(
+            session.finish(Some(&mut obs), |ev| events.push(ev)),
+            Err(SessionError::Terminated)
+        ));
+        assert!(!flushed.load(Ordering::Acquire));
+        assert!(events.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn proofreader_close_surfaces_worker_panic_and_drop_is_non_panicking() -> Result<(), SessionError> {
+    let panicking_backend = Arc::new(FnBackend(
+        |_raw: &str,
+         _terms: &[String],
+         _profile: WritingProfile,
+         _ctx: &CorrectionContext<'_>|
+         -> Result<(String, CorrectionStatus), ProofreadError> {
+            std::panic::resume_unwind(Box::new("simulated proofreader panic"));
+        },
+    ));
+
+    // 1. Explicit close() returns Err(SessionError::WorkerPanicked).
+    let mut reader = Proofreader::with_backend(
+        Arc::clone(&panicking_backend) as Arc<dyn ProofreadBackend>,
+        Vec::new(),
+        WritingProfile::Codex,
+    )?;
+    reader.observe(&Update::preview(0, 320, "Text here. Second draft"));
+    reader.observe(&Update::preview(0, 640, "Text here. Second draft grows."));
+    assert!(reader.wait_active(Duration::from_secs(2)));
+    assert!(matches!(reader.close(), Err(SessionError::WorkerPanicked)));
+
+    // 2. Drop on a panicked worker does not double-panic.
+    {
+        let mut dropped_reader = Proofreader::with_backend(
+            panicking_backend as Arc<dyn ProofreadBackend>,
+            Vec::new(),
+            WritingProfile::Codex,
+        )?;
+        dropped_reader.observe(&Update::preview(0, 320, "Text here. Second draft"));
+        dropped_reader.observe(&Update::preview(0, 640, "Text here. Second draft grows."));
+        assert!(dropped_reader.wait_active(Duration::from_secs(2)));
+    }
+    Ok(())
+}
+
+#[test]
+fn session_closes_panicked_proofreader_before_emitting_final_25x() -> Result<(), SessionError> {
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    for _ in 0..25 {
+        let early_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let early_bg = Arc::clone(&early_started);
+        let backend = Arc::new(FnBackend(
+            move |raw: &str,
+                  _terms: &[String],
+                  _profile: WritingProfile,
+                  _ctx: &CorrectionContext<'_>| {
+                if raw == "Text here." {
+                    let (lock, cvar) = &*early_bg;
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = true;
+                        cvar.notify_all();
+                    }
+                    std::panic::resume_unwind(Box::new("simulated superseded draft panic"));
+                }
+                Ok((raw.to_uppercase(), CorrectionStatus::Ok))
+            },
+        ));
+
+        struct ScriptedDecoder(usize);
+        impl SegmentRecognizer for ScriptedDecoder {
+            fn decode(
+                &mut self,
+                _pcm: &[u8],
+                final_decode: bool,
+            ) -> Result<DecodedSegment, StreamError> {
+                if final_decode {
+                    return Ok(DecodedSegment::normal("Revised sentence. Actual ending."));
+                }
+                self.0 += 1;
+                let text = if self.0 == 1 {
+                    "Text here. Second draft"
+                } else {
+                    "Text here. Second draft grows."
+                };
+                Ok(DecodedSegment::normal(text))
+            }
+        }
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let sink = Arc::new(VecSink::new());
+        let tracer = Arc::new(Tracer::new(
+            TraceConfig::until(200),
+            Arc::clone(&clock) as Arc<dyn TraceClock>,
+            Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
+        ));
+        let mut cfg = SessionConfig::new("panic-before-final");
+        cfg.mode = TranscriptionMode::Clean;
+        cfg.correction = true;
+        cfg.preview_ms = 20;
+        cfg.first_preview_ms = Some(20);
+        let mut events = Vec::new();
+        let mut session = DictationSession::open(
+            cfg,
+            &BTreeMap::new(),
+            |_m, _p, _t| Ok(ScriptedDecoder(0)),
+            Some(backend as Arc<dyn ProofreadBackend>),
+            None,
+            None::<fn(u32) -> Result<Segmenter, StreamError>>,
+            clock as Arc<dyn Clock>,
+            tracer,
+            |ev| events.push(ev),
+        )?;
+        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+        {
+            let (lock, cvar) = &*early_started;
+            if let Ok(guard) = lock.lock() {
+                let waited = cvar.wait_timeout_while(guard, Duration::from_secs(2), |s| !*s);
+                assert!(waited.is_ok_and(|(g, _)| *g));
+            }
+        }
+
+        let err = session.finish(None, |ev| events.push(ev));
+        assert!(matches!(err, Err(SessionError::WorkerPanicked)));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Final { .. } | SessionEvent::End { .. }))
+        );
+        let trace_lines = sink.lines();
+        assert!(
+            !trace_lines
+                .iter()
+                .any(|l| l.contains(r#""lexis_trace":"end""#))
+        );
+
+        // Session is permanently terminated after worker panic.
+        assert!(matches!(
+            session.finish(None, |ev| events.push(ev)),
+            Err(SessionError::Terminated)
+        ));
+        assert!(matches!(
+            session.push_packet(&loud, true, None, |ev| events.push(ev)),
+            Err(SessionError::Terminated)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn poisoned_backend_never_reentered_and_watched_abort_propagates_worker_panic_25x()
+-> Result<(), SessionError> {
+    use std::sync::atomic::AtomicUsize;
+
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    for abort_on_raw in [false, true] {
+        for _ in 0..25 {
+            let early_started = Arc::new((Mutex::new(false), Condvar::new()));
+            let early_bg = Arc::clone(&early_started);
+            let poison_lock = Arc::new(Mutex::new(()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_bg = Arc::clone(&calls);
+
+            let backend = Arc::new(FnBackend(
+                move |raw: &str,
+                      _terms: &[String],
+                      _profile: WritingProfile,
+                      _ctx: &CorrectionContext<'_>| {
+                    let call_idx = calls_bg.fetch_add(1, Ordering::AcqRel);
+                    let Ok(_guard) = poison_lock.lock() else {
+                        std::panic::resume_unwind(Box::new(
+                            "backend must never be reentered after poison",
+                        ));
+                    };
+                    if call_idx == 0 && raw == "Text here." {
+                        let (lock, cvar) = &*early_bg;
+                        if let Ok(mut guard) = lock.lock() {
+                            *guard = true;
+                            cvar.notify_all();
+                        }
+                        std::panic::resume_unwind(Box::new("simulated poisoned mutex panic"));
+                    }
+                    Ok((raw.to_uppercase(), CorrectionStatus::Ok))
+                },
+            ));
+
+            struct ScriptedDecoder(usize);
+            impl SegmentRecognizer for ScriptedDecoder {
+                fn decode(
+                    &mut self,
+                    _pcm: &[u8],
+                    final_decode: bool,
+                ) -> Result<DecodedSegment, StreamError> {
+                    if final_decode {
+                        return Ok(DecodedSegment::normal("Revised sentence. Actual ending."));
+                    }
+                    self.0 += 1;
+                    let text = if self.0 == 1 {
+                        "Text here. Second draft"
+                    } else {
+                        "Text here. Second draft grows."
+                    };
+                    Ok(DecodedSegment::normal(text))
+                }
+            }
+
+            let clock = Arc::new(FakeClock::new(1000));
+            let sink = Arc::new(VecSink::new());
+            let tracer = Arc::new(Tracer::new(
+                TraceConfig::until(200),
+                Arc::clone(&clock) as Arc<dyn TraceClock>,
+                Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
+            ));
+            let mut cfg = SessionConfig::new("poisoned-backend");
+            cfg.mode = TranscriptionMode::Clean;
+            cfg.correction = true;
+            cfg.preview_ms = 20;
+            cfg.first_preview_ms = Some(20);
+            let mut events = Vec::new();
+            let mut session = DictationSession::open(
+                cfg,
+                &BTreeMap::new(),
+                |_m, _p, _t| Ok(ScriptedDecoder(0)),
+                Some(backend as Arc<dyn ProofreadBackend>),
+                None,
+                None::<fn(u32) -> Result<Segmenter, StreamError>>,
+                clock as Arc<dyn Clock>,
+                tracer,
+                |ev| events.push(ev),
+            )?;
+            let window = session.window();
+            session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+            session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+            {
+                let (lock, cvar) = &*early_started;
+                if let Ok(guard) = lock.lock() {
+                    let waited = cvar.wait_timeout_while(guard, Duration::from_secs(2), |s| !*s);
+                    assert!(waited.is_ok_and(|(g, _)| *g));
+                }
+            }
+
+            let err = session.finish(None, |ev| {
+                if abort_on_raw
+                    && matches!(ev, SessionEvent::Raw { .. })
+                    && let Some(w) = &window
+                {
+                    w.cancel();
+                }
+                events.push(ev);
+            });
+            assert!(matches!(err, Err(SessionError::WorkerPanicked)));
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                SessionEvent::Final { .. }
+                    | SessionEvent::End { .. }
+                    | SessionEvent::EndCancelled { .. }
+            )));
+            let trace_lines = sink.lines();
+            assert!(
+                !trace_lines
+                    .iter()
+                    .any(|l| l.contains(r#""lexis_trace":"end""#))
+            );
+            assert!(matches!(
+                session.finish(None, |ev| events.push(ev)),
+                Err(SessionError::Terminated)
+            ));
+            assert!(matches!(
+                session.push_packet(&loud, true, None, |ev| events.push(ev)),
+                Err(SessionError::Terminated)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_assembly_rejects_locally_valid_edits_that_merge_numbers() -> Result<(), Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct Example {
+        raw: String,
+        parts: [String; 2],
+    }
+    let Example { raw, parts } =
+        serde_json::from_str(include_str!("../../tests/fixtures/compact_values.json"))?;
+    let mut data = language::test_pack();
+    data["code"] = "xx".into();
+    data["join"] = "compact".into();
+    let pack = Arc::new(LanguagePack::parse(&serde_json::to_vec(&data)?)?);
+    let replies = parts.clone();
+    let backend = Arc::new(FnBackend(
+        move |text: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+            let idx = usize::from(!text.starts_with(&replies[0]));
+            Ok((replies[idx].clone(), CorrectionStatus::Ok))
+        },
+    ));
+    let window = Arc::new(CorrectionWindow::with_system_clock(backend));
+    let mut reader = Proofreader::with_pack(window, vec![], WritingProfile::Codex, pack)?;
+    for end in [FRAME, 2 * FRAME] {
+        reader.observe(&Update::preview(0, end, &raw));
+    }
+    assert!(reader.wait_active(Duration::from_secs(2)));
+    reader.observe(&Update::commit(
+        0,
+        3 * FRAME,
+        &raw,
+        Some(BoundaryReason::Release),
+        SegmentStatus::Normal,
+    ));
+    let outcome = reader.apply(&raw, &[], WritingProfile::Codex);
+    assert_eq!(reader.parts(), parts);
+    assert_eq!(reader.protected_fallback_blocks, 0);
+    assert_eq!(outcome, (raw, CorrectionStatus::ProtectedValue));
+    Ok(())
+}
+
+#[test]
+fn multilingual_values_revert_even_when_the_backend_reports_success() -> Result<(), Box<dyn Error>>
+{
+    let cases: Vec<[String; 2]> =
+        serde_json::from_str(include_str!("../../tests/fixtures/protected_replay.json"))?;
+    assert!(!cases.is_empty());
+    for [raw, changed] in cases {
+        let backend = Arc::new(FnBackend(
+            move |_: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                Ok((changed.clone(), CorrectionStatus::Ok))
+            },
+        ));
+        let window = Arc::new(CorrectionWindow::with_system_clock(backend));
+        let expected = (raw.clone(), CorrectionStatus::ProtectedValue);
+        assert_eq!(window.apply(&raw, &[], WritingProfile::Codex), expected);
+        let mut reader = Proofreader::new(window, vec![], WritingProfile::Codex)?;
+        reader.observe(&Update::commit(
+            0,
+            FRAME,
+            &raw,
+            Some(BoundaryReason::Release),
+            SegmentStatus::Normal,
+        ));
+        assert_eq!(reader.apply(&raw, &[], WritingProfile::Codex), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn verbatim_session_enforces_literal_protection_in_correction_window() -> Result<(), SessionError> {
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    let backend = Arc::new(FnBackend(
+        |_raw: &str, _terms: &[String], _profile: WritingProfile, _ctx: &CorrectionContext<'_>| {
+            Ok(("Run /test 43".to_owned(), CorrectionStatus::Ok))
+        },
+    ));
+    let clock = Arc::new(FakeClock::new(1000));
+    let sink = Arc::new(VecSink::new());
+    let tracer = Arc::new(Tracer::new(
+        TraceConfig::until(200),
+        Arc::clone(&clock) as Arc<dyn TraceClock>,
+        Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
+    ));
+    let mut cfg = SessionConfig::new("verbatim-literals");
+    cfg.mode = TranscriptionMode::Verbatim;
+    cfg.correction = true;
+    let mut events = Vec::new();
+    struct VerbatimDecoder;
+    impl SegmentRecognizer for VerbatimDecoder {
+        fn decode(
+            &mut self,
+            _pcm: &[u8],
+            _final_decode: bool,
+        ) -> Result<DecodedSegment, StreamError> {
+            Ok(DecodedSegment::normal("Run /doc 42"))
+        }
+    }
+    let mut session = DictationSession::open(
+        cfg,
+        &BTreeMap::new(),
+        |_m, _p, _t| Ok(VerbatimDecoder),
+        Some(backend as Arc<dyn ProofreadBackend>),
+        None,
+        None::<fn(u32) -> Result<Segmenter, StreamError>>,
+        clock as Arc<dyn Clock>,
+        tracer,
+        |ev| events.push(ev),
+    )?;
+    session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+    session.finish(None, |ev| events.push(ev))?;
+
+    let final_event = events.iter().find_map(|ev| match ev {
+        SessionEvent::Final { text, status, .. } => Some((text.as_str(), *status)),
+        _ => None,
+    });
+    assert_eq!(
+        final_event,
+        Some(("Run /doc 42", CorrectionStatus::ProtectedValue))
+    );
+    Ok(())
+}
+
+#[test]
+fn non_ok_backend_status_always_forces_raw_text_across_window_and_sessions()
+-> Result<(), SessionError> {
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    struct FixedRawDecoder;
+    impl SegmentRecognizer for FixedRawDecoder {
+        fn decode(
+            &mut self,
+            _pcm: &[u8],
+            _final_decode: bool,
+        ) -> Result<DecodedSegment, StreamError> {
+            Ok(DecodedSegment::normal("Run /doc 42"))
+        }
+    }
+
+    for status in [
+        CorrectionStatus::ProtectedValue,
+        CorrectionStatus::Invalid,
+        CorrectionStatus::Incomplete,
+    ] {
+        let backend = Arc::new(FnBackend(
+            move |_raw: &str,
+                  _terms: &[String],
+                  _profile: WritingProfile,
+                  _ctx: &CorrectionContext<'_>| {
+                Ok(("Run /test 43".to_owned(), status))
+            },
+        ));
+
+        // 1. Direct CorrectionWindow::apply
+        let window =
+            CorrectionWindow::with_system_clock(Arc::clone(&backend) as Arc<dyn ProofreadBackend>);
+        assert_eq!(
+            window.apply("Run /doc 42", &[], WritingProfile::Codex),
+            ("Run /doc 42".to_owned(), status)
+        );
+
+        // 2. DictationSession in both Verbatim and Clean modes
+        for mode in [TranscriptionMode::Verbatim, TranscriptionMode::Clean] {
+            let clock = Arc::new(FakeClock::new(1000));
+            let sink = Arc::new(VecSink::new());
+            let tracer = Arc::new(Tracer::new(
+                TraceConfig::until(200),
+                Arc::clone(&clock) as Arc<dyn TraceClock>,
+                Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
+            ));
+            let mut cfg = SessionConfig::new("non-ok-forces-raw");
+            cfg.mode = mode;
+            cfg.correction = true;
+            let mut events = Vec::new();
+            let mut session = DictationSession::open(
+                cfg,
+                &BTreeMap::new(),
+                |_m, _p, _t| Ok(FixedRawDecoder),
+                Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
+                None,
+                None::<fn(u32) -> Result<Segmenter, StreamError>>,
+                clock as Arc<dyn Clock>,
+                tracer,
+                |ev| events.push(ev),
+            )?;
+            session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+            session.finish(None, |ev| events.push(ev))?;
+            let final_event = events.iter().find_map(|ev| match ev {
+                SessionEvent::Final { text, status, .. } => Some((text.as_str(), *status)),
+                _ => None,
+            });
+            assert_eq!(final_event, Some(("Run /doc 42", status)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_cancel_surfaces_panicked_proofreader_without_end_cancelled_25x()
+-> Result<(), SessionError> {
+    use std::sync::atomic::AtomicUsize;
+
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    for _ in 0..25 {
+        let early_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let early_bg = Arc::clone(&early_started);
+        let poison_lock = Arc::new(Mutex::new(()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+
+        let backend = Arc::new(FnBackend(
+            move |raw: &str,
+                  _terms: &[String],
+                  _profile: WritingProfile,
+                  _ctx: &CorrectionContext<'_>| {
+                let call_idx = calls_bg.fetch_add(1, Ordering::AcqRel);
+                let Ok(_guard) = poison_lock.lock() else {
+                    std::panic::resume_unwind(Box::new(
+                        "backend must never be reentered after poison",
+                    ));
+                };
+                if call_idx == 0 && raw == "Text here." {
+                    let (lock, cvar) = &*early_bg;
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = true;
+                        cvar.notify_all();
+                    }
+                    std::panic::resume_unwind(Box::new("simulated cancel panic with mutex"));
+                }
+                Ok((raw.to_uppercase(), CorrectionStatus::Ok))
+            },
+        ));
+
+        struct ScriptedDecoder(usize);
+        impl SegmentRecognizer for ScriptedDecoder {
+            fn decode(
+                &mut self,
+                _pcm: &[u8],
+                _final_decode: bool,
+            ) -> Result<DecodedSegment, StreamError> {
+                self.0 += 1;
+                let text = if self.0 == 1 {
+                    "Text here. Second draft"
+                } else {
+                    "Text here. Second draft grows."
+                };
+                Ok(DecodedSegment::normal(text))
+            }
+        }
+
+        let clock = Arc::new(FakeClock::new(1000));
+        let sink = Arc::new(VecSink::new());
+        let tracer = Arc::new(Tracer::new(
+            TraceConfig::until(200),
+            Arc::clone(&clock) as Arc<dyn TraceClock>,
+            Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
+        ));
+        let mut cfg = SessionConfig::new("explicit-cancel-panic");
+        cfg.mode = TranscriptionMode::Clean;
+        cfg.correction = true;
+        cfg.preview_ms = 20;
+        cfg.first_preview_ms = Some(20);
+        let mut events = Vec::new();
+        let mut session = DictationSession::open(
+            cfg,
+            &BTreeMap::new(),
+            |_m, _p, _t| Ok(ScriptedDecoder(0)),
+            Some(backend as Arc<dyn ProofreadBackend>),
+            None,
+            None::<fn(u32) -> Result<Segmenter, StreamError>>,
+            clock as Arc<dyn Clock>,
+            tracer,
+            |ev| events.push(ev),
+        )?;
+        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+        {
+            let (lock, cvar) = &*early_started;
+            if let Ok(guard) = lock.lock() {
+                let waited = cvar.wait_timeout_while(guard, Duration::from_secs(2), |s| !*s);
+                assert!(waited.is_ok_and(|(g, _)| *g));
+            }
+        }
+
+        let err = session.cancel(|ev| events.push(ev));
+        assert!(matches!(err, Err(SessionError::WorkerPanicked)));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            SessionEvent::EndCancelled { .. }
+                | SessionEvent::Final { .. }
+                | SessionEvent::End { .. }
+        )));
+        assert!(matches!(
+            session.cancel(|ev| events.push(ev)),
+            Err(SessionError::Terminated)
+        ));
+        assert!(matches!(
+            session.finish(None, |ev| events.push(ev)),
+            Err(SessionError::Terminated)
+        ));
+        assert!(matches!(
+            session.push_packet(&loud, true, None, |ev| events.push(ev)),
+            Err(SessionError::Terminated)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn earlier_pending_literal_blocks_crossing_across_clean_trailing_segment()
+-> Result<(), SessionError> {
+    for (first, second, third) in [
+        ("He said \"hello", "and then left.", "Next sentence here."),
+        ("Run `cargo", "test now.", "Next sentence here."),
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let backend = Arc::new(FnBackend(
+            move |raw: &str,
+                  _terms: &[String],
+                  _profile: WritingProfile,
+                  _ctx: &CorrectionContext<'_>| {
+                if let Ok(mut guard) = calls_ref.lock() {
+                    guard.push(raw.to_owned());
+                }
+                Ok((raw.to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+        let mut reader = Proofreader::with_backend(backend, Vec::new(), WritingProfile::Codex)?;
+        reader.observe(&Update::commit(
+            0,
+            320,
+            first,
+            Some(BoundaryReason::Limit),
+            SegmentStatus::Normal,
+        ));
+        reader.observe(&Update::commit(
+            320,
+            640,
+            second,
+            Some(BoundaryReason::Pause),
+            SegmentStatus::Normal,
+        ));
+        reader.observe(&Update::preview(640, 960, third));
+        assert_eq!(reader.sent_early(), 0);
+        reader.observe(&Update::commit(
+            640,
+            1280,
+            third,
+            Some(BoundaryReason::Release),
+            SegmentStatus::Normal,
+        ));
+        let raw = format!("{first} {second} {third}");
+        assert_eq!(
+            reader.apply(&raw, &[], WritingProfile::Codex),
+            (raw.clone(), CorrectionStatus::Ok)
+        );
+        assert_eq!(reader.sent_early(), 0);
+        let recorded = calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(recorded, vec![raw]);
+        reader.close()?;
+    }
+
+    // Clean multi-segment pending blocks still cross and reset state for later crossings.
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_ref = Arc::clone(&calls);
+    let backend = Arc::new(FnBackend(
+        move |raw: &str,
+              _terms: &[String],
+              _profile: WritingProfile,
+              _ctx: &CorrectionContext<'_>| {
+            if let Ok(mut guard) = calls_ref.lock() {
+                guard.push(raw.to_owned());
+            }
+            Ok((raw.to_owned(), CorrectionStatus::Ok))
+        },
+    ));
+    let mut reader = Proofreader::with_backend(backend, Vec::new(), WritingProfile::Codex)?;
+    reader.observe(&Update::commit(
+        0,
+        320,
+        "First clause",
+        Some(BoundaryReason::Limit),
+        SegmentStatus::Normal,
+    ));
+    reader.observe(&Update::commit(
+        320,
+        640,
+        "ends cleanly.",
+        Some(BoundaryReason::Pause),
+        SegmentStatus::Normal,
+    ));
+    reader.observe(&Update::preview(640, 960, "Next sentence here."));
+    assert!(reader.wait_active(Duration::from_secs(2)));
+    assert_eq!(reader.sent_early(), 1);
+    reader.observe(&Update::commit(
+        640,
+        1280,
+        "Next sentence here.",
+        Some(BoundaryReason::Pause),
+        SegmentStatus::Normal,
+    ));
+    reader.observe(&Update::preview(1280, 1600, "Final sentence here."));
+    assert!(reader.wait_active(Duration::from_secs(2)));
+    assert_eq!(reader.sent_early(), 2);
+    reader.observe(&Update::commit(
+        1280,
+        1920,
+        "Final sentence here.",
+        Some(BoundaryReason::Release),
+        SegmentStatus::Normal,
+    ));
+    let raw = "First clause ends cleanly. Next sentence here. Final sentence here.";
+    assert_eq!(
+        reader.apply(raw, &[], WritingProfile::Codex),
+        (raw.to_owned(), CorrectionStatus::Ok)
+    );
+    reader.close()?;
+    Ok(())
+}
+
+#[test]
+fn session_error_reports_each_cause_once() {
+    let ctx_err = SessionError::ContextTooLong(ContextTooLong::new("budget exceeded"));
+    assert!(ctx_err.source().is_none());
+    assert_eq!(
+        format!("{:#}", anyhow::Error::from(ctx_err)),
+        "budget exceeded"
+    );
+
+    let prompt_err = SessionError::Prompt(PromptError::EmptyTerm);
+    assert!(prompt_err.source().is_none());
+    assert_eq!(
+        format!("{:#}", anyhow::Error::from(prompt_err)),
+        "expected a sequence of nonempty written forms"
+    );
+
+    let io_prompt_err = SessionError::Prompt(PromptError::Io {
+        path: std::path::PathBuf::from("profiles.json"),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
+    });
+    assert_eq!(
+        io_prompt_err.source().map(ToString::to_string),
+        Some("missing file".to_owned())
+    );
+    assert_eq!(
+        format!("{:#}", anyhow::Error::from(io_prompt_err)),
+        "failed to read profiles file profiles.json: missing file"
+    );
+
+    let stream_err = SessionError::Stream(StreamError::Decode("boom".to_owned()));
+    assert!(stream_err.source().is_none());
+    assert_eq!(
+        format!("{:#}", anyhow::Error::from(stream_err)),
+        "decode error: boom"
+    );
+}

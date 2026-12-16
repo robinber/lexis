@@ -1,0 +1,6 @@
+[
+  ["space", "First sentence.", " ", "Second sentence."],
+  ["space", "First sentence.", "  ", "Second sentence."],
+  ["compact", "今日は晴れです。", "", "青い空です。"],
+  ["compact", "今天是晴天。", "", "明天也会晴。"]
+]

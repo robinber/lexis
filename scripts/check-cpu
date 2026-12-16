@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Exercise the product without a GPU, weights, or the research archive.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export CARGO_BUILD_WARNINGS=deny
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+cargo deny check
+./scripts/test-docker-start

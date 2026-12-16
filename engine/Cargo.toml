@@ -1,0 +1,43 @@
+[package]
+name = "lexis-engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+links = "lexis_llama"
+
+[features]
+default = []
+native-gpu = []
+test-support = []
+
+# The workspace forbids unsafe code. Only this package can opt in, and only
+# its private native FFI modules may relax this deny level.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+raw_borrows_via_references = "deny"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.rustdoc]
+bare_urls = "deny"
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"

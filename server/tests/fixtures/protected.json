@@ -1,0 +1,102 @@
+[
+  {
+    "raw": "用/doc继续",
+    "literals": ["/doc"],
+    "accepted": "请用/doc继续操作。",
+    "rejected": ["用/test继续", "用doc继续", "用/docx继续"]
+  },
+  {
+    "raw": "まず/docを開く",
+    "literals": ["/doc"],
+    "accepted": "先に/docを開きます。",
+    "rejected": ["まず/Docを開く", "まず/doc:editを開く"]
+  },
+  {
+    "raw": "执行/工具:sync后检查/agent.run:check",
+    "literals": ["/工具:sync", "/agent.run:check"],
+    "accepted": "请执行/工具:sync后再检查/agent.run:check。",
+    "rejected": ["执行/工:sync后检查/agent.run:check", "执行/工具:sync后检查/agent.run:delete"]
+  },
+  {
+    "raw": "lancer /cafe\u0301x/Δelta-2",
+    "literals": ["/cafe\u0301x/Δelta-2"],
+    "accepted": "Lancer /cafe\u0301x/Δelta-2.",
+    "rejected": ["lancer /cafe\u0301y/Δelta-2", "lancer /caféx/Δelta-2", "lancer /cafex/Δelta-2"]
+  },
+  {
+    "raw": "版本v1.2-rc.3发布后用/doc升级到V2.0版本",
+    "literals": ["v1.2-rc.3", "/doc", "V2.0"],
+    "accepted": "版本v1.2-rc.3发布后，请用/doc升级至V2.0。",
+    "rejected": ["版本v1.2-rc.2发布后用/doc升级到V2.0版本", "版本v1.2-rc.3发布后用/doc升级到2.0版本"]
+  },
+  {
+    "raw": "installe v2.4+be\u0302ta.1",
+    "literals": ["v2.4+be\u0302ta.1"],
+    "accepted": "Installe v2.4+be\u0302ta.1.",
+    "rejected": ["installe v2.4+be\u0302ta.2", "installe v2.4+bêta.1"]
+  },
+  {
+    "raw": "اضبط ١٫٥ أو ١٬٠٠٠٫٥",
+    "literals": ["١٫٥", "١٬٠٠٠٫٥"],
+    "accepted": "اضبط القيمة ١٫٥ أو ١٬٠٠٠٫٥.",
+    "rejected": ["اضبط ١ ٥ أو ١٬٠٠٠٫٥", "اضبط ١٫٥ أو ١ ٠٠٠٫٥", "اضبط ١٫٥ أو ١٫٠٠٠٫٥"]
+  },
+  {
+    "raw": "القيمة −٫٥e+٣",
+    "literals": ["−٫٥e+٣"],
+    "accepted": "القيمة هي −٫٥e+٣.",
+    "rejected": ["القيمة ٫٥e+٣", "القيمة −٫٥e-٣"]
+  },
+  {
+    "raw": "比率−١٫٥倍",
+    "literals": ["−١٫٥"],
+    "accepted": "设为−١٫٥倍。",
+    "rejected": ["比率١٫٥倍", "比率−١ ٥倍"]
+  },
+  {
+    "raw": "/src/read中文A.txt",
+    "literals": ["/src/read中文A.txt"],
+    "accepted": "Lire /src/read中文A.txt.",
+    "rejected": ["/src/read中文B.log", "/src/read英文A.txt", "/src/read中文A.log"]
+  },
+  {
+    "raw": "打开/src/read中文A.txt后",
+    "literals": ["/src/read中文A.txt"],
+    "accepted": "请打开/src/read中文A.txt再检查。",
+    "rejected": ["打开/src/read中文B.log后", "打开/src/read中文A.log后"]
+  },
+  {
+    "raw": "/src/read中文/next /src/read中文.txt /build-東京",
+    "literals": ["/src/read中文/next", "/src/read中文.txt", "/build-東京"],
+    "accepted": "Lire /src/read中文/next, /src/read中文.txt et /build-東京.",
+    "rejected": [
+      "/src/read英文/next /src/read中文.txt /build-東京",
+      "/src/read中文/next /src/read中文.log /build-東京",
+      "/src/read中文/next /src/read中文.txt /build-大阪"
+    ]
+  },
+  {
+    "raw": "版本v1.2-rc中文.1发布",
+    "literals": ["v1.2-rc中文.1"],
+    "accepted": "新版本v1.2-rc中文.1已发布。",
+    "rejected": ["版本v1.2-rc英文.1发布", "版本v1.2-rc中文.2发布"]
+  },
+  {
+    "raw": "v1.2-rc中文A.1 v1.2+build東京",
+    "literals": ["v1.2-rc中文A.1", "v1.2+build東京"],
+    "accepted": "Tester v1.2-rc中文A.1 et v1.2+build東京.",
+    "rejected": ["v1.2-rc中文B.1 v1.2+build東京", "v1.2-rc中文A.1 v1.2+build大阪"]
+  },
+  {
+    "raw": "الحرارة−١٫٥",
+    "literals": ["−١٫٥"],
+    "accepted": "الحرارة −١٫٥.",
+    "rejected": ["الحرارة+١٫٥", "الحرارة١٫٥", "الحرارة-١٫٥"]
+  },
+  {
+    "raw": "a/b et α/β",
+    "literals": [],
+    "accepted": "A/B et γ/δ.",
+    "rejected": ["a /b et α/β"]
+  }
+]

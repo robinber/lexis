@@ -1,0 +1,114 @@
+[
+  {
+    "code": "fr",
+    "join": "space",
+    "abbreviations": ["Mme", "Mlle", "etc", "réf"],
+    "accept": [
+      ["Le train arrive.", " ", "Demain nous partons."],
+      ["Le train arrive.", "  ", "Demain nous partons."],
+      ["Le train arrive.", "\u00a0", "Demain nous partons."],
+      ["Tout va bien !", "\u202f", "Nous repartons bientôt."],
+      ["Voici le départ.", "\t", "Le train arrive."],
+      ["Tout va bien.", "\r\n", "Le train arrive."],
+      ["Un autre exemple.", "\u3000", "La suite demain."],
+      ["Je contacte Mme. Martin en premier.", " ", "La suite demain."],
+      ["L’eau coule vite.", " ", "Nouvelle phrase."]
+    ],
+    "reject": [
+      ["Je contacte MME.", "Martin en premier."],
+      ["Consulte la réf.", "Nous en reparlerons."],
+      ["La version 5.2.", "Voici la suite."],
+      ["Elle dit « Première phrase.", "Seconde phrase. »"],
+      ["Un instant...", "Nous verrons demain."],
+      ["Tout va bien ?!", "Nous en reparlerons."],
+      ["Le train arrive.", "nous sommes prêts."],
+      ["Le train arrive.", "Demain"]
+    ]
+  },
+  {
+    "code": "en",
+    "join": "space",
+    "abbreviations": ["Prof", "Mrs"],
+    "accept": [
+      ["I've installed 5.2 today.", " ", "Next step."],
+      ["Run /agent:explain now.", " ", "Next task."]
+    ],
+    "reject": [
+      ["Please meet Dr.", "Jane Smith."],
+      ["Please meet Mrs.", "Jane Smith."],
+      ["Run /folder/file now.", "Next task."],
+      ["Visit example.org to continue.", "Next step."],
+      ["Text here.", "Next user@example.com"],
+      ["Text here.", "Next ?"],
+      ["A little more", "Next step."]
+    ]
+  },
+  {
+    "code": "de",
+    "join": "space",
+    "abbreviations": ["Prof", "bzw"],
+    "accept": [["Der Zug kommt.", " ", "Wir fahren morgen."]],
+    "reject": [
+      ["Besuchen Sie Prof.", "Müller am Freitag."],
+      ["Sie sagt „Guten Morgen.", "Wie geht es dir?“"]
+    ]
+  },
+  {
+    "code": "es",
+    "join": "space",
+    "abbreviations": ["Dra", "Sra"],
+    "accept": [
+      ["¿Qué tal?", " ", "¡Muy bien!"],
+      ["Todo listo.", " ", "¿Qué hacemos ahora?"]
+    ],
+    "reject": [
+      ["Llegó la Dra.", "García esta mañana."],
+      ["Llegó el Sr.", "García esta mañana."]
+    ]
+  },
+  {
+    "code": "ja",
+    "join": "compact",
+    "abbreviations": [],
+    "accept": [
+      ["こんにちは。", "", "次の文です！"],
+      ["今日は晴れです。", "\u3000", "明日も晴れます。"]
+    ],
+    "reject": [
+      ["最初の文。", "次"],
+      ["彼は「元気です。", "大丈夫です」と言った。"],
+      ["大丈夫？！", "次の文です。"]
+    ]
+  },
+  {
+    "code": "zh",
+    "join": "compact",
+    "abbreviations": [],
+    "accept": [
+      ["你好。", "", "今天怎么样？很好！"],
+      ["天气好吗？", "", "今天很好！"]
+    ],
+    "reject": [
+      ["你好。", "今"],
+      ["你好。", "今。 明"],
+      ["你好。", "今。明"],
+      ["你好。", "A"],
+      ["今天很好。", "1234"],
+      ["你好。", "“今天很好。”"]
+    ]
+  },
+  {
+    "code": "ar",
+    "join": "space",
+    "abbreviations": [],
+    "accept": [
+      ["مرحبا بالعالم.", " ", "كيف حالك؟"],
+      ["كيف حالك؟", "", "أنا بخير!"]
+    ],
+    "reject": [
+      ["كيف حالك؟", "أنا"],
+      ["الجو جميل.", "1234 اليوم"],
+      ["الجو جميل.", "غدا؟"]
+    ]
+  }
+]

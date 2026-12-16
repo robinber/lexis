@@ -1,0 +1,811 @@
+//! Exercise the real CLI against a loopback WebSocket, without a GPU or a microphone.
+#![cfg(test)]
+
+use std::fs;
+use std::path::Path;
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::time::timeout;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+const CLI: &str = env!("CARGO_BIN_EXE_lexis-cli");
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Case {
+    Replay,
+    BrokenStdout,
+    ResetAfterUpgrade,
+    PreviewInterval(u16),
+    PreviewDisplayReplace,
+    PreviewDisplayDeferOne,
+    PreviewDisplayDeferOneJson,
+    ChangedDisabled,
+    UnexpectedCorrection,
+    Corrected,
+    ChangedFallback,
+    NeedsReview,
+    FinalNeedsReview,
+    MissingStatus,
+    NonStringStatus,
+    UnsupportedLegacyStatus,
+    UnsupportedLegacyStatusJson,
+    UnsupportedUnknownStatus,
+    UnsupportedUnknownStatusJson,
+    LegacyEnd,
+    CancelledEnd,
+    CancelledEndWithCount,
+    CancelledEndWithCountJson,
+    UnknownEndStatus,
+    NullEndStatus,
+    WrongEnd,
+    WrongSession,
+    Busy,
+    #[cfg(unix)]
+    Microphone,
+    #[cfg(unix)]
+    MicOddByteCtrlC,
+    #[cfg(unix)]
+    MicDisconnect,
+    #[cfg(unix)]
+    SecondCtrlCFinish,
+}
+
+fn wav(path: &Path, rate: u32) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for _ in 0..321 {
+        writer.write_sample(0x1234_i16)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fake_mic(dir: &Path, command: &mut Command, bytes: usize) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = dir.join("ffmpeg");
+    // Captured bytes followed by a blocked capture. No real device is opened.
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\n/bin/dd if=/dev/zero bs={bytes} count=1 2>/dev/null\nexec /bin/sleep 15\n"
+        ),
+    )?;
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    command.env("PATH", dir).args(["--mic", "--device", "2"]);
+    Ok(())
+}
+
+async fn exchange(case: Case, dir: &Path) -> Result<Output> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut command = Command::new(CLI);
+    command
+        .arg("--url")
+        .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+        .arg("--dictionary")
+        .arg(dir.join("terms"))
+        .args(["--term", "/doc", "--term", "Tokyo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    fs::write(dir.join("terms"), "\u{feff} Tokio \r\n\nAPI REST\n")?;
+    match case {
+        #[cfg(unix)]
+        Case::Microphone | Case::MicDisconnect | Case::SecondCtrlCFinish => {
+            fake_mic(dir, &mut command, 640)?;
+        }
+        #[cfg(unix)]
+        Case::MicOddByteCtrlC => fake_mic(dir, &mut command, 641)?,
+        _ => {
+            wav(&dir.join("speech"), 16_000)?;
+            command.arg("--wav").arg(dir.join("speech"));
+        }
+    }
+    if matches!(
+        case,
+        Case::Replay
+            | Case::PreviewDisplayDeferOneJson
+            | Case::UnsupportedLegacyStatusJson
+            | Case::UnsupportedUnknownStatusJson
+            | Case::CancelledEndWithCountJson
+    ) {
+        command.arg("--json");
+    }
+    if let Case::PreviewInterval(ms) = case {
+        command.arg("--preview-ms").arg(ms.to_string());
+    }
+    match case {
+        Case::PreviewDisplayReplace => {
+            command.args(["--preview-display", "replace"]);
+        }
+        Case::PreviewDisplayDeferOne | Case::PreviewDisplayDeferOneJson => {
+            command.args(["--preview-display", "defer-one"]);
+        }
+        _ => {}
+    }
+    let correct = matches!(case, Case::Corrected | Case::ChangedFallback);
+    if correct {
+        command.arg("--correction");
+    }
+    let mut child = command.spawn()?;
+    if case == Case::BrokenStdout {
+        drop(child.stdout.take());
+    }
+    #[cfg(unix)]
+    let pid = child.id().context("no pid")?;
+    let server = async {
+        let tcp = listener.accept().await?.0;
+        let ws = accept_async(tcp).await?;
+        if case == Case::ResetAfterUpgrade {
+            drop(ws);
+            return Ok(());
+        }
+        let mut ws = ws;
+        let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+        let id = &open["id"];
+        assert_eq!(open.as_object().map(serde_json::Map::len), Some(8));
+        assert!(open.get("preview_display").is_none());
+        assert_eq!(open["op"], "open");
+        assert_eq!(
+            open["dictionary"],
+            json!(["Tokio", "API REST", "/doc", "Tokyo"])
+        );
+        assert_eq!(open["profile"], "codex");
+        assert_eq!(open["first_preview_ms"], 240);
+        match case {
+            Case::PreviewInterval(ms) => assert_eq!(open["preview_ms"], ms),
+            _ => assert_eq!(open["preview_ms"], 480),
+        }
+        if case == Case::Busy {
+            ws.send(Message::text(r#"{"kind":"error","message":"worker busy"}"#))
+                .await?;
+            return Ok::<(), anyhow::Error>(());
+        }
+        assert_eq!(open["mode"], "clean");
+        assert_eq!(open["correction"], correct);
+        let opened_id = if case == Case::WrongSession {
+            json!("other")
+        } else {
+            id.clone()
+        };
+        ws.send(Message::text(
+            json!({
+                "kind":"opened","id":opened_id,"mode":"clean","correction":correct,"dictionary_size":4
+            })
+            .to_string(),
+        ))
+        .await?;
+        if case == Case::WrongSession {
+            return Ok(());
+        }
+        let first = ws.next().await.context("audio")??;
+        #[cfg(unix)]
+        if case == Case::MicDisconnect {
+            ws.close(None).await?;
+            return Ok(());
+        }
+        let preview_text = if matches!(
+            case,
+            Case::PreviewDisplayDeferOne | Case::PreviewDisplayDeferOneJson
+        ) {
+            "API REST"
+        } else {
+            "API"
+        };
+        ws.send(Message::text(
+            json!({"kind":"preview","id":id,"text":preview_text}).to_string(),
+        ))
+        .await?;
+        let samples = match case {
+            #[cfg(unix)]
+            Case::Microphone | Case::MicOddByteCtrlC | Case::SecondCtrlCFinish => {
+                assert_eq!(first, Message::binary(vec![0; 640]));
+                let status = Command::new("/bin/kill")
+                    .arg("-INT")
+                    .arg(pid.to_string())
+                    .status()
+                    .await?;
+                assert!(status.success());
+                320
+            }
+            _ => {
+                assert_eq!(first, Message::binary([0x34, 0x12].repeat(320)));
+                assert_eq!(
+                    ws.next().await.context("partial")??,
+                    Message::binary(vec![0x34, 0x12])
+                );
+                if case == Case::WrongEnd { 320 } else { 321 }
+            }
+        };
+        let finish: Value = serde_json::from_str(ws.next().await.context("finish")??.to_text()?)?;
+        assert_eq!(finish, json!({"op":"finish"}));
+        if case == Case::CancelledEnd {
+            ws.send(Message::text(
+                json!({"kind":"end","id":id,"status":"cancelled"}).to_string(),
+            ))
+            .await?;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if case == Case::SecondCtrlCFinish {
+            let status = Command::new("/bin/kill")
+                .arg("-INT")
+                .arg(pid.to_string())
+                .status()
+                .await?;
+            assert!(status.success());
+            let _ = ws.next().await;
+            return Ok(());
+        }
+        let text = match case {
+            Case::ChangedDisabled
+            | Case::UnexpectedCorrection
+            | Case::Corrected
+            | Case::ChangedFallback => "API REST.",
+            _ => "API REST",
+        };
+        let mut final_event = json!({"kind":"final","id":id,"text":text});
+        match case {
+            Case::UnexpectedCorrection | Case::Corrected => {
+                final_event["status"] = json!("ok");
+            }
+            Case::ChangedFallback => {
+                final_event["status"] = json!("unavailable");
+            }
+            Case::NeedsReview | Case::FinalNeedsReview => {
+                final_event["status"] = json!("needs_review");
+            }
+            Case::MissingStatus => {}
+            Case::NonStringStatus => {
+                final_event["status"] = json!(42);
+            }
+            Case::UnsupportedLegacyStatus | Case::UnsupportedLegacyStatusJson => {
+                final_event["status"] = json!("segment_à_revoir");
+            }
+            Case::UnsupportedUnknownStatus | Case::UnsupportedUnknownStatusJson => {
+                final_event["status"] = json!("unknown_status");
+            }
+            _ => {
+                final_event["status"] = json!("disabled");
+            }
+        }
+        let mut end = json!({"kind":"end","id":id,"end":samples});
+        match case {
+            Case::LegacyEnd => {}
+            Case::CancelledEndWithCount | Case::CancelledEndWithCountJson => {
+                end["status"] = json!("cancelled");
+            }
+            Case::UnknownEndStatus => end["status"] = json!("unknown"),
+            Case::NullEndStatus => end["status"] = Value::Null,
+            _ => end["status"] = json!("normal"),
+        }
+        for event in [
+            json!({"kind":"raw","id":id,"text":"API REST","needs_review":case == Case::NeedsReview}),
+            final_event,
+            end,
+        ] {
+            ws.send(Message::text(event.to_string())).await?;
+        }
+        Ok(())
+    };
+    let (result, output) = tokio::join!(server, child.wait_with_output());
+    result?;
+    Ok(output?)
+}
+
+async fn exercise(case: Case) -> Result<Output> {
+    let dir = std::env::temp_dir().join(format!("lexis-cli-{}-{case:?}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let result = timeout(Duration::from_secs(8), exchange(case, &dir)).await;
+    fs::remove_dir_all(&dir)?;
+    result?
+}
+
+#[tokio::test]
+async fn only_requested_successful_correction_can_change_raw_text() -> Result<()> {
+    for case in [
+        Case::ChangedDisabled,
+        Case::UnexpectedCorrection,
+        Case::ChangedFallback,
+    ] {
+        let output = exercise(case).await?;
+        assert_eq!(output.status.code(), Some(1), "{case:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("unexpected transcript change"));
+    }
+    let output = exercise(Case::Corrected).await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"API REST.\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_interval_changes_only_the_recurring_interval() -> Result<()> {
+    for ms in [20, 960, u16::MAX] {
+        let output = exercise(Case::PreviewInterval(ms)).await?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"API REST\n");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_preview_intervals_fail_before_opening_audio() -> Result<()> {
+    for ms in ["0", "19", "65536", "bad"] {
+        let output = Command::new(CLI)
+            .args(["--wav", "missing.wav", "--preview-ms", ms])
+            .output()
+            .await?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("--preview-ms"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_display_keeps_open_payload_json_events_and_stdout_unchanged() -> Result<()> {
+    for case in [Case::PreviewDisplayReplace, Case::PreviewDisplayDeferOne] {
+        let output = exercise(case).await?;
+        assert!(output.status.success(), "{case:?}: {output:?}");
+        assert_eq!(output.stdout, b"API REST\n");
+    }
+    let output = exercise(Case::PreviewDisplayDeferOneJson).await?;
+    assert!(output.status.success(), "{output:?}");
+    let events: Vec<Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events[1]["kind"], "preview");
+    assert_eq!(events[1]["text"], "API REST");
+    assert_eq!(events[3]["kind"], "final");
+    assert_eq!(events[3]["text"], "API REST");
+    let end = events.last().context("missing end")?;
+    assert!(end["first_preview_ms"].is_number(), "{end}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_preview_display_fails_before_opening_audio() -> Result<()> {
+    for value in ["bad", "defer_one", "hold", ""] {
+        let output = Command::new(CLI)
+            .args(["--wav", "missing.wav", "--preview-display", value])
+            .output()
+            .await?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("--preview-display"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn streamed_wav_preserves_tail_and_reports_local_timings() -> Result<()> {
+    let output = exercise(Case::Replay).await?;
+    assert!(output.status.success(), "{output:?}");
+    let events: Vec<Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let kinds: Vec<_> = events.iter().map(|event| &event["kind"]).collect();
+    assert_eq!(kinds, ["opened", "preview", "raw", "final", "end"]);
+    assert_eq!(events[3]["status"], "disabled");
+    let end = events.last().context("missing end")?;
+    for field in [
+        "first_preview_ms",
+        "preview_from_start_ms",
+        "raw_tail_ms",
+        "final_tail_ms",
+    ] {
+        assert!(end[field].is_number(), "{end}");
+    }
+    assert_eq!(end["end"], 321);
+    assert_eq!(end["status"], "normal");
+    Ok(())
+}
+
+#[tokio::test]
+async fn end_status_must_be_normal_if_present() -> Result<()> {
+    let legacy = exercise(Case::LegacyEnd).await?;
+    assert!(legacy.status.success(), "{legacy:?}");
+    assert_eq!(legacy.stdout, b"API REST\n");
+
+    for case in [
+        Case::CancelledEndWithCount,
+        Case::CancelledEnd,
+        Case::UnknownEndStatus,
+        Case::NullEndStatus,
+    ] {
+        let output = exercise(case).await?;
+        assert_eq!(output.status.code(), Some(1), "{case:?}");
+        assert!(output.stdout.is_empty(), "{case:?}");
+        assert!(String::from_utf8(output.stderr)?.contains("unexpected end status"));
+    }
+
+    let output = exercise(Case::CancelledEndWithCountJson).await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr)?.contains("unexpected end status"));
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
+        assert_ne!(serde_json::from_str::<Value>(line)?["kind"], "end");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_on_microphone_flushes_and_prints_only_final() -> Result<()> {
+    let output = exercise(Case::Microphone).await?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"API REST\n");
+    assert!(String::from_utf8(output.stderr)?.contains("Microphone active."));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_on_odd_byte_pipe_read_flushes_complete_samples() -> Result<()> {
+    let output = exercise(Case::MicOddByteCtrlC).await?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"API REST\n");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("Microphone active."));
+    assert!(!stderr.contains("incomplete PCM16 sample"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn second_ctrl_c_aborts_stalled_finish_immediately() -> Result<()> {
+    let started = std::time::Instant::now();
+    let output = exercise(Case::SecondCtrlCFinish).await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "CLI took {:?} after second Ctrl+C",
+        started.elapsed()
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)?.contains("interrupted"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lost_socket_stops_the_microphone_during_capture() -> Result<()> {
+    // The injected recorder holds stderr open for 15 s. Finishing before the
+    // 8 s harness timeout requires reaping it even on the failed WS read.
+    let output = exercise(Case::MicDisconnect).await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)?.contains("interrupted"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_errors_or_inconsistent_sample_counts_fail_closed() -> Result<()> {
+    for case in [
+        Case::Busy,
+        Case::WrongSession,
+        Case::WrongEnd,
+        Case::ResetAfterUpgrade,
+    ] {
+        let output = exercise(case).await?;
+        assert_eq!(output.status.code(), Some(1), "{case:?}");
+        assert!(!output.stderr.is_empty(), "{case:?}");
+        assert!(output.stdout.is_empty(), "{case:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_stdout_pipe_exits_with_success() -> Result<()> {
+    let output = exercise(Case::BrokenStdout).await?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_dictation_is_never_printed_as_a_success() -> Result<()> {
+    for case in [Case::NeedsReview, Case::FinalNeedsReview] {
+        let output = exercise(case).await?;
+        assert_eq!(output.status.code(), Some(1), "{case:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("needs review"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_or_non_string_status_fails_closed() -> Result<()> {
+    for case in [Case::MissingStatus, Case::NonStringStatus] {
+        let output = exercise(case).await?;
+        assert_eq!(output.status.code(), Some(1), "{case:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("missing transcription status"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_status_fails_closed_in_text_and_json_modes() -> Result<()> {
+    for case in [
+        Case::UnsupportedLegacyStatus,
+        Case::UnsupportedUnknownStatus,
+    ] {
+        let output = exercise(case).await?;
+        assert_eq!(output.status.code(), Some(1), "{case:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("unsupported transcription status"));
+    }
+    for case in [
+        Case::UnsupportedLegacyStatusJson,
+        Case::UnsupportedUnknownStatusJson,
+    ] {
+        let output = exercise(case).await?;
+        assert_eq!(output.status.code(), Some(1), "{case:?}");
+        assert!(String::from_utf8(output.stderr)?.contains("unsupported transcription status"));
+        let events: Vec<Value> = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event["kind"].as_str(), Some("final" | "end"))),
+            "{events:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn help_describes_dictation_and_replay_in_english() -> Result<()> {
+    let output = Command::new(CLI).arg("--help").output().await?;
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let help = String::from_utf8(output.stdout)?;
+    assert!(help.contains("Dictate on macOS or replay a WAV file in real time"));
+    assert!(help.contains("Press Ctrl+C to finish"));
+    assert!(help.contains("Lexis server URL"));
+    assert!(help.contains("one term per line"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_input_fails_before_network_or_capture() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("lexis-bad-wav-{}", std::process::id()));
+    fs::create_dir(&path)?;
+    let input = path.join("speech");
+    wav(&input, 44_100)?;
+    let invalid = Command::new(CLI).arg("--wav").arg(&input).output().await?;
+    fs::remove_dir_all(path)?;
+    assert_eq!(invalid.status.code(), Some(1));
+    let stderr = String::from_utf8(invalid.stderr)?;
+    assert!(stderr.contains("Lexis —"));
+    assert!(stderr.contains("PCM16"));
+    let conflict = Command::new(CLI)
+        .args(["--wav", "x", "--mic"])
+        .output()
+        .await?;
+    assert_eq!(conflict.status.code(), Some(2));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backpressured_json_stdout_pipe_stays_interruptible() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("lexis-cli-slow-stdout-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+
+    let outcome = timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        fake_mic(&dir, &mut command, 640)?;
+        let mut child = command.spawn()?;
+        let pid = child.id().context("no pid")?;
+        let stdout = child.stdout.take().context("missing stdout")?;
+        let mut stderr_pipe = child.stderr.take().context("missing stderr")?;
+
+        let server = async {
+            let tcp = listener.accept().await?.0;
+            let mut ws = accept_async(tcp).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            let id = &open["id"];
+            ws.send(Message::text(
+                json!({
+                    "kind": "opened",
+                    "id": id,
+                    "mode": "clean",
+                    "correction": false,
+                    "dictionary_size": 0,
+                })
+                .to_string(),
+            ))
+            .await?;
+            let first = ws.next().await.context("audio")??;
+            assert_eq!(first, Message::binary(vec![0; 640]));
+            // 512 KiB exceeds the OS pipe buffer, stalling stdout until read.
+            ws.send(Message::text(
+                json!({
+                    "kind": "preview",
+                    "id": id,
+                    "text": "a".repeat(512 * 1024),
+                })
+                .to_string(),
+            ))
+            .await?;
+            // Keep the socket open until the client drops after SIGINT.
+            let _ = ws.next().await;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let client = async {
+            let mut reader = BufReader::new(stdout);
+            let mut opened = String::new();
+            reader.read_line(&mut opened).await?;
+            assert!(opened.contains(r#""kind":"opened""#), "{opened}");
+            // Reading a single byte proves the client started writing the 512 KiB preview
+            // and is now backpressured on the full OS pipe buffer.
+            let mut first_byte = [0_u8; 1];
+            reader.read_exact(&mut first_byte).await?;
+            assert_eq!(first_byte, [b'{']);
+
+            let started = std::time::Instant::now();
+            let signal = Command::new("/bin/kill")
+                .arg("-INT")
+                .arg(pid.to_string())
+                .status()
+                .await?;
+            assert!(signal.success());
+
+            let status = child.wait().await?;
+            let elapsed = started.elapsed();
+            let mut stderr = String::new();
+            stderr_pipe.read_to_string(&mut stderr).await?;
+            // Keep reader alive until the child exits so stdout stays backpressured, not EPIPE.
+            drop(reader);
+            Ok::<_, anyhow::Error>((status, elapsed, stderr))
+        };
+
+        let (server_res, client_res) = tokio::join!(server, client);
+        server_res?;
+        client_res
+    })
+    .await;
+
+    let _ = fs::remove_dir_all(&dir);
+    let (status, elapsed, stderr) = outcome??;
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "CLI took {elapsed:?} to interrupt while stdout was backpressured"
+    );
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("interrupted"), "{stderr}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mic_json_broken_stdout_pipe_during_capture_exits_with_success() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("lexis-cli-mic-epipe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+
+    let outcome = timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        fake_mic(&dir, &mut command, 640)?;
+        let mut child = command.spawn()?;
+        let stdout = child.stdout.take().context("missing stdout")?;
+        let mut stderr_pipe = child.stderr.take().context("missing stderr")?;
+        let (closed_tx, mut closed_rx) = tokio::io::duplex(1);
+
+        let server = async {
+            let tcp = listener.accept().await?.0;
+            let mut ws = accept_async(tcp).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            let id = &open["id"];
+            ws.send(Message::text(
+                json!({
+                    "kind": "opened",
+                    "id": id,
+                    "mode": "clean",
+                    "correction": false,
+                    "dictionary_size": 0,
+                })
+                .to_string(),
+            ))
+            .await?;
+            let first = ws.next().await.context("audio")??;
+            assert_eq!(first, Message::binary(vec![0; 640]));
+            // Wait until the client side has closed stdout so the preview write deterministically hits EPIPE.
+            let _ = closed_rx.read(&mut [0_u8; 1]).await;
+            let _ = ws
+                .send(Message::text(
+                    json!({"kind": "preview", "id": id, "text": "hello"}).to_string(),
+                ))
+                .await;
+            let _ = ws.next().await;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let client = async {
+            let mut reader = BufReader::new(stdout);
+            let mut opened = String::new();
+            reader.read_line(&mut opened).await?;
+            assert!(opened.contains(r#""kind":"opened""#), "{opened}");
+            // Close stdout while fake ffmpeg is still running, then signal the server.
+            drop(reader);
+            drop(closed_tx);
+            let status = child.wait().await?;
+            let mut stderr = String::new();
+            stderr_pipe.read_to_string(&mut stderr).await?;
+            Ok::<_, anyhow::Error>((status, stderr))
+        };
+
+        let (server_res, client_res) = tokio::join!(server, client);
+        server_res?;
+        client_res
+    })
+    .await;
+
+    let _ = fs::remove_dir_all(&dir);
+    let (status, stderr) = outcome??;
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Lexis —"), "{stderr}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_utf8_split_dictionary_reports_size_limit() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("lexis-cli-dict-utf8-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let dict = dir.join("terms.txt");
+    let mut content = vec![b'\n'; 64 * 1024];
+    content.extend_from_slice("é".as_bytes());
+    fs::write(&dict, &content)?;
+    let output = Command::new(CLI)
+        .args(["--mic", "--dictionary"])
+        .arg(&dict)
+        .output()
+        .await?;
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("dictionary exceeds 64 KiB"), "{stderr}");
+    assert!(!stderr.contains("UTF-8"), "{stderr}");
+    Ok(())
+}

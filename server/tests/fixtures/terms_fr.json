@@ -1,0 +1,21 @@
+{
+  "voices": ["Thomas (French (France))", "Amélie (French (Canada))"],
+  "baseline": ["Claude Code", "Tailscale", "Git", "worktree", "Codex", "xhigh", "GitHub", "API REST", "Bloop", "/doc", "test e2e", "Rust", "Gemini", "Neon", "Core", "Tokio", "Tokyo", "Codex Astra xhigh", "Gemini Neon", "PyTorch", "Docker", "WhatsApp", "Hugging Face"],
+  "research": ["arXiv", "Hugging Face", "PyTorch", "GitHub"],
+  "cases": [
+    ["paper", "arXiv", 0, "Je cherche un article de recherche sur archive."],
+    ["paper-k", "arXiv", 0, "Je cherche un article de recherche sur arkive."],
+    ["results", "arXiv", 0, "Sur arksive, les chercheurs ont publié leurs résultats."],
+    ["preprint", "arXiv", 0, "Tu peux retrouver la prépublication sur arksiv."],
+    ["storage", "", 0, "Je vais ouvrir les archives du projet."],
+    ["action", "", 0, "J'archive les documents de cette année."],
+    ["attachment", "", 0, "Envoie-moi une archive de ce dossier."],
+    ["source", "", 0, "Je cherche un article de recherche dans les archives."],
+    ["link", "GitHub", 0, "Le projet est disponible sur GitHub."],
+    ["model", "Hugging Face", 0, "Je récupère le modèle sur Hugging Face."],
+    ["training", "PyTorch", 0, "On entraîne le modèle avec PyTorch."],
+    ["pause-short", "", 340, "Après avoir comparé les deux versions de cette application, je me dis que", "nous pourrions encore améliorer la dictée."],
+    ["pause-long", "", 620, "Après avoir comparé les deux versions de cette application, je me dis que", "nous pourrions encore améliorer la dictée."],
+    ["two", "", 620, "Après cette longue réunion je vais rentrer chez moi.", "Nous pourrons continuer demain."]
+  ]
+}

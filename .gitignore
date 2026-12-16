@@ -1,0 +1,25 @@
+/target/
+/.local/
+.DS_Store
+
+# Keep local inputs and generated model artifacts out of revisions.
+.env
+.env.*
+!.env.example
+*.pem
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.npy
+*.npz
+*.wav
+*.pcm
+*.flac
+*.m4a
+*.mp3
+*.aiff
+*.aac
+*.ogg

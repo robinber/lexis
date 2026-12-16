@@ -1,0 +1,24 @@
+{
+  "reference": "25a4a179afa36454c8a17537792da22754fa657c",
+  "input_sha256": "1df89189adb3770f253178623480806d3903383e799c5e72767bdcd4db67051b",
+  "response": {
+    "complete": [
+      false,false,true,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+      true,false,false,false,false,true,true,true,true,true,true,true,false,true,true
+    ],
+    "boundary": [
+      false,false,false,false,false,false,false,true,false,true,true,false,false,false,true,true,false,false,false,
+      false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true,true,true,
+      true,false,false,true,true,true,true
+    ],
+    "prefix": [
+      null,null,null,null,null,null,null,null,null,"I've installed 5.2 today.","Run /read now.",
+      "Run /agent:explain now.",null,null,null,null,null,null,null,null,"Two words.",null,null,null,null,null,null,
+      null,"Le dernier courrier est arrivé ce matin.","Je viens de télécharger la version 5.2 du logiciel.",
+      "Notre train vient de quitter la gare de Lyon.",
+      "Je voulais vérifier avec toi si la dernière version de notre outil de dictée permet de relire une phrase particulièrement longue sans attendre que toute la transcription soit terminée.",
+      null,"La première partie de la présentation est maintenant terminée.",
+      "Je propose de réunir toute notre équipe pour préparer la livraison jeudi matin."
+    ]
+  }
+}

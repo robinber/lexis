@@ -1,0 +1,102 @@
+{
+  "pilot_tech10_expected": {
+    "tech-18-Rust-TH": ["Rust", "Tokio", "Tokyo"],
+    "tech-n43-TH": ["Tailscale"],
+    "tech-n48-TH": [],
+    "names-alone-astra-TH": ["codex astra xhigh"],
+    "tech-vol-TH": ["Tokyo", "Rust"],
+    "city-first-AM": ["Tokyo", "Tokio", "Rust"],
+    "rust-first-JA": ["Rust", "Tokio", "Tokyo"],
+    "slash-doc-TH": ["/doc"],
+    "slash-doc-AM": ["/doc"],
+    "send-doc-TH": []
+  },
+  "fresh_expected": {
+    "flint-AM": ["aurora flint xhigh"],
+    "flint-JA": ["aurora flint xhigh"],
+    "pixel-AM": ["pixel4.3 high"],
+    "pixel-JA": ["pixel4.3 high"],
+    "axone-AM": ["axone chrome"],
+    "axone-JA": ["axone chrome"],
+    "other-level-AM": ["aurora flint high"],
+    "other-level-JA": ["aurora flint high"],
+    "other-version-AM": ["pixel4.2 high"],
+    "other-version-JA": ["pixel4.2 high"],
+    "no-level-AM": ["aurora flint"],
+    "no-level-JA": ["aurora flint"],
+    "slug-AM": ["/relance"],
+    "slug-JA": ["/relance"],
+    "slug-plain-AM": [],
+    "slug-plain-JA": [],
+    "paired-vpn-AM": ["Tailscale"],
+    "plain-vpn-AM": []
+  },
+  "lora_logit_clips": [
+    "tech-18-Rust-TH",
+    "tech-n43-TH",
+    "tech-n48-TH",
+    "names-alone-astra-TH",
+    "slash-doc-TH",
+    "send-doc-TH"
+  ],
+  "tokenization_cases": [
+    {"case": "clean_none_empty", "mode": "clean", "profile": null, "terms": []},
+    {"case": "verbatim_none_empty", "mode": "verbatim", "profile": null, "terms": []},
+    {"case": "clean_codex_empty", "mode": "clean", "profile": "codex", "terms": []},
+    {"case": "clean_conversation_empty", "mode": "clean", "profile": "conversation", "terms": []},
+    {"case": "clean_terminal_empty", "mode": "clean", "profile": "terminal", "terms": []},
+    {
+      "case": "clean_codex_pilot5",
+      "mode": "clean",
+      "profile": "codex",
+      "terms": ["Tokio", "Tokyo", "Tailscale", "API REST", "Codex Astra xhigh"]
+    },
+    {
+      "case": "clean_codex_pilot6_slash",
+      "mode": "clean",
+      "profile": "codex",
+      "terms": ["Tokio", "Tokyo", "Tailscale", "API REST", "Codex Astra xhigh", "/doc"]
+    },
+    {
+      "case": "verbatim_terminal_diacritics",
+      "mode": "verbatim",
+      "profile": "terminal",
+      "terms": ["Jésus", "Cañitas", "fable5.2 xhigh", "/explain", "l'épicentre"]
+    },
+    {
+      "case": "clean_codex_multi_space",
+      "mode": "clean",
+      "profile": "codex",
+      "terms": ["a  b", "Tokio   Tokyo"]
+    },
+    {
+      "case": "clean_raw_newline_plus_space",
+      "mode": "clean",
+      "profile": null,
+      "terms": [],
+      "raw_context": "Profil : codex.\n Tokio."
+    },
+    {
+      "case": "clean_codex_special_token",
+      "mode": "clean",
+      "profile": "codex",
+      "terms": ["Tokio", "<|pnc|>"],
+      "expect_special_rejected": true
+    },
+    {
+      "case": "clean_codex_long_gt1024",
+      "mode": "clean",
+      "profile": "codex",
+      "generated_term_prefix": "TermeTechniqueNumero",
+      "generated_term_count": 100
+    },
+    {
+      "case": "clean_codex_too_long",
+      "mode": "clean",
+      "profile": "codex",
+      "generated_term_prefix": "TermeTechniqueNumero",
+      "generated_term_count": 900,
+      "expect_too_long": true
+    }
+  ]
+}
