@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
+use lexis_protocol::FRAME_BYTES;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -19,7 +20,6 @@ use crate::preview::PreviewRenderer;
 
 const WAIT: Duration = Duration::from_secs(15);
 const STOP_GRACE: Duration = Duration::from_millis(50);
-const FRAME_BYTES: usize = 640;
 const DEFAULT_TERMINAL_COLUMNS: usize = 80;
 
 #[derive(Debug)]
@@ -424,10 +424,7 @@ impl Session<'_> {
                     transcript = Some((text.to_owned(), elapsed));
                 }
                 Some("end") => {
-                    ensure!(
-                        event.get("status").is_none_or(|status| status == "normal"),
-                        "unexpected end status"
-                    );
+                    ensure!(event["status"] == "normal", "unexpected end status");
                     let (text, final_ms) = transcript.context("incomplete dictation")?;
                     ensure!(event["end"] == self.samples, "audio sample count mismatch");
                     let preview = self.first_preview.map(|at| ms(first, at));

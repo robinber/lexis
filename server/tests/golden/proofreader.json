@@ -1,0 +1,82 @@
+[
+  {
+    "calls": [
+      "Text here.",
+      "Actual ending."
+    ],
+    "counters": {
+      "early_jobs": 1,
+      "prefix_attempts": 1,
+      "prefix_rejected": 0,
+      "prefix_reused": 1,
+      "protected_fallback_blocks": 0
+    },
+    "name": "prefix_reuse_on_two_stable_previews",
+    "status": "ok",
+    "text": "Edited text. Actual ending."
+  },
+  {
+    "calls": [
+      "Text here.",
+      "Text here, now longer.",
+      "Confirmed ending."
+    ],
+    "counters": {
+      "early_jobs": 2,
+      "prefix_attempts": 2,
+      "prefix_rejected": 1,
+      "prefix_reused": 1,
+      "protected_fallback_blocks": 0
+    },
+    "name": "single_speculative_replacement_per_segment",
+    "status": "ok",
+    "text": "Text here, now longer. Confirmed ending."
+  },
+  {
+    "calls": [
+      "First sentence.",
+      "This continues.",
+      "First sentence. this continues. Actual ending."
+    ],
+    "counters": {
+      "early_jobs": 2,
+      "prefix_attempts": 1,
+      "prefix_rejected": 1,
+      "prefix_reused": 0,
+      "protected_fallback_blocks": 0
+    },
+    "name": "rejected_crossing_and_dependent_prefix_rollback",
+    "status": "ok",
+    "text": "First sentence. this continues. Actual ending."
+  },
+  {
+    "calls": [
+      "Keep all 3 records.",
+      "Next step.",
+      "Actual ending."
+    ],
+    "counters": {
+      "early_jobs": 2,
+      "prefix_attempts": 1,
+      "prefix_rejected": 0,
+      "prefix_reused": 1,
+      "protected_fallback_blocks": 1
+    },
+    "name": "protected_fallback_block_preserves_other_edits",
+    "status": "ok",
+    "text": "Keep all 3 records. Edited step. Actual ending."
+  },
+  {
+    "calls": [],
+    "counters": {
+      "early_jobs": 0,
+      "prefix_attempts": 0,
+      "prefix_rejected": 0,
+      "prefix_reused": 0,
+      "protected_fallback_blocks": 0
+    },
+    "name": "review_blocks_all_work",
+    "status": "needs_review",
+    "text": "First."
+  }
+]

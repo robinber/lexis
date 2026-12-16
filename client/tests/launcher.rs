@@ -20,7 +20,7 @@ mod support;
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const READY: &str = r#"{"ready":true, "busy":false}"#;
 const CONTAINER: &str = "lexis-server";
-const CONNECTED: &str = "spark:8765/lexis-server\n";
+const CONNECTED: &str = "gpuhost:8765/lexis-server\n";
 const CHECKER: &str = "target/release/lexis-health";
 
 async fn finish(command: &mut Command) -> Result<Output> {
@@ -109,7 +109,7 @@ case " $* " in
     *" -O check "*) test -f "$socket" ;;
     *" -O exit "*) rm "$socket" ;;
     *" -fNM "*) test "$FORWARD_STATUS" = 0 && touch "$socket" ;;
-    *) while test "$1" != spark; do shift; done; shift; exec bash -c "$*" ;;
+    *) while test "$1" != gpuhost; do shift; done; shift; exec bash -c "$*" ;;
 esac"#;
 
 const DOCKER: &str = r#"
@@ -153,7 +153,7 @@ impl Launcher {
             .env_clear()
             .env("PATH", std::env::join_paths([&self.root])?)
             .envs([
-                ("LEXIS_HOST", "spark"),
+                ("LEXIS_HOST", "gpuhost"),
                 ("ID", ID),
                 ("NAME", CONTAINER),
                 ("PHASE", "running"),
@@ -256,7 +256,7 @@ async fn cold_start_checks_configured_then_effective_custom_port() -> Result<()>
     let calls = app.run(&["start"], &options, Success).await?;
     assert!(calls.contains(&format!("docker start {ID}")));
     assert!(calls.contains("127.0.0.1:8765:127.0.0.1:18768"));
-    assert_eq!(fs::read_to_string(marker)?, "spark:18768/lexis-test\n");
+    assert_eq!(fs::read_to_string(marker)?, "gpuhost:18768/lexis-test\n");
     Ok(())
 }
 
@@ -383,7 +383,7 @@ async fn existing_tunnel_must_match() -> Result<()> {
 #[tokio::test]
 async fn saved_host_starts_a_stopped_container_through_a_new_tunnel() -> Result<()> {
     let app = sandbox()?;
-    fs::write(app.state.join("host"), "spark\n")?;
+    fs::write(app.state.join("host"), "gpuhost\n")?;
     fs::remove_file(&app.socket)?;
     for action in ["status", "stop"] {
         assert!(!app.refused(&[action]).await?.contains("docker"));
@@ -481,28 +481,28 @@ async fn bloop_checks_the_reported_language_and_proofreader_before_launch() -> R
     }
 
     for (fields, raw, corrected) in [
-        (r#""qwen":true"#, false, false),
+        (r#""proofreader":true"#, false, false),
         (
-            r#""language":"fr","qwen":false,"nested":{"qwen":true}"#,
+            r#""language":"fr","proofreader":false,"nested":{"proofreader":true}"#,
             true,
             false,
         ),
-        (r#""language":"fr","qwen":"true""#, true, false),
+        (r#""language":"fr","proofreader":"true""#, true, false),
         (
-            r#""language" : "fr","qwen":true,"nested":{"language":"en"}"#,
+            r#""language" : "fr","proofreader":true,"nested":{"language":"en"}"#,
             true,
             true,
         ),
         (r#""nested":{"language":"de"}"#, false, false),
         (
-            r#""language":"en","qwen":true,"nested":{"language":"fr"}"#,
+            r#""language":"en","proofreader":true,"nested":{"language":"fr"}"#,
             false,
             false,
         ),
-        (r#""language":"unklang","qwen":true"#, false, false),
-        (r#""language":null,"qwen":true"#, false, false),
-        (r#""language":false,"qwen":true"#, false, false),
-        (r#""language":["fr"],"qwen":true"#, false, false),
+        (r#""language":"unklang","proofreader":true"#, false, false),
+        (r#""language":null,"proofreader":true"#, false, false),
+        (r#""language":false,"proofreader":true"#, false, false),
+        (r#""language":["fr"],"proofreader":true"#, false, false),
     ] {
         for (name, allowed, expected) in [
             (plain, raw, "bloop-core 0 8765"),
@@ -524,7 +524,7 @@ async fn bloop_checks_the_reported_language_and_proofreader_before_launch() -> R
                 assert_eq!(stdout.lines().last(), Some(expected));
             } else {
                 assert!(stdout.is_empty());
-                let message = if raw { "Qwen" } else { "language" };
+                let message = if raw { "proofreader" } else { "language" };
                 assert!(String::from_utf8(output.stderr)?.contains(message));
             }
         }

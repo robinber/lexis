@@ -22,16 +22,19 @@ esac
 STUB
 chmod 700 "$tmp/docker" "$tmp/id"
 
-decoder="$tmp/Cohere decoder.gguf"
+decoder="$tmp/speech decoder.gguf"
 encoder="$tmp/encoder.GGUF"
 adapter="$tmp/my adapter.gguf"
 profiles="$tmp/vocabulary profiles.json"
 pack="$tmp/English language pack.json"
-qwen="$tmp/Qwen.gguf"
-touch "$decoder" "$encoder" "$adapter" "$profiles" "$qwen" "$tmp/adapter.safetensors"
+proofreader="$tmp/proofreader.gguf"
+config="$tmp/tuning config.json"
+touch "$decoder" "$encoder" "$adapter" "$profiles" "$proofreader" "$tmp/adapter.safetensors"
 printf '{}\n' > "$pack"
+printf '{}\n' > "$config"
 
-environment=(env -i PATH="$tmp" TRACE="$tmp/argv" LEXIS_MODEL="$decoder" LEXIS_MMPROJ="$encoder")
+environment=(env -i PATH="$tmp" TRACE="$tmp/argv" LEXIS_MODEL="$decoder" LEXIS_MMPROJ="$encoder"
+    LEXIS_LANGUAGE=fr)
 launch() {
     rm -f "$tmp/argv"
     "${environment[@]}" "$@" "$BASH" "$start"
@@ -58,36 +61,40 @@ reject() {
     fi
 }
 
-base=(--model /model.gguf --mmproj /mmproj.gguf)
+files=(--model /model.gguf --mmproj /mmproj.gguf)
+base=("${files[@]}" --language fr)
 launch
 expect_run lexis-server 8765 1001:20 lexis:native "${base[@]}"
 launch STUB_UID=0 LEXIS_ADAPTER= LEXIS_LANGUAGE_PACK= LEXIS_SERVICE_IMAGE=
 expect_run lexis-server 8765 65532:65532 lexis:native "${base[@]}"
 launch LEXIS_LANGUAGE=unklang LEXIS_PORT=1
-expect_run lexis-server 1 1001:20 lexis:native "${base[@]}" --language unklang
+expect_run lexis-server 1 1001:20 lexis:native "${files[@]}" --language unklang
 launch LEXIS_LANGUAGE_PACK="$pack"
 expect_run lexis-server 8765 1001:20 -v "$pack:/language-pack.json:ro" \
     lexis:native "${base[@]}" --language-pack /language-pack.json
 
 # Proofreading is independent of the transcription adapter.
-launch LEXIS_QWEN="$qwen"
-expect_run lexis-server 8765 1001:20 \
-    -v "$qwen:/qwen.gguf:ro" lexis:native "${base[@]}" --qwen /qwen.gguf
+launch LEXIS_PROOFREADER="$proofreader"
+expect_run lexis-server 8765 1001:20 -v "$proofreader:/proofreader.gguf:ro" \
+    lexis:native "${base[@]}" --proofreader /proofreader.gguf
 
 image=registry.example:5000/lexis:trial
 launch LEXIS_CONTAINER=trial-2 LEXIS_PORT=65535 LEXIS_SERVICE_IMAGE="$image" \
     LEXIS_ADAPTER="$adapter" LEXIS_LANGUAGE=en LEXIS_LANGUAGE_PACK="$pack" \
-    LEXIS_PROFILES="$profiles" LEXIS_QWEN="$qwen"
+    LEXIS_PROFILES="$profiles" LEXIS_PROOFREADER="$proofreader" LEXIS_CONFIG="$config"
 expect_run trial-2 65535 1001:20 \
     -v "$adapter:/adapter.gguf:ro" -v "$pack:/language-pack.json:ro" \
-    -v "$profiles:/profiles.json:ro" -v "$qwen:/qwen.gguf:ro" \
-    "$image" "${base[@]}" --adapter /adapter.gguf --language en \
-    --language-pack /language-pack.json --profiles /profiles.json --qwen /qwen.gguf
+    -v "$profiles:/profiles.json:ro" -v "$proofreader:/proofreader.gguf:ro" \
+    -v "$config:/config.json:ro" \
+    "$image" "${files[@]}" --language en --adapter /adapter.gguf \
+    --language-pack /language-pack.json --profiles /profiles.json \
+    --proofreader /proofreader.gguf --config /config.json
 
 reject LEXIS_MODEL=
 reject LEXIS_MMPROJ=
+reject LEXIS_LANGUAGE=
 reject LEXIS_MODEL="$tmp" LEXIS_MMPROJ= LEXIS_ADAPTER="$tmp/adapter.safetensors"
-for field in LEXIS_MODEL LEXIS_MMPROJ LEXIS_ADAPTER LEXIS_QWEN; do
+for field in LEXIS_MODEL LEXIS_MMPROJ LEXIS_ADAPTER LEXIS_PROOFREADER; do
     for value in "$tmp" "$tmp/missing.gguf" "$tmp/adapter.safetensors" .; do
         reject "$field=$value"
     done
@@ -98,13 +105,16 @@ mkdir "$tmp/directory.json"
 reject LEXIS_LANGUAGE_PACK="$tmp/directory.json"
 reject LEXIS_LANGUAGE_PACK="$tmp/missing.json"
 reject LEXIS_LANGUAGE_PACK="$decoder"
+reject LEXIS_CONFIG="$tmp/directory.json"
+reject LEXIS_CONFIG="$tmp/missing.json"
+reject LEXIS_CONFIG="$decoder"
 (cd "$tmp" && reject LEXIS_LANGUAGE_PACK="${pack##*/}")
 for name in 'a:b.json' $'a\nb.json'; do
     touch "$tmp/$name"
     reject LEXIS_PROFILES="$tmp/$name"
     reject LEXIS_LANGUAGE_PACK="$tmp/$name"
 done
-for language in --listen 'en fr' pnc; do reject LEXIS_LANGUAGE="$language"; done
+for language in --listen 'en fr' FR a fr-fr; do reject LEXIS_LANGUAGE="$language"; done
 for port in 0 65536 08 1+2 1:2 1-5 0.0.0.0:80 1/udp; do reject LEXIS_PORT="$port"; done
 for name in --privileged 'two words' a/b; do reject LEXIS_CONTAINER="$name"; done
 for image in --privileged --entrypoint=sh -p 'one two'; do reject LEXIS_SERVICE_IMAGE="$image"; done

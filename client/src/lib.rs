@@ -11,11 +11,22 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use clap::{ArgGroup, Parser};
+use lexis_protocol::{
+    DEFAULT_PORT, DICTATION_PATH, MAX_AUDIO_SAMPLES, MAX_DICTIONARY_TERMS, MAX_TERM_BYTES,
+    MAX_TEXT_MESSAGE_BYTES, SAMPLE_RATE, TranscriptionMode, WritingProfile, is_valid_term,
+};
 use preview::PreviewDisplay;
 use serde_json::{Value, json};
 
-const MAX_SAMPLES: u32 = 30 * 60 * 16_000;
-const MAX_OPEN: usize = 64 * 1024;
+const MAX_SAMPLES: u32 = MAX_AUDIO_SAMPLES as u32;
+/// Bound of the `open` request and of the dictionary file that feeds it.
+const MAX_OPEN: usize = MAX_TEXT_MESSAGE_BYTES;
+/// Delay this client requests before the first preview of a segment.
+const FIRST_PREVIEW_MS: u16 = 240;
+
+fn local_url() -> String {
+    format!("ws://127.0.0.1:{DEFAULT_PORT}{DICTATION_PATH}")
+}
 
 #[derive(Parser)]
 #[command(version, about = "Dictate on macOS or replay a WAV file in real time")]
@@ -31,13 +42,13 @@ struct Args {
     #[arg(long, requires = "mic")]
     device: Option<u16>,
     /// Lexis server URL. Use an SSH tunnel for a remote server.
-    #[arg(long, default_value = "ws://127.0.0.1:8765/v1/dictation")]
+    #[arg(long, default_value_t = local_url())]
     url: String,
-    #[arg(long, default_value = "codex", value_parser = ["codex", "terminal", "conversation"])]
+    #[arg(long, default_value_t = WritingProfile::default().to_string(), value_parser = WritingProfile::NAMES)]
     profile: String,
-    #[arg(long, default_value = "clean", value_parser = ["clean", "verbatim"])]
+    #[arg(long, default_value_t = TranscriptionMode::default().to_string(), value_parser = TranscriptionMode::NAMES)]
     mode: String,
-    /// Ask Qwen to proofread the final transcript.
+    /// Ask the server to proofread the final transcript.
     #[arg(long)]
     correction: bool,
     /// Request previews every 20 to 65535 ms after the first preview at 240 ms.
@@ -80,19 +91,20 @@ impl Args {
             .chain(self.term.iter().map(|s| s.trim()))
             .collect();
         ensure!(
-            terms.len() <= 512,
-            "each dictation supports up to 512 terms"
+            terms.len() <= MAX_DICTIONARY_TERMS,
+            "each dictation supports up to {MAX_DICTIONARY_TERMS} terms"
         );
         for term in &terms {
             ensure!(
-                !term.is_empty() && term.len() <= 256 && !term.contains(char::is_control),
-                "each term must contain 1 to 256 bytes and no control characters"
+                is_valid_term(term),
+                "each term must contain 1 to {MAX_TERM_BYTES} bytes and no control characters"
             );
         }
         let request = json!({
             "op": "open", "id": format!("cli-{}", std::process::id()),
             "profile": self.profile, "mode": self.mode, "correction": self.correction,
-            "dictionary": terms, "first_preview_ms": 240, "preview_ms": self.preview_ms,
+            "dictionary": terms, "first_preview_ms": FIRST_PREVIEW_MS,
+            "preview_ms": self.preview_ms,
         });
         ensure!(
             request.to_string().len() <= MAX_OPEN,
@@ -117,7 +129,7 @@ fn read_wav(path: &Path) -> Result<Vec<u8>> {
     let spec = wav.spec();
     ensure!(
         spec.channels == 1
-            && spec.sample_rate == 16_000
+            && spec.sample_rate as usize == SAMPLE_RATE
             && spec.bits_per_sample == 16
             && spec.sample_format == hound::SampleFormat::Int,
         "expected mono 16 kHz PCM16 audio"

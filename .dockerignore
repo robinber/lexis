@@ -6,10 +6,10 @@
 !engine/CMakeLists.txt
 !engine/csrc/**/*
 !engine/src/**/*
-!search/Cargo.toml
-!search/src/**/*
+!protocol/Cargo.toml
+!protocol/src/**/*
 !server/Cargo.toml
 !server/src/**/*
 !client/Cargo.toml
 !client/src/**/*
-!resources/languages/fr.json
+!resources/languages/*.json

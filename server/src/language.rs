@@ -1,23 +1,18 @@
 //! Validated language resources for transcription context and proofreading.
 
-pub(crate) mod segment;
+pub mod segment;
 
-use std::{
-    collections::HashSet,
-    error::Error,
-    fmt,
-    marker::PhantomData,
-    sync::{Arc, OnceLock},
+use std::{collections::HashSet, error::Error, fmt, path::Path, sync::Arc};
+
+use serde::Deserialize;
+
+use crate::{
+    input::{object, read_regular},
+    text::{casefold, is_letter},
 };
 
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor, value::MapAccessDeserializer},
-};
-
-use crate::literals::{is_py_alpha, py_casefold};
-
-const FRENCH: &[u8] = include_bytes!("../../resources/languages/fr.json");
+/// Packs compiled into the server, by language code.
+const BUILTIN: &[(&str, &[u8])] = &[("fr", include_bytes!("../../resources/languages/fr.json"))];
 pub(crate) const PACK_VERSION: u8 = 1;
 const MAX_PACK_BYTES: usize = 64 * 1024;
 const MAX_PROMPT_BYTES: usize = 8192;
@@ -74,30 +69,6 @@ struct PackFile {
     progressive: bool,
 }
 
-// Serde also accepts positional arrays for named structs. Require objects at
-// both levels while retaining its duplicate and unknown field checks.
-fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct Object<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
-        type Value = T;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-            T::deserialize(MapAccessDeserializer::new(map))
-        }
-    }
-
-    deserializer.deserialize_map(Object(PhantomData))
-}
-
 /// Validation and parsing errors for [`LanguagePack`] resources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -116,7 +87,7 @@ pub enum LanguagePackError {
     },
     /// Pack schema `version` is not supported.
     UnsupportedVersion,
-    /// Language `code` is not 2–3 lowercase ASCII letters or uses reserved `"pnc"`.
+    /// Language `code` is not 2 or 3 lowercase ASCII letters.
     InvalidCode,
     /// `profile_prefix` is malformed, oversized, or missing a single `{profile}` placeholder.
     InvalidProfilePrefix,
@@ -159,18 +130,18 @@ impl fmt::Display for LanguagePackError {
 
 impl Error for LanguagePackError {}
 
-/// Return whether `code` is a valid language-pack code (2 or 3 lowercase ASCII
-/// letters, excluding the reserved `"pnc"` token).
+/// Whether `code` can identify a language pack: 2 or 3 lowercase ASCII letters.
 #[must_use]
 pub fn is_valid_code(code: &str) -> bool {
-    (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase()) && code != "pnc"
+    (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase())
 }
 
-/// Return whether `language` is a valid speech-language identifier: a valid
-/// language code ([`is_valid_code`]) or `"unklang"` for language identification.
+/// Whether `language` has the shape of a speech model language identifier.
+///
+/// The loaded model decides which identifiers it supports.
 #[must_use]
 pub fn is_valid_speech_language(language: &str) -> bool {
-    language == "unklang" || is_valid_code(language)
+    lexis_engine::is_language_identifier(language)
 }
 
 fn invalid_json(error: serde_json::Error) -> LanguagePackError {
@@ -266,8 +237,8 @@ impl LanguagePack {
         for word in file.abbreviations {
             if word.is_empty()
                 || word.len() > MAX_ABBREVIATION_BYTES
-                || !word.chars().all(is_py_alpha)
-                || !abbreviations.insert(py_casefold(&word))
+                || !word.chars().all(is_letter)
+                || !abbreviations.insert(casefold(&word))
             {
                 return Err(LanguagePackError::InvalidAbbreviation);
             }
@@ -333,64 +304,33 @@ impl LanguagePack {
     }
 }
 
-/// Return the shared, immutable built-in French pack.
+/// The writing pack compiled in for `code`, if any.
 ///
 /// # Errors
 ///
-/// Returns the cached [`LanguagePackError`] if the embedded resource is invalid.
-pub fn french() -> Result<&'static LanguagePack, LanguagePackError> {
-    shared_french().map(Arc::as_ref)
-}
-
-fn shared_french() -> Result<&'static Arc<LanguagePack>, LanguagePackError> {
-    static PACK: OnceLock<Result<Arc<LanguagePack>, LanguagePackError>> = OnceLock::new();
-    PACK.get_or_init(|| LanguagePack::parse(FRENCH).map(Arc::new))
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
-pub(crate) fn french_shared() -> Result<Arc<LanguagePack>, LanguagePackError> {
-    shared_french().cloned()
-}
-
-/// Resolve the built-in writing resources independently from model token support.
-/// Without a matching pack only neutral transcription is available.
-///
-/// # Errors
-///
-/// Returns the cached [`LanguagePackError`] if a matching embedded resource is
-/// invalid.
+/// Returns [`LanguagePackError`] if the embedded resource is invalid.
 pub fn builtin(code: &str) -> Result<Option<Arc<LanguagePack>>, LanguagePackError> {
-    match code {
-        "fr" => french_shared().map(Some),
-        _ => Ok(None),
-    }
+    BUILTIN
+        .iter()
+        .find(|(name, _)| *name == code)
+        .map(|(_, bytes)| LanguagePack::parse(bytes).map(Arc::new))
+        .transpose()
 }
 
-/// Select exactly one writing pack before the worker opens either model.
-/// A requested override must exist and match the configured speech language.
-pub(crate) fn resolve(
-    code: &str,
-    external: Option<&std::path::Path>,
-) -> anyhow::Result<Option<Arc<LanguagePack>>> {
+/// Select the writing pack for `code`: the file at `external`, or the built-in
+/// pack. A file must exist and declare the same code. No other language is
+/// ever substituted.
+///
+/// # Errors
+///
+/// Returns an error for an unreadable or invalid file, or a code mismatch.
+pub fn resolve(code: &str, external: Option<&Path>) -> anyhow::Result<Option<Arc<LanguagePack>>> {
     use anyhow::{Context, ensure};
-    use std::{fs, io::Read as _};
 
     let Some(path) = external else {
         return Ok(builtin(code)?);
     };
-    // Reject directories and named pipes before opening a potentially
-    // blocking stream, then re-verify the opened descriptor to close TOCTOU.
-    // Bound the actual read even if the file grows.
-    let metadata = fs::metadata(path).context("inspect language pack")?;
-    ensure!(metadata.is_file(), "language pack must be a regular file");
-    let file = fs::File::open(path).context("open language pack")?;
-    let opened = file.metadata().context("inspect opened language pack")?;
-    ensure!(opened.is_file(), "language pack must be a regular file");
-    let mut bytes = Vec::new();
-    file.take((MAX_PACK_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .context("read language pack")?;
+    let bytes = read_regular(path, MAX_PACK_BYTES).context("read language pack")?;
     let pack = LanguagePack::parse(&bytes)?;
     ensure!(
         pack.code() == code,
@@ -400,8 +340,18 @@ pub(crate) fn resolve(
 }
 
 #[cfg(test)]
+const FRENCH: &[u8] = BUILTIN[0].1;
+
+#[cfg(test)]
 pub(crate) fn test_pack() -> serde_json::Value {
     serde_json::from_slice(FRENCH).expect("embedded language JSON")
+}
+
+#[cfg(test)]
+pub(crate) fn french() -> Arc<LanguagePack> {
+    builtin("fr")
+        .expect("valid embedded pack")
+        .expect("embedded French pack")
 }
 
 #[cfg(test)]
@@ -415,8 +365,18 @@ mod tests {
     }
 
     #[test]
-    fn embedded_french_is_independent_of_parsed_packs() -> Result<(), LanguagePackError> {
-        let fr = french()?;
+    fn every_builtin_pack_is_valid_and_registered_under_its_code() -> Result<(), LanguagePackError>
+    {
+        for (code, bytes) in BUILTIN {
+            assert_eq!(LanguagePack::parse(bytes)?.code(), *code);
+            assert!(builtin(code)?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_parsed_pack_is_independent_of_the_builtin_one() -> Result<(), LanguagePackError> {
+        let fr = french();
         assert_eq!(fr.code(), "fr");
         assert_eq!(fr.join(), JoinPolicy::Space);
         assert_eq!(fr.join().separator(), " ");
@@ -435,8 +395,8 @@ mod tests {
         assert_eq!(other.join().separator(), "");
         assert!(!other.progressive());
         assert!(other.abbreviations().contains("abc"));
-        assert!(!french()?.abbreviations().contains("abc"));
-        assert_eq!(french()?.code(), "fr");
+        assert!(!french().abbreviations().contains("abc"));
+        assert_eq!(french().code(), "fr");
         Ok(())
     }
 
@@ -525,7 +485,6 @@ mod tests {
             ("code", json!("Fr")),
             ("code", json!("a0")),
             ("code", json!("é")),
-            ("code", json!("pnc")),
             ("code", json!("unklang")),
             ("join", json!("other")),
             ("progressive", json!("true")),
@@ -634,24 +593,19 @@ mod tests {
             Some(LanguagePackError::TooLarge)
         );
         let mut bad_code = test_pack();
-        bad_code["code"] = json!("pnc");
+        bad_code["code"] = json!("FR");
         assert_eq!(parse(&bad_code).err(), Some(LanguagePackError::InvalidCode));
 
-        // Speech-language rule shares pack codes and additionally permits `unklang`.
         assert!(is_valid_code("fr"));
         assert!(is_valid_code("deu"));
         assert!(!is_valid_code("unklang"));
-        assert!(!is_valid_code("pnc"));
         assert!(!is_valid_code("FR"));
-        assert!(is_valid_speech_language("fr"));
-        assert!(is_valid_speech_language("deu"));
-        assert!(is_valid_speech_language("unklang"));
-        assert!(!is_valid_speech_language("pnc"));
-        assert!(!is_valid_speech_language("FR"));
-        assert!(!is_valid_speech_language("invalid"));
-
-        let _fr = french()?;
-        let _opt = builtin("fr")?;
+        for language in ["fr", "deu", "unklang"] {
+            assert!(is_valid_speech_language(language));
+        }
+        for language in ["", "a", "FR", "a0", "éé", &"a".repeat(17)] {
+            assert!(!is_valid_speech_language(language));
+        }
         Ok(())
     }
 }

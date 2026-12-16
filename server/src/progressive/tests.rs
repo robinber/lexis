@@ -10,16 +10,32 @@ use std::{
 
 use serde::Deserialize;
 
-use super::*;
+use super::{
+    test_support::{open_session, proofreader},
+    *,
+};
 use crate::{
+    config::{Config, Proofreading},
     diagnostics::{TraceClock, TraceConfig, Tracer, VecSink},
-    language::{self, LanguagePack},
+    language::{self, LanguagePack, segment},
     prompts::{ContextTooLong, PromptError, TranscriptionMode, WritingProfile},
     streaming::{
-        BoundaryReason, DecodedSegment, FRAME, FRAME_BYTES, SegmentRecognizer, SegmentStatus,
-        Segmenter, StreamError, Update,
+        BoundaryReason, DecodedSegment, FRAME, FRAME_BYTES, Policy, SegmentRecognizer,
+        SegmentStatus, StreamError, Update,
     },
 };
+
+fn complete(text: &str) -> bool {
+    segment::complete(&language::french(), text)
+}
+
+fn sentence_prefix(text: &str) -> Option<&str> {
+    segment::split(&language::french(), text).map(|split| split.prefix)
+}
+
+fn release() -> Duration {
+    Proofreading::default().release()
+}
 
 struct FakeClock {
     ms: AtomicU64,
@@ -100,7 +116,7 @@ fn speculative_split_retains_committed_separator_and_utf8_tail() -> Result<(), B
             },
         ));
         let window = Arc::new(CorrectionWindow::with_system_clock(backend));
-        let mut reader = Proofreader::with_pack(window, vec![], WritingProfile::Codex, pack)?;
+        let mut reader = Proofreader::new(window, vec![], WritingProfile::Codex, pack)?;
         let raw = format!("{prefix}{separator}{tail}");
         let preview = format!("{prefix} {tail}");
         for end in [320, 640] {
@@ -116,7 +132,7 @@ fn speculative_split_retains_committed_separator_and_utf8_tail() -> Result<(), B
             SegmentStatus::Normal,
         ));
         assert_eq!(
-            reader.apply(&raw, &[], WritingProfile::Codex),
+            reader.apply(&raw),
             (
                 format!("({prefix}){separator}({tail})"),
                 CorrectionStatus::Ok
@@ -142,7 +158,13 @@ fn compact_commits_join_without_spaces_with_and_without_final_correction()
                 Ok((format!("{raw}!"), CorrectionStatus::Ok))
             },
         ));
-        let mut session = DictationSession::open_with(
+        let mut tuning = Config::default();
+        tuning.segmentation.policy = Policy::Fixed;
+        tuning.segmentation.min_ms = 10;
+        tuning.segmentation.max_ms = 20;
+        tuning.segmentation.threshold = 0.0;
+        tuning.modes.clean.quiet_ms = 10;
+        let mut session = DictationSession::open(
             config,
             SessionResources {
                 pack: Some(Arc::clone(&pack)),
@@ -150,10 +172,9 @@ fn compact_commits_join_without_spaces_with_and_without_final_correction()
                 corrector: Some(backend),
                 clock: Arc::new(FakeClock::new(0)),
                 tracer: Arc::new(Tracer::disabled()),
+                config: &tuning,
             },
             |_, _, _| Ok(ConstDecoder(DecodedSegment::normal("b"))),
-            None,
-            Some(|_| Segmenter::new(crate::streaming::Policy::Fixed, 10, 20, 10, 0.0)),
             |_| {},
         )?;
         assert!(session.progressive.is_none());
@@ -179,7 +200,8 @@ fn compact_commits_join_without_spaces_with_and_without_final_correction()
 
 #[test]
 fn embedded_abbreviations_load_cleanly() -> Result<(), language::LanguagePackError> {
-    let abbrevs = language::french()?.abbreviations();
+    let pack = language::french();
+    let abbrevs = pack.abbreviations();
     assert!(abbrevs.contains("mme"));
     assert!(abbrevs.contains("etc"));
     assert!(abbrevs.contains("réf"));
@@ -213,36 +235,26 @@ fn sentence_prefix_and_boundary_handle_abbreviations_quotes_and_commands() {
 }
 
 #[test]
-fn token_budget_and_output_validation_match_post_py() {
-    assert_eq!(estimated_input_tokens(""), 1);
-    assert_eq!(estimated_input_tokens("a"), 1);
-    assert_eq!(proofread_token_budget("bonjour"), 64);
-    assert_eq!(proofread_token_budget(&"a".repeat(3000)), 1024);
-
-    assert_eq!(
-        validate_correction_output("Keep 42", "Keep 42.", Some("stop")),
-        ("Keep 42.".to_owned(), CorrectionStatus::Ok, false)
-    );
-    assert_eq!(
-        validate_correction_output("Keep 42", "Keep 43.", Some("stop")),
+fn only_a_finished_answer_that_keeps_every_literal_is_used() {
+    for (output, finished, text, status) in [
+        ("Keep 42.", true, "Keep 42.", CorrectionStatus::Ok),
+        ("  Keep 42.  ", true, "Keep 42.", CorrectionStatus::Ok),
         (
-            "Keep 42".to_owned(),
+            "Keep 43.",
+            true,
+            "Keep 42",
             CorrectionStatus::ProtectedValue,
-            false
-        )
-    );
-    assert_eq!(
-        validate_correction_output("Keep 42", "bad\u{fffd}", Some("stop")),
-        ("Keep 42".to_owned(), CorrectionStatus::Invalid, false)
-    );
-    assert_eq!(
-        validate_correction_output("Keep 42", "partial", Some("length")),
-        ("Keep 42".to_owned(), CorrectionStatus::Incomplete, true)
-    );
-    assert_eq!(
-        validate_correction_output("Keep 42", "partial", None),
-        ("Keep 42".to_owned(), CorrectionStatus::Incomplete, false)
-    );
+        ),
+        ("bad\u{fffd}", true, "Keep 42", CorrectionStatus::Invalid),
+        ("   ", true, "Keep 42", CorrectionStatus::Invalid),
+        ("Keep 42.", false, "Keep 42", CorrectionStatus::Incomplete),
+    ] {
+        assert_eq!(
+            validate_correction_output("Keep 42", output, finished),
+            (text.to_owned(), status),
+            "{output:?}"
+        );
+    }
 }
 
 #[test]
@@ -260,7 +272,12 @@ fn deadline_starts_on_release_and_discards_late_result() {
             Ok((format!("edited {raw}"), CorrectionStatus::Ok))
         },
     ));
-    let window = CorrectionWindow::new(backend, Arc::clone(&clock) as Arc<dyn Clock>, None);
+    let window = CorrectionWindow::new(
+        backend,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        None,
+        release(),
+    );
     assert_eq!(window.deadline(), None);
     window.release();
     assert_eq!(window.deadline(), Some(Duration::from_secs(115)));
@@ -288,7 +305,7 @@ fn progressive_lookahead_reuses_stable_prefix_and_replaces_at_most_once() -> Res
             Ok((raw.to_owned(), CorrectionStatus::Ok))
         },
     ));
-    let mut reader = Proofreader::with_backend(backend, Vec::new(), WritingProfile::Codex)?;
+    let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex)?;
     reader.observe(&Update::preview(0, 320, "Text here. Second draft"));
     reader.observe(&Update::preview(0, 640, "Text here. Second draft grows."));
     assert!(reader.wait_active(Duration::from_secs(2)));
@@ -310,10 +327,7 @@ fn progressive_lookahead_reuses_stable_prefix_and_replaces_at_most_once() -> Res
         Some(BoundaryReason::Release),
         SegmentStatus::Normal,
     ));
-    assert_eq!(
-        reader.apply(raw, &[], WritingProfile::Codex),
-        (raw.to_owned(), CorrectionStatus::Ok)
-    );
+    assert_eq!(reader.apply(raw), (raw.to_owned(), CorrectionStatus::Ok));
     let counters = reader.counters(CorrectionStatus::Ok);
     assert_eq!(counters.prefix_attempts, 2);
     assert_eq!(counters.prefix_reused, 1);
@@ -351,7 +365,7 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
     cfg1.dictionary = vec!["git".to_owned()];
     cfg1.correction = true;
     let mut events1 = Vec::new();
-    let mut session1 = DictationSession::open(
+    let mut session1 = open_session(
         cfg1,
         &profiles,
         |_mode, _profile, terms| {
@@ -361,8 +375,6 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
             Ok(ConstDecoder(DecodedSegment::normal("stale text")))
         },
         Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
-        None,
-        None::<fn(u32) -> Result<Segmenter, StreamError>>,
         Arc::clone(&clock) as Arc<dyn Clock>,
         Arc::clone(&tracer),
         |ev| events1.push(ev),
@@ -380,13 +392,11 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
     cfg2.dictionary = vec!["fresh".to_owned()];
     cfg2.correction = true;
     let mut events2 = Vec::new();
-    let mut session2 = DictationSession::open(
+    let mut session2 = open_session(
         cfg2,
         &profiles,
         |_mode, _profile, _terms| Ok(ConstDecoder(DecodedSegment::normal("new"))),
         Some(backend as Arc<dyn ProofreadBackend>),
-        None,
-        None::<fn(u32) -> Result<Segmenter, StreamError>>,
         clock as Arc<dyn Clock>,
         tracer,
         |ev| events2.push(ev),
@@ -442,7 +452,7 @@ fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Resu
                 flushed.store(true, Ordering::Release);
             }
         };
-        let mut session = DictationSession::open(
+        let mut session = open_session(
             cfg,
             &BTreeMap::new(),
             |_m, _p, _t| {
@@ -451,8 +461,6 @@ fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Resu
                 )))
             },
             Some(backend as Arc<dyn ProofreadBackend>),
-            None,
-            None::<fn(u32) -> Result<Segmenter, StreamError>>,
             Arc::new(FakeClock::new(1000)) as Arc<dyn Clock>,
             Arc::new(Tracer::disabled()),
             |ev| events.push(ev),
@@ -521,7 +529,7 @@ fn proofreader_close_surfaces_worker_panic_and_drop_is_non_panicking() -> Result
     ));
 
     // 1. Explicit close() returns Err(SessionError::WorkerPanicked).
-    let mut reader = Proofreader::with_backend(
+    let mut reader = proofreader(
         Arc::clone(&panicking_backend) as Arc<dyn ProofreadBackend>,
         Vec::new(),
         WritingProfile::Codex,
@@ -533,7 +541,7 @@ fn proofreader_close_surfaces_worker_panic_and_drop_is_non_panicking() -> Result
 
     // 2. Drop on a panicked worker does not double-panic.
     {
-        let mut dropped_reader = Proofreader::with_backend(
+        let mut dropped_reader = proofreader(
             panicking_backend as Arc<dyn ProofreadBackend>,
             Vec::new(),
             WritingProfile::Codex,
@@ -601,13 +609,11 @@ fn session_closes_panicked_proofreader_before_emitting_final_25x() -> Result<(),
         cfg.preview_ms = 20;
         cfg.first_preview_ms = Some(20);
         let mut events = Vec::new();
-        let mut session = DictationSession::open(
+        let mut session = open_session(
             cfg,
             &BTreeMap::new(),
             |_m, _p, _t| Ok(ScriptedDecoder(0)),
             Some(backend as Arc<dyn ProofreadBackend>),
-            None,
-            None::<fn(u32) -> Result<Segmenter, StreamError>>,
             clock as Arc<dyn Clock>,
             tracer,
             |ev| events.push(ev),
@@ -719,13 +725,11 @@ fn poisoned_backend_never_reentered_and_watched_abort_propagates_worker_panic_25
             cfg.preview_ms = 20;
             cfg.first_preview_ms = Some(20);
             let mut events = Vec::new();
-            let mut session = DictationSession::open(
+            let mut session = open_session(
                 cfg,
                 &BTreeMap::new(),
                 |_m, _p, _t| Ok(ScriptedDecoder(0)),
                 Some(backend as Arc<dyn ProofreadBackend>),
-                None,
-                None::<fn(u32) -> Result<Segmenter, StreamError>>,
                 clock as Arc<dyn Clock>,
                 tracer,
                 |ev| events.push(ev),
@@ -798,7 +802,7 @@ fn compact_assembly_rejects_locally_valid_edits_that_merge_numbers() -> Result<(
         },
     ));
     let window = Arc::new(CorrectionWindow::with_system_clock(backend));
-    let mut reader = Proofreader::with_pack(window, vec![], WritingProfile::Codex, pack)?;
+    let mut reader = Proofreader::new(window, vec![], WritingProfile::Codex, pack)?;
     for end in [FRAME, 2 * FRAME] {
         reader.observe(&Update::preview(0, end, &raw));
     }
@@ -810,7 +814,7 @@ fn compact_assembly_rejects_locally_valid_edits_that_merge_numbers() -> Result<(
         Some(BoundaryReason::Release),
         SegmentStatus::Normal,
     ));
-    let outcome = reader.apply(&raw, &[], WritingProfile::Codex);
+    let outcome = reader.apply(&raw);
     assert_eq!(reader.parts(), parts);
     assert_eq!(reader.protected_fallback_blocks, 0);
     assert_eq!(outcome, (raw, CorrectionStatus::ProtectedValue));
@@ -832,7 +836,8 @@ fn multilingual_values_revert_even_when_the_backend_reports_success() -> Result<
         let window = Arc::new(CorrectionWindow::with_system_clock(backend));
         let expected = (raw.clone(), CorrectionStatus::ProtectedValue);
         assert_eq!(window.apply(&raw, &[], WritingProfile::Codex), expected);
-        let mut reader = Proofreader::new(window, vec![], WritingProfile::Codex)?;
+        let mut reader =
+            Proofreader::new(window, vec![], WritingProfile::Codex, language::french())?;
         reader.observe(&Update::commit(
             0,
             FRAME,
@@ -840,7 +845,7 @@ fn multilingual_values_revert_even_when_the_backend_reports_success() -> Result<
             Some(BoundaryReason::Release),
             SegmentStatus::Normal,
         ));
-        assert_eq!(reader.apply(&raw, &[], WritingProfile::Codex), expected);
+        assert_eq!(reader.apply(&raw), expected);
     }
     Ok(())
 }
@@ -874,13 +879,11 @@ fn verbatim_session_enforces_literal_protection_in_correction_window() -> Result
             Ok(DecodedSegment::normal("Run /doc 42"))
         }
     }
-    let mut session = DictationSession::open(
+    let mut session = open_session(
         cfg,
         &BTreeMap::new(),
         |_m, _p, _t| Ok(VerbatimDecoder),
         Some(backend as Arc<dyn ProofreadBackend>),
-        None,
-        None::<fn(u32) -> Result<Segmenter, StreamError>>,
         clock as Arc<dyn Clock>,
         tracer,
         |ev| events.push(ev),
@@ -949,13 +952,11 @@ fn non_ok_backend_status_always_forces_raw_text_across_window_and_sessions()
             cfg.mode = mode;
             cfg.correction = true;
             let mut events = Vec::new();
-            let mut session = DictationSession::open(
+            let mut session = open_session(
                 cfg,
                 &BTreeMap::new(),
                 |_m, _p, _t| Ok(FixedRawDecoder),
                 Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
-                None,
-                None::<fn(u32) -> Result<Segmenter, StreamError>>,
                 clock as Arc<dyn Clock>,
                 tracer,
                 |ev| events.push(ev),
@@ -1038,13 +1039,11 @@ fn explicit_cancel_surfaces_panicked_proofreader_without_end_cancelled_25x()
         cfg.preview_ms = 20;
         cfg.first_preview_ms = Some(20);
         let mut events = Vec::new();
-        let mut session = DictationSession::open(
+        let mut session = open_session(
             cfg,
             &BTreeMap::new(),
             |_m, _p, _t| Ok(ScriptedDecoder(0)),
             Some(backend as Arc<dyn ProofreadBackend>),
-            None,
-            None::<fn(u32) -> Result<Segmenter, StreamError>>,
             clock as Arc<dyn Clock>,
             tracer,
             |ev| events.push(ev),
@@ -1104,7 +1103,7 @@ fn earlier_pending_literal_blocks_crossing_across_clean_trailing_segment()
                 Ok((raw.to_owned(), CorrectionStatus::Ok))
             },
         ));
-        let mut reader = Proofreader::with_backend(backend, Vec::new(), WritingProfile::Codex)?;
+        let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex)?;
         reader.observe(&Update::commit(
             0,
             320,
@@ -1129,10 +1128,7 @@ fn earlier_pending_literal_blocks_crossing_across_clean_trailing_segment()
             SegmentStatus::Normal,
         ));
         let raw = format!("{first} {second} {third}");
-        assert_eq!(
-            reader.apply(&raw, &[], WritingProfile::Codex),
-            (raw.clone(), CorrectionStatus::Ok)
-        );
+        assert_eq!(reader.apply(&raw), (raw.clone(), CorrectionStatus::Ok));
         assert_eq!(reader.sent_early(), 0);
         let recorded = calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(recorded, vec![raw]);
@@ -1153,7 +1149,7 @@ fn earlier_pending_literal_blocks_crossing_across_clean_trailing_segment()
             Ok((raw.to_owned(), CorrectionStatus::Ok))
         },
     ));
-    let mut reader = Proofreader::with_backend(backend, Vec::new(), WritingProfile::Codex)?;
+    let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex)?;
     reader.observe(&Update::commit(
         0,
         320,
@@ -1189,10 +1185,7 @@ fn earlier_pending_literal_blocks_crossing_across_clean_trailing_segment()
         SegmentStatus::Normal,
     ));
     let raw = "First clause ends cleanly. Next sentence here. Final sentence here.";
-    assert_eq!(
-        reader.apply(raw, &[], WritingProfile::Codex),
-        (raw.to_owned(), CorrectionStatus::Ok)
-    );
+    assert_eq!(reader.apply(raw), (raw.to_owned(), CorrectionStatus::Ok));
     reader.close()?;
     Ok(())
 }

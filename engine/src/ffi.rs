@@ -10,13 +10,13 @@ use std::{
 
 use crate::{EngineError, control::Run};
 
+#[path = "ffi_chat.rs"]
+mod chat;
+pub(crate) use chat::ChatHandle;
+
 #[path = "ffi_cohere.rs"]
 mod cohere;
 pub(crate) use cohere::CohereHandle;
-
-#[path = "ffi_qwen.rs"]
-mod qwen;
-pub(crate) use qwen::QwenHandle;
 
 #[repr(C)]
 struct ErrorBuffer {
@@ -29,15 +29,22 @@ impl ErrorBuffer {
     }
 }
 
+// Values of `enum lexis_status` in lexis_engine.h.
+const OK: c_int = 0;
+const INVALID: c_int = 1;
+const CONTEXT: c_int = 2;
+const CANCELLED: c_int = 3;
+const TIMEOUT: c_int = 4;
+
 // Native exception messages can include model paths or prompt fragments.
 // Propagate stable status categories without logging those diagnostics.
 fn status(code: c_int) -> Result<(), EngineError> {
     match code {
-        0 => Ok(()),
-        1 => Err(EngineError::InvalidInput("native request")),
-        2 => Err(EngineError::ContextTooLong),
-        3 => Err(EngineError::Cancelled),
-        4 => Err(EngineError::DeadlineExceeded),
+        OK => Ok(()),
+        INVALID => Err(EngineError::InvalidInput("native request")),
+        CONTEXT => Err(EngineError::ContextTooLong),
+        CANCELLED => Err(EngineError::Cancelled),
+        TIMEOUT => Err(EngineError::DeadlineExceeded),
         other => Err(EngineError::NativeFailure(other)),
     }
 }
@@ -81,7 +88,7 @@ impl NativeControl {
 // with that function, synchronously on the calling thread, without reentry.
 unsafe extern "C" fn poll(data: *mut c_void) -> c_int {
     if data.is_null() {
-        return 3;
+        return CANCELLED;
     }
     // SAFETY: NativeControl::new supplies the aligned, initialized Run for
     // this call. It remains borrowed through the last callback. No mutation
@@ -90,9 +97,9 @@ unsafe extern "C" fn poll(data: *mut c_void) -> c_int {
     // Run::check catches panics and defers dropping the payload until Rust
     // regains control. A callback panic requests immediate cancellation.
     match run.check() {
-        Ok(()) => 0,
-        Err(EngineError::DeadlineExceeded) => 4,
-        Err(_) => 3,
+        Ok(()) => OK,
+        Err(EngineError::DeadlineExceeded) => TIMEOUT,
+        Err(_) => CANCELLED,
     }
 }
 

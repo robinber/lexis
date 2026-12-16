@@ -7,17 +7,21 @@ use icu_properties::{
 use icu_segmenter::SentenceSegmenter;
 
 use super::{JoinPolicy, LanguagePack};
-use crate::literals::{
-    is_py_alpha, is_py_decimal, is_py_whitespace, is_py_word, match_standalone_command,
-    py_casefold_cow, py_split_whitespace,
+use crate::{
+    literals::match_standalone_command,
+    text::{casefold_cow, is_decimal, is_letter, is_word},
 };
 
 /// Three slices of the original input. The separator may contain zero or
 /// multiple Unicode whitespace characters, independently of the join policy.
-pub(crate) struct Split<'a> {
-    pub(crate) prefix: &'a str,
-    pub(crate) separator: &'a str,
-    pub(crate) rest: &'a str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split<'a> {
+    /// The first complete sentence, without trailing whitespace.
+    pub prefix: &'a str,
+    /// The whitespace between the sentence and what follows.
+    pub separator: &'a str,
+    /// Everything after the separator.
+    pub rest: &'a str,
 }
 
 fn terminal(ch: char) -> bool {
@@ -27,9 +31,12 @@ fn terminal(ch: char) -> bool {
     )
 }
 
-/// ICU also emits a boundary at the end of an unfinished buffer. Require
-/// an actual stop and reject ambiguous punctuation before speculating.
-pub(crate) fn complete(pack: &LanguagePack, text: &str) -> bool {
+/// Whether `text` ends with a complete sentence.
+///
+/// The segmenter also reports a boundary at the end of an unfinished buffer,
+/// so this requires an actual stop and rejects ambiguous punctuation.
+#[must_use]
+pub fn complete(pack: &LanguagePack, text: &str) -> bool {
     let mut chars = text.chars();
     let Some(stop) = chars.next_back().filter(|&ch| terminal(ch)) else {
         return false;
@@ -41,7 +48,7 @@ pub(crate) fn complete(pack: &LanguagePack, text: &str) -> bool {
     {
         return false;
     }
-    let trimmed = body.trim_end_matches(is_py_whitespace);
+    let trimmed = body.trim_end_matches(char::is_whitespace);
     if trimmed.is_empty() {
         return false;
     }
@@ -50,18 +57,19 @@ pub(crate) fn complete(pack: &LanguagePack, text: &str) -> bool {
         return true;
     }
     let last_word = trimmed
-        .rsplit_once(is_py_whitespace)
+        .rsplit_once(char::is_whitespace)
         .map_or(trimmed, |(_, word)| word);
     last_word.chars().count() >= 3
-        && last_word.chars().all(is_py_alpha)
+        && last_word.chars().all(is_letter)
         && !pack
             .abbreviations()
-            .contains(py_casefold_cow(last_word).as_ref())
+            .contains(casefold_cow(last_word).as_ref())
 }
 
-// Protect quoted material, paths, email addresses and dotted names. An
-// apostrophe inside a word is an ordinary part of the text.
-pub(crate) fn has_boundary_literal(side: &str) -> bool {
+/// Whether `side` holds quoted material, a path, an email address or a dotted
+/// name. An apostrophe inside a word is an ordinary part of the text.
+#[must_use]
+pub fn has_boundary_literal(side: &str) -> bool {
     let quotes = CodePointSetData::new::<QuotationMark>();
     let mut rest = side;
     let mut prev: Option<char> = None;
@@ -74,22 +82,22 @@ pub(crate) fn has_boundary_literal(side: &str) -> bool {
         let next = iter.next();
         // Only a standalone slash command followed by whitespace is safe.
         if ch == '/'
-            && prev.is_none_or(is_py_whitespace)
+            && prev.is_none_or(char::is_whitespace)
             && let Some(end) = match_standalone_command(rest)
             && let Some(tail) = rest.get(end..)
         {
             let mut tail_chars = tail.chars();
-            if let Some(ws) = tail_chars.next().filter(|&c| is_py_whitespace(c)) {
+            if let Some(ws) = tail_chars.next().filter(|&c| char::is_whitespace(c)) {
                 prev = Some(ws);
                 rest = tail_chars.as_str();
                 continue;
             }
         }
         let protected = match ch {
-            '\'' | '\u{2019}' => !prev.is_some_and(is_py_word) || !next.is_some_and(is_py_word),
+            '\'' | '\u{2019}' => !prev.is_some_and(is_word) || !next.is_some_and(is_word),
             '.' => {
-                prev.is_some_and(is_py_word)
-                    && next.is_some_and(|c| is_py_word(c) && !is_py_decimal(c) && c != '_')
+                prev.is_some_and(is_word)
+                    && next.is_some_and(|c| is_word(c) && !is_decimal(c) && c != '_')
             }
             '/' | '`' | '@' => true,
             _ => quotes.contains(ch),
@@ -103,7 +111,7 @@ pub(crate) fn has_boundary_literal(side: &str) -> bool {
 }
 
 fn uncased_letter(ch: char) -> bool {
-    is_py_alpha(ch) && !CodePointSetData::new::<Cased>().contains(ch)
+    is_letter(ch) && !CodePointSetData::new::<Cased>().contains(ch)
 }
 
 // Compact writing need not have whitespace between words. Require at least
@@ -140,14 +148,15 @@ fn safe_pair(pack: &LanguagePack, left: &str, right: &str, committed: bool) -> b
     } else {
         right
     };
-    match py_split_whitespace(first).nth(1) {
-        Some(second) => second.chars().any(is_py_alpha),
+    match first.split_whitespace().nth(1) {
+        Some(second) => second.chars().any(is_letter),
         None => compact_context(pack, first) || (committed && complete(pack, first)),
     }
 }
 
-/// Check the actual join between two independently recognized chunks.
-pub(crate) fn boundary(pack: &LanguagePack, left: &str, right: &str, committed: bool) -> bool {
+/// Whether two independently recognized chunks can be proofread separately.
+#[must_use]
+pub fn boundary(pack: &LanguagePack, left: &str, right: &str, committed: bool) -> bool {
     if !safe_pair(pack, left, right, committed) {
         return false;
     }
@@ -158,19 +167,20 @@ pub(crate) fn boundary(pack: &LanguagePack, left: &str, right: &str, committed: 
         .any(|offset| offset == left.len() + separator.len())
 }
 
-/// Find the first interior break with enough context on both sides.
-pub(crate) fn split<'a>(pack: &LanguagePack, text: &'a str) -> Option<Split<'a>> {
+/// Find the first interior sentence break with enough context on both sides.
+#[must_use]
+pub fn split<'a>(pack: &LanguagePack, text: &'a str) -> Option<Split<'a>> {
     SentenceSegmenter::new(Default::default())
         .segment_str(text)
         .skip(1)
         .take_while(|&offset| offset < text.len())
         .find_map(|offset| {
             let (before, rest) = text.split_at_checked(offset)?;
-            let prefix = before.trim_end_matches(is_py_whitespace);
+            let prefix = before.trim_end_matches(char::is_whitespace);
             let mut chars = prefix.chars();
             chars.next_back()?;
             let body = chars.as_str();
-            let enough = py_split_whitespace(body).nth(1).is_some() || compact_context(pack, body);
+            let enough = body.split_whitespace().nth(1).is_some() || compact_context(pack, body);
             (enough && safe_pair(pack, prefix, rest, false)).then_some(Split {
                 prefix,
                 separator: before.strip_prefix(prefix)?,

@@ -10,8 +10,18 @@ pub struct ProofreadRequest<'a> {
     pub system: &'a str,
     /// Input text and optional vocabulary selected by the caller.
     pub user: &'a str,
-    /// Maximum sampled tokens including completion markers (1–1024).
+    /// Maximum sampled tokens including completion markers, within the
+    /// engine's limit.
     pub max_tokens: usize,
+}
+
+/// Bounds a proofreading engine places on each request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProofreadLimits {
+    /// Largest output budget, in tokens.
+    pub max_tokens: usize,
+    /// Largest combined size of both messages, in UTF-8 bytes.
+    pub max_prompt_bytes: usize,
 }
 
 impl fmt::Debug for ProofreadRequest<'_> {
@@ -22,14 +32,12 @@ impl fmt::Debug for ProofreadRequest<'_> {
     }
 }
 
-const MAX_PROMPT_BYTES: usize = 64 * 1024;
-
 impl ProofreadRequest<'_> {
-    fn validate(&self) -> Result<(), EngineError> {
-        if !(1..=1024).contains(&self.max_tokens) {
+    fn validate(&self, limits: ProofreadLimits) -> Result<(), EngineError> {
+        if !(1..=limits.max_tokens).contains(&self.max_tokens) {
             return Err(EngineError::InvalidInput("token budget"));
         }
-        if self.system.len().saturating_add(self.user.len()) > MAX_PROMPT_BYTES {
+        if self.system.len().saturating_add(self.user.len()) > limits.max_prompt_bytes {
             return Err(EngineError::ContextTooLong);
         }
         if self.system.contains('\0') || self.user.contains('\0') {
@@ -120,6 +128,12 @@ impl fmt::Debug for MockProofreader {
 
 #[cfg(any(test, feature = "test-support"))]
 impl MockProofreader {
+    /// Bounds of this double.
+    pub const LIMITS: ProofreadLimits = ProofreadLimits {
+        max_tokens: 1024,
+        max_prompt_bytes: 64 * 1024,
+    };
+
     /// Set the synthetic reply for each call.
     #[must_use]
     pub fn new(fixture: impl Into<String>) -> Self {
@@ -137,7 +151,7 @@ impl ProofreadEngine for MockProofreader {
         control: Control<'_>,
     ) -> Result<ProofreadOutput, EngineError> {
         let run = Run::start(control)?;
-        request.validate()?;
+        request.validate(Self::LIMITS)?;
         let mut chars = self.fixture.chars();
         let mut output_tokens = 0;
         let mut eos = false;
@@ -167,53 +181,53 @@ impl ProofreadEngine for MockProofreader {
     }
 }
 
-/// Thread-affine Qwen model. Each request gets fresh attention and recurrent
+/// How to load a [`ChatModel`].
+#[derive(Clone, Copy, Debug)]
+pub struct ChatOptions<'a> {
+    /// Required `general.architecture` of the model file.
+    pub architecture: &'a str,
+    /// Context window allocated for one request, in tokens.
+    pub context_tokens: usize,
+    /// Draft repeated n-grams and verify them in one pass. The answer is the
+    /// same greedy text with or without drafts.
+    pub speculative: bool,
+}
+
+/// Thread-affine chat model. Each request gets fresh attention and recurrent
 /// state and uses the model's embedded chat template.
 #[derive(Debug)]
-pub struct Qwen {
-    handle: crate::ffi::QwenHandle,
+pub struct ChatModel {
+    handle: crate::ffi::ChatHandle,
 }
 
-impl Qwen {
-    /// Load a Qwen GGUF model with speculative decoding enabled.
+impl ChatModel {
+    /// Load a GGUF chat model.
     ///
     /// # Errors
     ///
-    /// Returns an error if the model path or context size is invalid, or the
-    /// model cannot be loaded.
-    pub fn load(model: &std::path::Path, context_size: usize) -> Result<Self, EngineError> {
-        Self::load_with_speculation(model, context_size, true)
-    }
-
-    /// Load a Qwen GGUF model with 64 to 4096 context tokens. Disable
-    /// speculation to use plain greedy decoding for comparison.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an invalid path, invalid context size or model
-    /// loading failure.
-    pub fn load_with_speculation(
-        model: &std::path::Path,
-        context_size: usize,
-        speculative: bool,
-    ) -> Result<Self, EngineError> {
-        if !(64..=4096).contains(&context_size) {
-            return Err(EngineError::InvalidInput("context size"));
-        }
+    /// Returns an error if the path or context size is invalid, the file has
+    /// another architecture or no chat template, or loading fails.
+    pub fn load(model: &std::path::Path, options: ChatOptions<'_>) -> Result<Self, EngineError> {
         Ok(Self {
-            handle: crate::ffi::QwenHandle::load(model, context_size, speculative)?,
+            handle: crate::ffi::ChatHandle::load(model, options)?,
         })
     }
+
+    /// Bounds on the requests this model accepts.
+    #[must_use]
+    pub const fn limits(&self) -> ProofreadLimits {
+        self.handle.limits()
+    }
 }
 
-impl ProofreadEngine for Qwen {
+impl ProofreadEngine for ChatModel {
     fn proofread(
         &mut self,
         request: ProofreadRequest<'_>,
         control: Control<'_>,
     ) -> Result<ProofreadOutput, EngineError> {
         let run = Run::start(control)?;
-        request.validate()?;
+        request.validate(self.handle.limits())?;
         let result = self.handle.complete(request, &run);
         // Release native output storage after copying. Preserve the request's
         // failure if cleanup also fails and never publish a late cancellation.
@@ -310,7 +324,7 @@ mod tests {
                 ..request()
             },
             ProofreadRequest {
-                max_tokens: 1025,
+                max_tokens: MockProofreader::LIMITS.max_tokens + 1,
                 ..request()
             },
             ProofreadRequest {
@@ -332,10 +346,13 @@ mod tests {
     #[test]
     fn rejects_prompts_exceeding_byte_limit() -> Result<(), EngineError> {
         let mut engine = MockProofreader::new("ok");
-        let full = "a".repeat(MAX_PROMPT_BYTES);
-        let over = "a".repeat(MAX_PROMPT_BYTES + 1);
-        let half = "a".repeat(MAX_PROMPT_BYTES / 2);
-        let half_plus_one = "a".repeat(MAX_PROMPT_BYTES - MAX_PROMPT_BYTES / 2 + 1);
+        let full = "a".repeat(MockProofreader::LIMITS.max_prompt_bytes);
+        let over = "a".repeat(MockProofreader::LIMITS.max_prompt_bytes + 1);
+        let half = "a".repeat(MockProofreader::LIMITS.max_prompt_bytes / 2);
+        let half_plus_one = "a".repeat(
+            MockProofreader::LIMITS.max_prompt_bytes - MockProofreader::LIMITS.max_prompt_bytes / 2
+                + 1,
+        );
 
         // Exact ceiling passes.
         assert!(

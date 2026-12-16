@@ -39,7 +39,7 @@ enum Case {
     UnsupportedLegacyStatusJson,
     UnsupportedUnknownStatus,
     UnsupportedUnknownStatusJson,
-    LegacyEnd,
+    MissingEndStatus,
     CancelledEnd,
     CancelledEndWithCount,
     CancelledEndWithCountJson,
@@ -276,7 +276,7 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
         }
         let mut end = json!({"kind":"end","id":id,"end":samples});
         match case {
-            Case::LegacyEnd => {}
+            Case::MissingEndStatus => {}
             Case::CancelledEndWithCount | Case::CancelledEndWithCountJson => {
                 end["status"] = json!("cancelled");
             }
@@ -412,12 +412,9 @@ async fn streamed_wav_preserves_tail_and_reports_local_timings() -> Result<()> {
 }
 
 #[tokio::test]
-async fn end_status_must_be_normal_if_present() -> Result<()> {
-    let legacy = exercise(Case::LegacyEnd).await?;
-    assert!(legacy.status.success(), "{legacy:?}");
-    assert_eq!(legacy.stdout, b"API REST\n");
-
+async fn end_status_must_be_normal() -> Result<()> {
     for case in [
+        Case::MissingEndStatus,
         Case::CancelledEndWithCount,
         Case::CancelledEnd,
         Case::UnknownEndStatus,

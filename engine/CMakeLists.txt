@@ -9,7 +9,7 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-# Build directly against the same source revision as the GGUF feasibility run.
+# Both models are validated against this exact llama.cpp revision.
 set(LLAMA_CPP_DIR "" CACHE PATH "Clean pinned llama.cpp checkout")
 if(NOT EXISTS "${LLAMA_CPP_DIR}/.git")
     message(FATAL_ERROR "Set LLAMA_CPP_DIR to the pinned llama.cpp checkout")
@@ -48,7 +48,7 @@ set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LLAMA_CPP_DIR}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
 
-add_library(lexis_llama STATIC csrc/lexis_llama.cpp csrc/cohere.cpp csrc/qwen.cpp)
+add_library(lexis_llama STATIC csrc/backend.cpp csrc/cohere.cpp csrc/chat.cpp)
 target_include_directories(lexis_llama PUBLIC csrc)
 target_compile_options(lexis_llama PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(lexis_llama PRIVATE mtmd llama-common)

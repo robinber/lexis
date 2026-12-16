@@ -1,0 +1,131 @@
+//! Protected numbers, versions and slash commands.
+
+use anyhow::Result;
+use serde_json::json;
+
+use lexis_server::literals::{extract_literals, preserves_literals};
+
+use crate::golden;
+
+#[test]
+fn literal_extraction_and_preservation() -> Result<()> {
+    let samples = vec![
+        "High or low?",
+        "Medium?",
+        "Set xhigh.",
+        "Use the default.",
+        "try /Δelta-2 on 4.6.1",
+        "Try /Δelta-2 with version 4.6.1.",
+        "tool-2: -1.5e+4",
+        "Tool 2 (-1.5e+4).",
+        "steps 1-3",
+        "Steps 1 to 3.",
+        "−12,5",
+        "+12,5",
+        "-12.5",
+        "12.5",
+        "12",
+        "+12",
+        "x=-.5",
+        "x=+.5",
+        "1e-3",
+        "1e+3",
+        "+2.5E−4",
+        "+2.5E4",
+        "1e3",
+        "1 3",
+        "/agent:explain",
+        "/agent:deploy",
+        "/team.service:sync",
+        "/team.service:stop",
+        "/folder/file.txt",
+        "/folder/file.log",
+        "/a//b",
+        "/a:b.",
+        "/a/b/c.",
+        "a/b",
+        "v1.2.3-beta.1",
+        "v1.2.3-rc.1",
+        "v1.2.3+build.1-2.",
+        "v1.2",
+        "V1.2.3",
+        "v1.2a",
+        "v1.2.3a",
+        "v12a",
+        "v1.2_3",
+        "v1.²",
+        "v1.2-",
+        "v1.2+a",
+        "1.2-3",
+        "1.2−3",
+        "1.2.3+linux",
+        "1.2.3+mac",
+        "0,5",
+        "0.5",
+        "04",
+        "4",
+        "4.6",
+        "4.6.1",
+        "4.6.1.",
+        "/Apply",
+        "/apply",
+        "/run-all",
+        "/run",
+        "run",
+        "/run /run",
+        "3 /run",
+        "/run 3",
+        "1e+a",
+        "1.2e-a",
+        "1.2e3.4",
+        "1..2",
+        "a-.5",
+        "a.5",
+        " .5",
+        "+-5",
+        "+.5e-2",
+        "10 m²",
+        "5 m³ and ½ cup and Ⅰ",
+        "Arabic ٠١٢.٣٤ and /cmd_٠١",
+        "combining \u{0345}12 and \u{0363}/run",
+    ];
+
+    let pairs = vec![
+        ("High or low?", "Medium?"),
+        ("try /Δelta-2 on 4.6.1", "Try /Δelta-2 with version 4.6.1."),
+        ("tool-2: -1.5e+4", "Tool 2 (-1.5e+4)."),
+        ("steps 1-3", "Steps 1 to 3."),
+        ("−12,5", "+12,5"),
+        ("-12.5", "12.5"),
+        ("12", "+12"),
+        ("x=-.5", "x=+.5"),
+        ("1e-3", "1e+3"),
+        ("+2.5E−4", "+2.5E4"),
+        ("1e3", "1 3"),
+        ("/agent:explain", "/agent:deploy"),
+        ("/team.service:sync", "/team.service:stop"),
+        ("/folder/file.txt", "/folder/file.log"),
+        ("v1.2.3-beta.1", "v1.2.3-rc.1"),
+        ("v1.2", "1.2"),
+        ("1.2.3+linux", "1.2.3+mac"),
+        ("0,5", "0.5"),
+        ("04", "4"),
+        ("4.6", "4.6.1"),
+        ("/Apply", "/apply"),
+        ("/run-all", "/run"),
+        ("/run", "run"),
+        ("run", "/run"),
+        ("/run /run", "/run"),
+        ("3 /run", "/run 3"),
+    ];
+
+    let extracted: Vec<_> = samples.iter().map(|text| extract_literals(text)).collect();
+    let preserved: Vec<_> = pairs
+        .iter()
+        .map(|(raw, text)| preserves_literals(raw, text))
+        .collect();
+    golden::check(
+        "literals",
+        &json!({"extracted": extracted, "preserved": preserved}),
+    )
+}

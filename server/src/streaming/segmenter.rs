@@ -2,12 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::prompts::TranscriptionMode;
-
-use super::{
-    CLEAN_QUIET_MS, DEFAULT_MAX_MS, DEFAULT_MIN_MS, DEFAULT_THRESHOLD, FRAME, RATE, StreamError,
-    VERBATIM_QUIET_MS,
-};
+use super::{FRAME, RATE, StreamError};
 
 /// Segmentation splitting policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -149,25 +144,6 @@ impl Update {
         }
     }
 
-    /// Construct a review update for an unresolved segment.
-    #[must_use]
-    pub fn review(
-        start: usize,
-        end: usize,
-        text: impl Into<String>,
-        reason: Option<BoundaryReason>,
-        status: SegmentStatus,
-    ) -> Self {
-        Self {
-            kind: UpdateKind::Review,
-            start,
-            end,
-            text: text.into(),
-            reason,
-            status,
-        }
-    }
-
     /// Construct a stream-end update.
     #[must_use]
     pub fn end(offset: usize) -> Self {
@@ -182,10 +158,8 @@ impl Update {
     }
 }
 
-#[inline]
-pub(super) fn ms_to_samples(ms: u32) -> usize {
-    let exact = ((RATE as f64) * f64::from(ms) / 1000.0).round_ties_even();
-    if exact <= 0.0 { 0 } else { exact as usize }
+pub(super) const fn ms_to_samples(ms: u32) -> usize {
+    (ms as usize).saturating_mul(RATE / 1000)
 }
 
 /// Stateful 20 ms PCM16 pause and hard-limit segmenter.
@@ -238,48 +212,6 @@ impl Segmenter {
             start: 0,
             nonzero: false,
         })
-    }
-
-    /// Create a segmenter with default bounds (`3700 ms` min, `9000 ms` max,
-    /// `240 ms` quiet, `115.0` RMS threshold) for the given [`Policy`].
-    ///
-    /// # Errors
-    ///
-    /// Never fails for valid built-in defaults.
-    pub fn with_policy(policy: Policy) -> Result<Self, StreamError> {
-        Self::new(
-            policy,
-            DEFAULT_MIN_MS,
-            DEFAULT_MAX_MS,
-            VERBATIM_QUIET_MS,
-            DEFAULT_THRESHOLD,
-        )
-    }
-
-    /// Create a pause segmenter configured for a [`TranscriptionMode`]
-    /// (`440 ms` quiet for `Clean`, `240 ms` quiet for `Verbatim`).
-    ///
-    /// # Errors
-    ///
-    /// Never fails for valid built-in defaults.
-    pub fn for_mode(mode: TranscriptionMode) -> Result<Self, StreamError> {
-        let quiet_ms = match mode {
-            TranscriptionMode::Clean => CLEAN_QUIET_MS,
-            TranscriptionMode::Verbatim => VERBATIM_QUIET_MS,
-        };
-        Self::new(
-            Policy::Pause,
-            DEFAULT_MIN_MS,
-            DEFAULT_MAX_MS,
-            quiet_ms,
-            DEFAULT_THRESHOLD,
-        )
-    }
-
-    /// Return the active segmentation policy.
-    #[must_use]
-    pub const fn policy(&self) -> Policy {
-        self.policy
     }
 
     /// Return the inclusive start sample of the current segment.

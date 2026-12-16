@@ -11,20 +11,31 @@ pub enum Mode {
     Verbatim,
 }
 
+/// Bounds a speech model places on each request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AsrLimits {
+    /// Longest audio segment, in samples.
+    pub max_samples: usize,
+    /// Largest generation budget, including the end token.
+    pub max_tokens: usize,
+    /// Largest writing context, in UTF-8 bytes.
+    pub max_context_bytes: usize,
+}
+
 /// One complete audio segment. Dictionary and draft data are never implicit.
 #[derive(Clone, Copy)]
 pub struct AsrRequest<'a> {
-    /// Mono, 16 kHz, finite samples in [-1, 1], up to 35 seconds.
+    /// Mono, 16 kHz, finite samples in [-1, 1], within the model's length limit.
     pub pcm: &'a [f32],
     /// Writing context prepared by the caller, or an empty string.
     pub context: &'a str,
-    /// Model language code, or `unklang` for language identification.
+    /// Language identifier understood by the model.
     pub language: &'a str,
     /// Speech cleanup policy.
     pub mode: Mode,
     /// Optional speculation from this session, capped at the generation budget.
     pub draft: &'a [u32],
-    /// Maximum generated tokens, including EOS (1–96).
+    /// Maximum generated tokens, including EOS, within the model's limit.
     pub max_tokens: usize,
 }
 
@@ -40,13 +51,13 @@ impl fmt::Debug for AsrRequest<'_> {
 }
 
 impl AsrRequest<'_> {
-    fn validated(mut self) -> Result<Self, EngineError> {
-        if !(1..=560_000).contains(&self.pcm.len())
+    fn validated(mut self, limits: AsrLimits) -> Result<Self, EngineError> {
+        if !(1..=limits.max_samples).contains(&self.pcm.len())
             || self.pcm.iter().any(|sample| !(-1.0..=1.0).contains(sample))
         {
             return Err(EngineError::InvalidInput("PCM"));
         }
-        validate_prompt(self.context, self.language, self.max_tokens)?;
+        validate_prompt(self.context, self.language, self.max_tokens, limits)?;
         self.draft = self.draft.get(..self.max_tokens).unwrap_or(self.draft);
         if self.draft.iter().any(|&id| i32::try_from(id).is_err()) {
             return Err(EngineError::InvalidInput("draft"));
@@ -55,20 +66,26 @@ impl AsrRequest<'_> {
     }
 }
 
-const MAX_CONTEXT_BYTES: usize = 64 * 1024;
+/// Whether `language` has the shape of a language identifier: 2 to 16
+/// lowercase ASCII letters. Each model decides which identifiers it supports.
+#[must_use]
+pub fn is_language_identifier(language: &str) -> bool {
+    (2..=16).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase())
+}
 
-fn validate_prompt(context: &str, language: &str, max_tokens: usize) -> Result<(), EngineError> {
-    if !(1..=96).contains(&max_tokens) {
+fn validate_prompt(
+    context: &str,
+    language: &str,
+    max_tokens: usize,
+    limits: AsrLimits,
+) -> Result<(), EngineError> {
+    if !(1..=limits.max_tokens).contains(&max_tokens) {
         return Err(EngineError::InvalidInput("token budget"));
     }
-    if language != "unklang"
-        && (language == "pnc"
-            || !(2..=3).contains(&language.len())
-            || !language.bytes().all(|b| b.is_ascii_lowercase()))
-    {
+    if !is_language_identifier(language) {
         return Err(EngineError::InvalidInput("language"));
     }
-    if context.len() > MAX_CONTEXT_BYTES {
+    if context.len() > limits.max_context_bytes {
         return Err(EngineError::ContextTooLong);
     }
     if context.contains('\0') {
@@ -124,8 +141,38 @@ pub trait AsrEngine {
     ) -> Result<AsrOutput, EngineError>;
 }
 
+/// A resident speech model. Encoder state is reused only inside a session.
+pub trait AsrModel {
+    /// Bounds on the requests this model accepts.
+    fn limits(&self) -> AsrLimits;
+
+    /// Check a decoder prompt and budget without running the audio encoder
+    /// or changing the model's caches.
+    ///
+    /// # Errors
+    ///
+    /// Rejects identifiers and budgets the model does not support. Returns
+    /// [`EngineError::ContextTooLong`] for a prompt that cannot fit.
+    fn validate_context(
+        &mut self,
+        context: &str,
+        mode: Mode,
+        language: &str,
+        max_tokens: usize,
+    ) -> Result<(), EngineError>;
+
+    /// Open a new dictation. Direct `transcribe` calls instead use one fresh
+    /// session per call, without encoder reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the prior engine state cannot be cleared.
+    fn session(&mut self) -> Result<AsrSession<'_>, EngineError>;
+}
+
 // Keep unscoped access to cache-bearing handles private.
 trait Backend {
+    fn limits(&self) -> AsrLimits;
     fn reset(&mut self) -> Result<(), EngineError>;
     fn decode(&mut self, request: AsrRequest<'_>, run: &Run<'_>) -> Result<AsrOutput, EngineError>;
 }
@@ -209,7 +256,7 @@ impl AsrEngine for AsrSession<'_> {
             .ok_or(EngineError::SessionClosed)?;
         let result = (|| {
             let run = Run::start(control)?;
-            let request = request.validated()?;
+            let request = request.validated(backend.limits())?;
             let output = match backend.decode(request, &run) {
                 Ok(output) => output,
                 Err(err @ (EngineError::Cancelled | EngineError::DeadlineExceeded)) => {
@@ -238,6 +285,7 @@ impl Drop for AsrSession<'_> {
 /// A deterministic CPU double for streaming tests. The configured fixture
 /// uses one token per Unicode scalar (code point + 1), with zero for EOS.
 /// It performs no recognition and never learns from a previous request.
+/// It accepts any language identifier within [`Self::LIMITS`].
 #[cfg(any(test, feature = "test-support"))]
 pub struct MockAsr {
     fixture: String,
@@ -253,6 +301,13 @@ impl fmt::Debug for MockAsr {
 
 #[cfg(any(test, feature = "test-support"))]
 impl MockAsr {
+    /// Bounds of this double.
+    pub const LIMITS: AsrLimits = AsrLimits {
+        max_samples: 35 * 16_000,
+        max_tokens: 96,
+        max_context_bytes: 64 * 1024,
+    };
+
     /// Configure an explicit synthetic response.
     #[must_use]
     pub fn new(fixture: impl Into<String>) -> Self {
@@ -261,19 +316,35 @@ impl MockAsr {
             pcm: Vec::new(),
         }
     }
+}
 
-    /// Start a fresh cache scope for one simulated dictation.
-    ///
-    /// # Errors
-    ///
-    /// The mock reset always succeeds.
-    pub fn session(&mut self) -> Result<AsrSession<'_>, EngineError> {
+#[cfg(any(test, feature = "test-support"))]
+impl AsrModel for MockAsr {
+    fn limits(&self) -> AsrLimits {
+        Self::LIMITS
+    }
+
+    fn validate_context(
+        &mut self,
+        context: &str,
+        _: Mode,
+        language: &str,
+        max_tokens: usize,
+    ) -> Result<(), EngineError> {
+        validate_prompt(context, language, max_tokens, Self::LIMITS)
+    }
+
+    fn session(&mut self) -> Result<AsrSession<'_>, EngineError> {
         AsrSession::open(self)
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl Backend for MockAsr {
+    fn limits(&self) -> AsrLimits {
+        Self::LIMITS
+    }
+
     fn reset(&mut self) -> Result<(), EngineError> {
         self.pcm = Vec::new();
         Ok(())
@@ -333,7 +404,6 @@ impl Backend for MockAsr {
 #[derive(Debug)]
 pub struct Cohere {
     handle: crate::ffi::CohereHandle,
-    has_adapter: bool,
 }
 
 impl Cohere {
@@ -349,54 +419,37 @@ impl Cohere {
     ) -> Result<Self, EngineError> {
         Ok(Self {
             handle: crate::ffi::CohereHandle::load(model, mmproj, adapter)?,
-            has_adapter: adapter.is_some(),
         })
     }
+}
 
-    /// Validate the actual decoder prefix and context budget without running
-    /// the audio encoder or changing the model's caches.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid languages, reserved control tokens and invalid budgets.
-    /// Returns [`EngineError::ContextTooLong`] for a prefix that cannot fit.
-    pub fn validate_context(
+impl AsrModel for Cohere {
+    fn limits(&self) -> AsrLimits {
+        self.handle.limits()
+    }
+
+    fn validate_context(
         &mut self,
         context: &str,
         mode: Mode,
         language: &str,
         max_tokens: usize,
     ) -> Result<(), EngineError> {
-        validate_prompt(context, language, max_tokens)?;
+        validate_prompt(context, language, max_tokens, self.handle.limits())?;
         self.handle
             .validate_context(context, mode, language, max_tokens)
     }
 
-    /// Change adapter weight between sessions. Zero selects the base model.
-    ///
-    /// # Errors
-    ///
-    /// Rejects non-finite scales and nonzero scales without an adapter.
-    /// Propagates native reset and scaling failures.
-    pub fn set_adapter_scale(&mut self, scale: f32) -> Result<(), EngineError> {
-        if !scale.is_finite() || (!self.has_adapter && scale != 0.0) {
-            return Err(EngineError::InvalidInput("adapter scale"));
-        }
-        self.handle.scale(scale)
-    }
-
-    /// Open a new dictation. Direct `transcribe` calls instead use one fresh
-    /// session per call, without encoder reuse.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the prior engine state cannot be cleared.
-    pub fn session(&mut self) -> Result<AsrSession<'_>, EngineError> {
+    fn session(&mut self) -> Result<AsrSession<'_>, EngineError> {
         AsrSession::open(self)
     }
 }
 
 impl Backend for Cohere {
+    fn limits(&self) -> AsrLimits {
+        self.handle.limits()
+    }
+
     fn reset(&mut self) -> Result<(), EngineError> {
         self.handle.reset()
     }
@@ -439,6 +492,10 @@ mod tests {
     where
         F: FnMut(AsrRequest<'_>, &Run<'_>) -> Result<AsrOutput, EngineError>,
     {
+        fn limits(&self) -> AsrLimits {
+            MockAsr::LIMITS
+        }
+
         fn reset(&mut self) -> Result<(), EngineError> {
             self.resets += 1;
             Ok(())
@@ -613,7 +670,8 @@ mod tests {
     #[test]
     fn invalid_inputs_are_rejected_before_decode() -> Result<(), EngineError> {
         let mut engine = MockAsr::new("");
-        let oversized = vec![0.0; 560_001];
+        let limits = MockAsr::LIMITS;
+        let oversized = vec![0.0; limits.max_samples + 1];
         for pcm in [
             &[][..],
             &[f32::NAN],
@@ -630,7 +688,7 @@ mod tests {
         }
         for req in [
             AsrRequest {
-                language: "pnc",
+                language: "x",
                 ..request()
             },
             AsrRequest {
@@ -650,7 +708,7 @@ mod tests {
                 ..request()
             },
             AsrRequest {
-                max_tokens: 97,
+                max_tokens: limits.max_tokens + 1,
                 ..request()
             },
         ] {
@@ -659,7 +717,7 @@ mod tests {
                 Err(EngineError::InvalidInput(_))
             ));
         }
-        for pcm in [&[-1.0][..], &[1.0], &oversized[..560_000]] {
+        for pcm in [&[-1.0][..], &[1.0], &oversized[..limits.max_samples]] {
             let req = AsrRequest {
                 pcm,
                 mode: Mode::Verbatim,
@@ -673,12 +731,16 @@ mod tests {
     #[test]
     fn rejects_context_exceeding_byte_limit() -> Result<(), EngineError> {
         let mut engine = MockAsr::new("x");
-        let exact = "a".repeat(MAX_CONTEXT_BYTES);
-        let over = "a".repeat(MAX_CONTEXT_BYTES + 1);
+        let limits = MockAsr::LIMITS;
+        let exact = "a".repeat(limits.max_context_bytes);
+        let over = "a".repeat(limits.max_context_bytes + 1);
 
-        assert_eq!(validate_prompt(&exact, "fr", 96), Ok(()));
         assert_eq!(
-            validate_prompt(&over, "fr", 96),
+            engine.validate_context(&exact, Mode::Clean, "xx", 1),
+            Ok(())
+        );
+        assert_eq!(
+            engine.validate_context(&over, Mode::Clean, "xx", 1),
             Err(EngineError::ContextTooLong)
         );
         assert!(

@@ -1,125 +1,31 @@
 //! Model inputs and profile vocabularies shared by dictation and proofreading.
-//!
-//! Loads linguistic resources embedded from
-//! `resources/languages/fr.json`.
 
 use std::{
     collections::{BTreeMap, HashSet},
     error::Error,
-    fmt, fs,
-    io::{self, Read as _},
+    fmt, io,
     path::{Path, PathBuf},
     str::FromStr,
 };
 
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer,
     de::{self, MapAccess, SeqAccess, Visitor},
 };
 
-use crate::language::{LanguagePack, LanguagePackError};
-use crate::literals::{is_py_printable_str, py_casefold, py_strip};
+use crate::{
+    input::read_regular,
+    language::{LanguagePack, LanguagePackError},
+    text::casefold,
+};
 
-/// Maximum number of terms in a profile or merged session dictionary.
-pub const MAX_DICTIONARY_TERMS: usize = 512;
-
-/// Maximum UTF-8 byte length of a single dictionary term in profile files.
-pub const MAX_TERM_BYTES: usize = 256;
+pub use lexis_protocol::{
+    MAX_DICTIONARY_TERMS, MAX_TERM_BYTES, TranscriptionMode, WritingProfile, is_valid_dictionary,
+    is_valid_term,
+};
 
 /// Maximum UTF-8 byte length of a profile vocabulary JSON file (1 MiB).
 pub const MAX_PROFILES_BYTES: usize = 1024 * 1024;
-
-fn french_resources() -> Result<&'static LanguagePack, PromptError> {
-    Ok(crate::language::french()?)
-}
-
-/// Supported writing profiles accepted by the adapter and proofreader.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum WritingProfile {
-    /// General prose and conversational dictation.
-    Conversation,
-    /// Shell commands and terminal workflows.
-    Terminal,
-    /// Code-oriented and agentic dictation.
-    #[default]
-    Codex,
-}
-
-impl WritingProfile {
-    /// Return the canonical lowercase profile identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Conversation => "conversation",
-            Self::Terminal => "terminal",
-            Self::Codex => "codex",
-        }
-    }
-}
-
-impl fmt::Display for WritingProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for WritingProfile {
-    type Err = PromptError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "conversation" => Ok(Self::Conversation),
-            "terminal" => Ok(Self::Terminal),
-            "codex" => Ok(Self::Codex),
-            other => Err(PromptError::UnknownProfile(other.to_owned())),
-        }
-    }
-}
-
-/// Supported Cohere Transcribe decoding modes.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum TranscriptionMode {
-    /// Punctuated and cleaned transcription.
-    #[default]
-    Clean,
-    /// Unedited verbatim transcription.
-    Verbatim,
-}
-
-impl TranscriptionMode {
-    /// Return the canonical lowercase mode identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Clean => "clean",
-            Self::Verbatim => "verbatim",
-        }
-    }
-}
-
-impl fmt::Display for TranscriptionMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TranscriptionMode {
-    type Err = PromptError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "clean" => Ok(Self::Clean),
-            "verbatim" => Ok(Self::Verbatim),
-            other => Err(PromptError::UnknownMode(other.to_owned())),
-        }
-    }
-}
 
 /// Error returned when a session dictionary and optional additions exceed the decoder budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,12 +40,6 @@ impl ContextTooLong {
         Self {
             message: message.into(),
         }
-    }
-
-    /// Return the error message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
     }
 }
 
@@ -173,16 +73,12 @@ pub enum PromptError {
     InvalidResources(String),
     /// Top-level profile JSON is not a mapping of known writing profiles.
     InvalidProfiles,
-    /// A profile's term list violates length, emptiness, printability, or UTF-8 size limits.
+    /// A profile's term list is too long or holds an invalid term.
     InvalidProfileVocabulary,
     /// A session dictionary contains an empty or whitespace-only entry.
     InvalidSessionVocabulary,
     /// A context dictionary contains an empty or whitespace-only written form.
     EmptyTerm,
-    /// Unrecognized writing profile name.
-    UnknownProfile(String),
-    /// Unrecognized transcription mode name.
-    UnknownMode(String),
     /// Writing context exceeds available decoder positions.
     ContextTooLong(ContextTooLong),
 }
@@ -202,8 +98,6 @@ impl fmt::Display for PromptError {
             Self::InvalidProfileVocabulary => f.write_str("invalid profile vocabulary"),
             Self::InvalidSessionVocabulary => f.write_str("invalid session vocabulary"),
             Self::EmptyTerm => f.write_str("expected a sequence of nonempty written forms"),
-            Self::UnknownProfile(name) => write!(f, "unknown writing profile: {name:?}"),
-            Self::UnknownMode(name) => write!(f, "unknown transcription mode: {name:?}"),
             Self::ContextTooLong(err) => write!(f, "{err}"),
         }
     }
@@ -219,9 +113,7 @@ impl Error for PromptError {
             | Self::InvalidProfiles
             | Self::InvalidProfileVocabulary
             | Self::InvalidSessionVocabulary
-            | Self::EmptyTerm
-            | Self::UnknownProfile(_)
-            | Self::UnknownMode(_) => None,
+            | Self::EmptyTerm => None,
         }
     }
 }
@@ -236,10 +128,6 @@ impl From<ContextTooLong> for PromptError {
     fn from(value: ContextTooLong) -> Self {
         Self::ContextTooLong(value)
     }
-}
-
-fn validate_profile_term(term: &str) -> bool {
-    !py_strip(term).is_empty() && is_py_printable_str(term) && term.len() <= MAX_TERM_BYTES
 }
 
 struct ProfileTerms(Vec<String>);
@@ -259,7 +147,7 @@ impl<'de> Deserialize<'de> for ProfileTerms {
                 let mut terms =
                     Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_DICTIONARY_TERMS));
                 while let Some(term) = seq.next_element::<String>()? {
-                    if terms.len() == MAX_DICTIONARY_TERMS || !validate_profile_term(&term) {
+                    if terms.len() == MAX_DICTIONARY_TERMS || !is_valid_term(&term) {
                         return Err(de::Error::custom("invalid profile vocabulary"));
                     }
                     terms.push(term);
@@ -324,9 +212,8 @@ fn deserialize_profiles(
 /// Profile validation rules:
 /// - Top-level value must be a JSON object whose unique keys are a subset of
 ///   `{"conversation", "terminal", "codex"}`.
-/// - Each value must be a JSON array of at most 512 strings.
-/// - Every term must be non-empty after Python whitespace trimming, printable
-///   under Python `str.isprintable()`, and at most 256 UTF-8 bytes long.
+/// - Each value must be a JSON array of at most [`MAX_DICTIONARY_TERMS`]
+///   strings accepted by [`is_valid_term`].
 ///
 /// # Errors
 ///
@@ -352,33 +239,7 @@ pub fn load_profiles(path: &Path) -> Result<BTreeMap<WritingProfile, Vec<String>
         path: path.to_path_buf(),
         source,
     };
-    // Reject directories and named pipes before opening a potentially blocking
-    // stream, then re-verify the opened descriptor to close TOCTOU.
-    let metadata = fs::metadata(path).map_err(&io_err)?;
-    if !metadata.is_file() {
-        return Err(io_err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "profiles path must be a regular file",
-        )));
-    }
-    let file = fs::File::open(path).map_err(&io_err)?;
-    let opened = file.metadata().map_err(&io_err)?;
-    if !opened.is_file() {
-        return Err(io_err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "profiles path must be a regular file",
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_PROFILES_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(&io_err)?;
-    if bytes.len() > MAX_PROFILES_BYTES {
-        return Err(io_err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("profiles file exceeds {MAX_PROFILES_BYTES} bytes"),
-        )));
-    }
+    let bytes = read_regular(path, MAX_PROFILES_BYTES).map_err(&io_err)?;
     let content = String::from_utf8(bytes)
         .map_err(|err| io_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
     deserialize_profiles(&content, Some(path))
@@ -387,12 +248,11 @@ pub fn load_profiles(path: &Path) -> Result<BTreeMap<WritingProfile, Vec<String>
 /// Append deduplicated profile `additions` to `terms` while preserving caller order.
 ///
 /// Dictionary merge rules:
-/// - Every entry in `terms` and `additions` must be non-empty after Python
-///   whitespace trimming.
+/// - Every entry in `terms` and `additions` must contain visible text.
 /// - An empty `terms` slice always returns an empty vector.
 /// - Existing `terms` entries are preserved verbatim (untrimmed); new entries
-///   from `additions` are deduplicated by `strip().casefold()` and appended trimmed.
-/// - If the merged length exceeds 512, returns `terms` unchanged.
+///   from `additions` are compared trimmed and case-folded, and appended trimmed.
+/// - If the merged length exceeds [`MAX_DICTIONARY_TERMS`], returns `terms` unchanged.
 ///
 /// # Errors
 ///
@@ -400,23 +260,20 @@ pub fn load_profiles(path: &Path) -> Result<BTreeMap<WritingProfile, Vec<String>
 /// is empty or whitespace-only, or [`PromptError::InvalidProfileVocabulary`]
 /// if any entry in `additions` is empty or whitespace-only.
 pub fn with_profile(terms: &[String], additions: &[String]) -> Result<Vec<String>, PromptError> {
-    if terms.iter().any(|t| py_strip(t).is_empty()) {
+    if terms.iter().any(|t| t.trim().is_empty()) {
         return Err(PromptError::InvalidSessionVocabulary);
     }
-    if additions.iter().any(|t| py_strip(t).is_empty()) {
+    if additions.iter().any(|t| t.trim().is_empty()) {
         return Err(PromptError::InvalidProfileVocabulary);
     }
     if terms.is_empty() || additions.is_empty() {
         return Ok(terms.to_vec());
     }
-    let mut seen: HashSet<String> = terms
-        .iter()
-        .map(|term| py_casefold(py_strip(term)))
-        .collect();
+    let mut seen: HashSet<String> = terms.iter().map(|term| casefold(term.trim())).collect();
     let mut result = terms.to_vec();
     for term in additions {
-        let trimmed = py_strip(term);
-        let key = py_casefold(trimmed);
+        let trimmed = term.trim();
+        let key = casefold(trimmed);
         if seen.insert(key) {
             if result.len() >= MAX_DICTIONARY_TERMS {
                 return Ok(terms.to_vec());
@@ -427,27 +284,16 @@ pub fn with_profile(terms: &[String], additions: &[String]) -> Result<Vec<String
     Ok(result)
 }
 
-/// Format the adapter context text for an optional writing profile and dictionary.
+/// Format the writing context given to the speech model.
 ///
-/// Format the transcription context for the selected profile.
+/// With a pack, the dictionary follows the pack's profile prefix, which is the
+/// exact format an adapter was trained on. Without one, the context is the
+/// dictionary alone. The proofreading instructions never enter this context.
 ///
 /// # Errors
 ///
-/// Returns [`PromptError::EmptyTerm`] if any term is empty or whitespace-only,
-/// or [`PromptError::InvalidResources`] if embedded resources fail to parse.
+/// Returns [`PromptError::EmptyTerm`] if any term is empty or whitespace-only.
 pub fn context_text(
-    profile: Option<WritingProfile>,
-    terms: &[String],
-) -> Result<String, PromptError> {
-    match profile {
-        Some(profile) => context_for_pack(Some(french_resources()?), profile, terms),
-        None => glossary(terms),
-    }
-}
-
-/// Keep the exact prefix specified by the adapter's training format. The
-/// writing instructions and their localized field names never enter Cohere.
-pub(crate) fn context_for_pack(
     pack: Option<&LanguagePack>,
     profile: WritingProfile,
     terms: &[String],
@@ -461,7 +307,7 @@ pub(crate) fn context_for_pack(
 }
 
 fn glossary(terms: &[String]) -> Result<String, PromptError> {
-    if terms.iter().any(|t| py_strip(t).is_empty()) {
+    if terms.iter().any(|t| t.trim().is_empty()) {
         return Err(PromptError::EmptyTerm);
     }
     let glossary = if terms.is_empty() {
@@ -472,7 +318,7 @@ fn glossary(terms: &[String]) -> Result<String, PromptError> {
             if idx > 0 {
                 joined.push_str(", ");
             }
-            joined.push_str(py_strip(term));
+            joined.push_str(term.trim());
         }
         joined.push('.');
         joined
@@ -480,57 +326,17 @@ fn glossary(terms: &[String]) -> Result<String, PromptError> {
     Ok(glossary)
 }
 
-/// Normalize context text for SentencePiece `Precompiled` tokenization.
+/// Serialize the user message of one proofreading request.
 ///
-/// Maps `\n`, `\r`, and `\t` 1-to-1 to ASCII space (`' '`) without collapsing
-/// consecutive spaces (Wave 0 Lot 0B invariant for `libllama`).
-#[must_use]
-pub fn normalize_spm_context(context: &str) -> String {
-    context
-        .chars()
-        .map(|ch| match ch {
-            '\n' | '\r' | '\t' => ' ',
-            other => other,
-        })
-        .collect()
-}
-
-/// Return the embedded French proofreading system prompt from the bundled language pack.
+/// The message is a JSON object whose keys come from the pack, in the order
+/// profile, dictionary, transcript, written with `": "` and `", "` separators
+/// and without escaping non-ASCII text. This is the exact form the
+/// proofreading prompt was validated with.
 ///
 /// # Errors
 ///
-/// Returns [`PromptError::InvalidResources`] if embedded resources fail to parse.
-pub fn correction_prompt() -> Result<&'static str, PromptError> {
-    Ok(french_resources()?.correction_prompt())
-}
-
-/// Return the embedded warmup transcript string from the bundled language pack.
-///
-/// # Errors
-///
-/// Returns [`PromptError::InvalidResources`] if embedded resources fail to parse.
-pub fn warmup_prompt() -> Result<&'static str, PromptError> {
-    Ok(french_resources()?.warmup())
-}
-
-/// Serialize the user JSON payload passed to the proofreading model.
-///
-/// Uses exact Python `json.dumps(..., ensure_ascii=False)` field order and
-/// `": "` / `", "` separators so output matches the Python reference byte-for-byte.
-///
-/// # Errors
-///
-/// Returns [`PromptError::InvalidResources`] or [`PromptError::Json`] if
-/// serialization fails.
+/// Returns [`PromptError::Json`] if serialization fails.
 pub fn correction_input(
-    profile: WritingProfile,
-    terms: &[String],
-    raw: &str,
-) -> Result<String, PromptError> {
-    correction_for_pack(french_resources()?, profile, terms, raw)
-}
-
-pub(crate) fn correction_for_pack(
     pack: &LanguagePack,
     profile: WritingProfile,
     terms: &[String],
@@ -578,78 +384,42 @@ pub(crate) fn correction_for_pack(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serde_json::Value;
 
     use super::*;
 
-    fn sha256_hex(bytes: &[u8]) -> String {
-        use fmt::Write as _;
-        use sha2::{Digest as _, Sha256};
-
-        let digest = Sha256::digest(bytes);
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        hex
-    }
-
-    #[test]
-    fn model_context_is_independent_of_proofreading_language() -> Result<(), Box<dyn Error>> {
-        let terms = vec!["a".to_owned(), "b".to_owned()];
-        let profile = WritingProfile::Codex;
+    fn pack(fields: Value) -> Result<LanguagePack, Box<dyn Error>> {
         let mut data = crate::language::test_pack();
         data["code"] = Value::from("xx");
-        data["correction_fields"] =
-            serde_json::json!({"profile":"x","dictionary":"y","transcript":"z"});
-        let pack = LanguagePack::parse(&serde_json::to_vec(&data)?)?;
-        assert_eq!(
-            context_text(Some(profile), &terms)?,
-            context_for_pack(Some(&pack), profile, &terms)?
-        );
-        assert_eq!(context_for_pack(None, profile, &terms)?, "a, b.");
-        assert_eq!(context_for_pack(None, profile, &[])?, "");
-        assert_eq!(
-            correction_for_pack(&pack, profile, &terms, "x")?,
-            r#"{"x": "codex", "y": ["a", "b"], "z": "x"}"#
-        );
-        Ok(())
+        data["profile_prefix"] = Value::from("P={profile};\n");
+        data["correction_fields"] = fields;
+        Ok(LanguagePack::parse(&serde_json::to_vec(&data)?)?)
     }
 
     #[test]
-    fn adapter_prefix_and_prompts_match_pilot_digests() -> Result<(), PromptError> {
-        let ctx = context_text(
-            Some(WritingProfile::Codex),
-            &["/trace".to_owned(), "/open".to_owned()],
-        )?;
+    fn the_speech_context_is_the_pack_prefix_followed_by_the_dictionary()
+    -> Result<(), Box<dyn Error>> {
+        let pack = pack(serde_json::json!({"profile":"x","dictionary":"y","transcript":"z"}))?;
+        let terms = vec!["  /doc  ".to_owned(), "b".to_owned()];
+        let profile = WritingProfile::Terminal;
         assert_eq!(
-            sha256_hex(ctx.as_bytes()),
-            "e3dfbbba85d29a99d81967ece826458f90eeaace782a885ab5cd574729fcac94"
+            context_text(Some(&pack), profile, &terms)?,
+            "P=terminal;\n/doc, b."
         );
-        assert_eq!(context_text(None, &["  /doc  ".to_owned()])?, "/doc.");
-        assert_eq!(context_text(None, &[])?, "");
-
-        let prompt = correction_prompt()?;
+        assert_eq!(context_text(Some(&pack), profile, &[])?, "P=terminal;\n");
+        assert_eq!(context_text(None, profile, &terms)?, "/doc, b.");
+        assert_eq!(context_text(None, profile, &[])?, "");
+        assert!(matches!(
+            context_text(None, profile, &["  ".to_owned()]),
+            Err(PromptError::EmptyTerm)
+        ));
         assert_eq!(
-            sha256_hex(prompt.as_bytes()),
-            "1191d517c7452161aadcde93d32177c8f8d8541db500b5cc1f1b42b981b4405f"
-        );
-        assert_eq!(warmup_prompt()?, "Bonjour.");
-
-        let input = correction_input(WritingProfile::Terminal, &["/doc".to_owned()], "API REST")?;
-        assert_eq!(
-            sha256_hex(input.as_bytes()),
-            "25a5cabeb30ef3fc22406881586e02936a4f857c9099698fc5652d950e633cb3"
+            correction_input(&pack, profile, &terms, "x")?,
+            r#"{"x": "terminal", "y": ["  /doc  ", "b"], "z": "x"}"#
         );
         Ok(())
-    }
-
-    #[test]
-    fn normalize_spm_context_preserves_consecutive_spaces() {
-        assert_eq!(
-            normalize_spm_context("Profil : codex.\n/trace,  /open.\r\t"),
-            "Profil : codex. /trace,  /open.  "
-        );
     }
 
     #[test]
@@ -678,7 +448,6 @@ mod tests {
             r#"{"unknown":[]}"#,
             r#"{"codex":[""]}"#,
             r#"{"codex":["a\nb"]}"#,
-            r#"{"codex":["a\u00a0b"]}"#,
             r#"["words"]"#,
             &format!(r#"{{"codex":["{}"]}}"#, "a".repeat(257)),
         ] {
@@ -821,7 +590,7 @@ mod tests {
 
     #[test]
     fn with_profile_rejects_blank_additions_and_bails_at_cap() -> Result<(), PromptError> {
-        for blank in ["", "   ", "\u{001c}"] {
+        for blank in ["", "   ", "\u{2003}"] {
             assert!(matches!(
                 with_profile(&["git".to_owned()], &[blank.to_owned()]),
                 Err(PromptError::InvalidProfileVocabulary)
@@ -854,13 +623,11 @@ mod tests {
     }
 
     #[test]
-    fn correction_for_pack_escapes_special_and_non_ascii_text() -> Result<(), Box<dyn Error>> {
-        let mut data = crate::language::test_pack();
-        data["correction_fields"] =
-            serde_json::json!({"profile":"profil","dictionary":"mots","transcript":"texte"});
-        let pack = LanguagePack::parse(&serde_json::to_vec(&data)?)?;
+    fn correction_input_escapes_special_and_keeps_non_ascii_text() -> Result<(), Box<dyn Error>> {
+        let pack =
+            pack(serde_json::json!({"profile":"profil","dictionary":"mots","transcript":"texte"}))?;
 
-        let empty = correction_for_pack(&pack, WritingProfile::Conversation, &[], "bonjour")?;
+        let empty = correction_input(&pack, WritingProfile::Conversation, &[], "bonjour")?;
         assert_eq!(
             empty,
             r#"{"profil": "conversation", "mots": [], "texte": "bonjour"}"#
@@ -868,7 +635,7 @@ mod tests {
 
         let terms = vec!["a\"b\\c".to_owned(), "café".to_owned()];
         let raw = "ligne 1\nligne 2\t\"é—日本\"";
-        let rendered = correction_for_pack(&pack, WritingProfile::Codex, &terms, raw)?;
+        let rendered = correction_input(&pack, WritingProfile::Codex, &terms, raw)?;
         assert_eq!(
             rendered,
             r#"{"profil": "codex", "mots": ["a\"b\\c", "café"], "texte": "ligne 1\nligne 2\t\"é—日本\""}"#

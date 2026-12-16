@@ -1,0 +1,421 @@
+[
+  {
+    "name": "long_22s_fixed",
+    "updates": [
+      {
+        "end": 144000,
+        "kind": "commit",
+        "reason": "limit",
+        "start": 0,
+        "status": "normal",
+        "text": "len=288000"
+      },
+      {
+        "end": 288000,
+        "kind": "commit",
+        "reason": "limit",
+        "start": 144000,
+        "status": "normal",
+        "text": "len=288000"
+      },
+      {
+        "end": 352013,
+        "kind": "commit",
+        "reason": "release",
+        "start": 288000,
+        "status": "normal",
+        "text": "len=128026"
+      },
+      {
+        "end": 352013,
+        "kind": "end",
+        "reason": "",
+        "start": 352013,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "long_22s_pause",
+    "updates": [
+      {
+        "end": 144000,
+        "kind": "commit",
+        "reason": "limit",
+        "start": 0,
+        "status": "normal",
+        "text": "len=288000"
+      },
+      {
+        "end": 288000,
+        "kind": "commit",
+        "reason": "limit",
+        "start": 144000,
+        "status": "normal",
+        "text": "len=288000"
+      },
+      {
+        "end": 352013,
+        "kind": "commit",
+        "reason": "release",
+        "start": 288000,
+        "status": "normal",
+        "text": "len=128026"
+      },
+      {
+        "end": 352013,
+        "kind": "end",
+        "reason": "",
+        "start": 352013,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "two_utterances",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 72123,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "normal",
+        "text": "len=8566"
+      },
+      {
+        "end": 72123,
+        "kind": "end",
+        "reason": "",
+        "start": 72123,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "clean_440ms_single_segment",
+    "updates": [
+      {
+        "end": 77440,
+        "kind": "commit",
+        "reason": "release",
+        "start": 0,
+        "status": "normal",
+        "text": "len=154880"
+      },
+      {
+        "end": 77440,
+        "kind": "end",
+        "reason": "",
+        "start": 77440,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "verbatim_240ms_splits",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 77440,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "normal",
+        "text": "len=19200"
+      },
+      {
+        "end": 77440,
+        "kind": "end",
+        "reason": "",
+        "start": 77440,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "digital_silence",
+    "updates": [
+      {
+        "end": 16000,
+        "kind": "commit",
+        "reason": "release",
+        "start": 0,
+        "status": "normal",
+        "text": ""
+      },
+      {
+        "end": 16000,
+        "kind": "end",
+        "reason": "",
+        "start": 16000,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "empty",
+    "updates": [
+      {
+        "end": 0,
+        "kind": "end",
+        "reason": "",
+        "start": 0,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "quiet_tail_1",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 67841,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "quiet_tail",
+        "text": ""
+      },
+      {
+        "end": 67841,
+        "kind": "end",
+        "reason": "",
+        "start": 67841,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "quiet_tail_208",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 68048,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "quiet_tail",
+        "text": ""
+      },
+      {
+        "end": 68048,
+        "kind": "end",
+        "reason": "",
+        "start": 68048,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "quiet_tail_319",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 68159,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "quiet_tail",
+        "text": ""
+      },
+      {
+        "end": 68159,
+        "kind": "end",
+        "reason": "",
+        "start": 68159,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "quiet_tail_320",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 68160,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "quiet_tail",
+        "text": ""
+      },
+      {
+        "end": 68160,
+        "kind": "end",
+        "reason": "",
+        "start": 68160,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "quiet_tail_1600",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 69440,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "quiet_tail",
+        "text": ""
+      },
+      {
+        "end": 69440,
+        "kind": "end",
+        "reason": "",
+        "start": 69440,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "quiet_tail_1601_negative",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 69441,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "normal",
+        "text": "len=3202"
+      },
+      {
+        "end": 69441,
+        "kind": "end",
+        "reason": "",
+        "start": 69441,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "quiet_tail_speech_negative",
+    "updates": [
+      {
+        "end": 67840,
+        "kind": "commit",
+        "reason": "pause",
+        "start": 0,
+        "status": "normal",
+        "text": "len=135680"
+      },
+      {
+        "end": 68048,
+        "kind": "commit",
+        "reason": "release",
+        "start": 67840,
+        "status": "normal",
+        "text": "len=416"
+      },
+      {
+        "end": 68048,
+        "kind": "end",
+        "reason": "",
+        "start": 68048,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  },
+  {
+    "name": "limit_then_quiet_negative",
+    "updates": [
+      {
+        "end": 144000,
+        "kind": "commit",
+        "reason": "limit",
+        "start": 0,
+        "status": "normal",
+        "text": "len=288000"
+      },
+      {
+        "end": 144208,
+        "kind": "commit",
+        "reason": "release",
+        "start": 144000,
+        "status": "normal",
+        "text": "len=416"
+      },
+      {
+        "end": 144208,
+        "kind": "end",
+        "reason": "",
+        "start": 144208,
+        "status": "normal",
+        "text": ""
+      }
+    ]
+  }
+]

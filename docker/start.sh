@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start one private resident worker. The host SSH tunnel terminates on loopback.
+# Start one private resident server. The host SSH tunnel terminates on loopback.
 set -euo pipefail
 
 fail() {
@@ -19,10 +19,13 @@ check_gguf() {
 }
 
 (( $# == 0 )) || fail "Configure docker/start.sh with environment variables only"
-: "${LEXIS_MODEL:?Set LEXIS_MODEL to the Cohere decoder GGUF}"
+: "${LEXIS_MODEL:?Set LEXIS_MODEL to the speech decoder GGUF}"
 : "${LEXIS_MMPROJ:?Set LEXIS_MMPROJ to the matching audio encoder GGUF}"
+: "${LEXIS_LANGUAGE:?Set LEXIS_LANGUAGE to the language identifier of the speech model}"
 check_gguf "$LEXIS_MODEL" LEXIS_MODEL
 check_gguf "$LEXIS_MMPROJ" LEXIS_MMPROJ
+[[ $LEXIS_LANGUAGE =~ ^[a-z]{2,16}$ ]] ||
+    fail "Set LEXIS_LANGUAGE to 2 to 16 lowercase ASCII letters"
 
 container=${LEXIS_CONTAINER:-lexis-server}
 port=${LEXIS_PORT:-8765}
@@ -34,16 +37,11 @@ if [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
 fi
 
 mounts=(-v "$LEXIS_MODEL:/model.gguf:ro" -v "$LEXIS_MMPROJ:/mmproj.gguf:ro")
-args=(--model /model.gguf --mmproj /mmproj.gguf)
+args=(--model /model.gguf --mmproj /mmproj.gguf --language "$LEXIS_LANGUAGE")
 if [[ -n ${LEXIS_ADAPTER:-} ]]; then
     check_gguf "$LEXIS_ADAPTER" LEXIS_ADAPTER
     mounts+=(-v "$LEXIS_ADAPTER:/adapter.gguf:ro")
     args+=(--adapter /adapter.gguf)
-fi
-if [[ -n ${LEXIS_LANGUAGE:-} ]]; then
-    [[ $LEXIS_LANGUAGE != pnc && $LEXIS_LANGUAGE =~ ^([a-z]{2,3}|unklang)$ ]] ||
-        fail "Set LEXIS_LANGUAGE to a lowercase model language code"
-    args+=(--language "$LEXIS_LANGUAGE")
 fi
 if [[ -n ${LEXIS_LANGUAGE_PACK:-} ]]; then
     check_mount "$LEXIS_LANGUAGE_PACK"
@@ -58,10 +56,17 @@ if [[ -n ${LEXIS_PROFILES:-} ]]; then
     mounts+=(-v "$LEXIS_PROFILES:/profiles.json:ro")
     args+=(--profiles /profiles.json)
 fi
-if [[ -n ${LEXIS_QWEN:-} ]]; then
-    check_gguf "$LEXIS_QWEN" LEXIS_QWEN
-    mounts+=(-v "$LEXIS_QWEN:/qwen.gguf:ro")
-    args+=(--qwen /qwen.gguf)
+if [[ -n ${LEXIS_PROOFREADER:-} ]]; then
+    check_gguf "$LEXIS_PROOFREADER" LEXIS_PROOFREADER
+    mounts+=(-v "$LEXIS_PROOFREADER:/proofreader.gguf:ro")
+    args+=(--proofreader /proofreader.gguf)
+fi
+if [[ -n ${LEXIS_CONFIG:-} ]]; then
+    check_mount "$LEXIS_CONFIG"
+    [[ -f $LEXIS_CONFIG && $LEXIS_CONFIG == *.[jJ][sS][oO][nN] ]] ||
+        fail "Set LEXIS_CONFIG to a JSON file (.json)"
+    mounts+=(-v "$LEXIS_CONFIG:/config.json:ro")
+    args+=(--config /config.json)
 fi
 
 # Preserve the image's unprivileged user when launched by root.

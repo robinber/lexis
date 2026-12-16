@@ -7,7 +7,7 @@ WORKDIR /work
 COPY Cargo.toml Cargo.lock ./
 COPY server/ server/
 COPY client/ client/
-COPY search/ search/
+COPY protocol/ protocol/
 COPY engine/ engine/
 COPY resources/ resources/
 

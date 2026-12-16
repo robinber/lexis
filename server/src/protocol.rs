@@ -1,8 +1,7 @@
-//! HTTP routing and WebSocket input validation for the native service.
+//! HTTP routing and WebSocket input validation.
 
 use std::{
     fmt, io,
-    marker::PhantomData,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -18,15 +17,22 @@ use axum::{
     routing::get,
     serve::ListenerExt,
 };
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+use lexis_protocol::{
+    DICTATION_PATH, HEALTH_PATH, MAX_AUDIO_MESSAGE_BYTES, MAX_ID_BYTES, MAX_TEXT_MESSAGE_BYTES,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::timeout,
+};
+
+use crate::{
+    config::{MIN_PREVIEW_MS, Preview},
+    input::object,
+    progressive::SessionConfig,
+    prompts::{TranscriptionMode, WritingProfile, is_valid_dictionary},
 };
 
 pub(super) type Client = (WebSocket, OwnedSemaphorePermit);
@@ -58,6 +64,7 @@ struct Service {
     slot: Arc<Semaphore>,
     clients: mpsc::Sender<Client>,
     shutdown: watch::Receiver<bool>,
+    write: Duration,
 }
 
 async fn health(State(service): State<Service>) -> Response {
@@ -78,15 +85,15 @@ async fn dictation(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // This unauthenticated loopback endpoint serves native clients only.
+    // This unauthenticated loopback endpoint never serves a browser page.
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if *service.shutdown.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    ws.max_message_size(MAX_FRAME)
-        .max_frame_size(MAX_FRAME)
+    ws.max_message_size(MAX_TEXT_MESSAGE_BYTES)
+        .max_frame_size(MAX_TEXT_MESSAGE_BYTES)
         .write_buffer_size(0)
         .on_upgrade(move |mut socket| async move {
             let mut shutdown = service.shutdown.clone();
@@ -95,24 +102,29 @@ async fn dictation(
                 () = wait_shutdown(&mut shutdown) => {}
                 () = async {
                     if service.ready.get().is_none() {
-                        reject(&mut socket, None, "worker loading").await;
+                        reject(&mut socket, None, "worker loading", service.write).await;
                     } else if let Ok(permit) = service.slot.try_acquire_owned() {
                         if let Err(mut err) = service.clients.send((socket, permit)).await {
-                            reject(&mut err.0.0, None, "worker offline").await;
+                            reject(&mut err.0.0, None, "worker offline", service.write).await;
                         }
                     } else {
-                        reject(&mut socket, None, "worker busy").await;
+                        reject(&mut socket, None, "worker busy", service.write).await;
                     }
                 } => {}
             }
         })
 }
 
-pub(super) async fn reject(socket: &mut WebSocket, id: Option<&str>, message: &str) {
+pub(super) async fn reject(
+    socket: &mut WebSocket,
+    id: Option<&str>,
+    message: &str,
+    limit: Duration,
+) {
     let event = json!({"kind":"error", "id":id, "message":message});
     let send = socket.send(Message::Text(event.to_string().into()));
     // A disconnected client has no further error channel.
-    if timeout(Duration::from_secs(5), send).await.is_err() {
+    if timeout(limit, send).await.is_err() {
         log_stderr(format_args!("client write timed out"));
     }
 }
@@ -120,6 +132,7 @@ pub(super) async fn reject(socket: &mut WebSocket, id: Option<&str>, message: &s
 pub(super) fn router(
     ready: Arc<OnceLock<Value>>,
     shutdown: watch::Receiver<bool>,
+    write: Duration,
 ) -> (Router, mpsc::Receiver<Client>) {
     let (clients, incoming) = mpsc::channel(1);
     let service = Service {
@@ -127,10 +140,11 @@ pub(super) fn router(
         slot: Arc::new(Semaphore::new(1)),
         clients,
         shutdown,
+        write,
     };
     let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/dictation", get(dictation))
+        .route(HEALTH_PATH, get(health))
+        .route(DICTATION_PATH, get(dictation))
         .with_state(service);
     (app, incoming)
 }
@@ -151,96 +165,64 @@ pub(super) fn configure(
     Ok(listener)
 }
 
-const MAX_FRAME: usize = 64 * 1024;
-const MAX_AUDIO: usize = 32 * 1024;
-
-fn first_delay() -> u16 {
-    crate::streaming::DEFAULT_FIRST_PREVIEW_MS as u16
-}
-
-fn interval() -> u16 {
-    crate::streaming::DEFAULT_PREVIEW_MS as u16
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Operation {
     Open,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Open {
+    #[expect(dead_code, reason = "The tag is only checked while parsing")]
     op: Operation,
     pub(super) id: String,
     #[serde(default)]
-    profile: crate::prompts::WritingProfile,
+    profile: WritingProfile,
     #[serde(default)]
-    mode: crate::prompts::TranscriptionMode,
+    mode: TranscriptionMode,
     #[serde(default)]
     correction: bool,
     #[serde(default)]
     dictionary: Vec<String>,
-    #[serde(default = "first_delay")]
-    first_preview_ms: u16,
-    #[serde(default = "interval")]
-    preview_ms: u16,
+    first_preview_ms: Option<u16>,
+    preview_ms: Option<u16>,
 }
 
-fn valid_text(text: &str, max_bytes: usize) -> bool {
-    !text.trim().is_empty() && text.len() <= max_bytes && !text.contains(char::is_control)
-}
-
-// Serde also accepts positional arrays for named structs. Require a JSON
-// object while retaining derived unknown-field and duplicate-field checks.
-fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct Object<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
-        type Value = T;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-            T::deserialize(MapAccessDeserializer::new(map))
-        }
-    }
-
-    deserializer.deserialize_map(Object(PhantomData))
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_ID_BYTES && !id.contains(char::is_control)
 }
 
 #[derive(Deserialize)]
 struct OpenObject(#[serde(deserialize_with = "object")] Open);
 
 impl Open {
-    pub(super) fn into_config(self) -> crate::progressive::SessionConfig {
-        crate::progressive::SessionConfig {
+    /// Use the server's preview cadence for any interval the client left out.
+    pub(super) fn into_config(self, preview: &Preview) -> SessionConfig {
+        SessionConfig {
             id: self.id,
             profile: self.profile,
             mode: self.mode,
             correction: self.correction,
             dictionary: self.dictionary,
-            preview_ms: u32::from(self.preview_ms),
-            first_preview_ms: Some(u32::from(self.first_preview_ms)),
+            preview_ms: self.preview_ms.map_or(preview.interval_ms, u32::from),
+            first_preview_ms: Some(self.first_preview_ms.map_or(preview.first_ms, u32::from)),
         }
     }
 
     pub(super) fn parse(text: &str) -> Result<Self, &'static str> {
         let OpenObject(request) = serde_json::from_str(text).map_err(|_| "invalid open request")?;
-        if !valid_text(&request.id, 128) {
+        if !valid_id(&request.id) {
             return Err("invalid session id");
         }
-        if request.dictionary.len() > 512 || request.dictionary.iter().any(|t| !valid_text(t, 256))
-        {
+        if !is_valid_dictionary(&request.dictionary) {
             return Err("invalid dictionary");
         }
-        if request.first_preview_ms < 20 || request.preview_ms < 20 {
+        if [request.first_preview_ms, request.preview_ms]
+            .into_iter()
+            .flatten()
+            .any(|ms| u32::from(ms) < MIN_PREVIEW_MS)
+        {
             return Err("preview intervals must be at least 20 ms");
         }
         Ok(request)
@@ -268,7 +250,7 @@ impl Input {
                 .map_err(|_| "expected finish or cancel"),
             Message::Binary(bytes)
                 if !bytes.is_empty()
-                    && bytes.len() <= MAX_AUDIO
+                    && bytes.len() <= MAX_AUDIO_MESSAGE_BYTES
                     && bytes.len().is_multiple_of(2) =>
             {
                 Ok(Self::Audio(bytes))
@@ -285,13 +267,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_and_direct_session_cadence_agree() -> Result<(), &'static str> {
-        let wire = Open::parse(r#"{"op":"open","id":"a"}"#)?.into_config();
-        let direct = crate::progressive::SessionConfig::new("a");
-        assert_eq!(wire.first_preview_ms, Some(240));
-        assert_eq!(wire.first_preview_ms, direct.first_preview_ms);
-        assert_eq!(wire.preview_ms, 480);
-        assert_eq!(wire.preview_ms, direct.preview_ms);
+    fn the_server_cadence_fills_intervals_the_client_leaves_out() -> Result<(), &'static str> {
+        let preview = Preview::default();
+        let wire = Open::parse(r#"{"op":"open","id":"a"}"#)?.into_config(&preview);
+        let direct = SessionConfig::new("a");
+        assert_eq!(wire, direct);
+        assert_eq!(wire.first_preview_ms, Some(preview.first_ms));
+        assert_eq!(wire.preview_ms, preview.interval_ms);
+
+        let custom = Preview {
+            first_ms: 100,
+            interval_ms: 200,
+        };
+        let partial = Open::parse(r#"{"op":"open","id":"a","preview_ms":60}"#)?;
+        let partial = partial.into_config(&custom);
+        assert_eq!(partial.first_preview_ms, Some(100));
+        assert_eq!(partial.preview_ms, 60);
         Ok(())
     }
 
@@ -365,6 +356,7 @@ mod tests {
             slot: Arc::clone(&slot),
             clients,
             shutdown: shutdown_rx.clone(),
+            write: Duration::from_secs(5),
         };
         let app = Router::new()
             .route("/health", get(health))

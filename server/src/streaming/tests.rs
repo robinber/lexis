@@ -1,11 +1,19 @@
 use std::{error::Error, sync::Arc};
 
-use crate::prompts::TranscriptionMode;
+use crate::{config::Config, prompts::TranscriptionMode};
 
 use super::{
     test_support::{FnRecognizer, pcm_sample},
     *,
 };
+
+fn segmenter(policy: Policy) -> Result<Segmenter, StreamError> {
+    Segmenter::new(policy, 3700, 9000, 240, 115.0)
+}
+
+fn clean_segmenter() -> Result<Segmenter, StreamError> {
+    Config::default().segmenter(TranscriptionMode::Clean)
+}
 
 fn chunk_irregular(pcm: &[u8], sizes: &[usize]) -> Vec<Result<(Vec<u8>, bool), StreamError>> {
     let mut out = Vec::new();
@@ -20,106 +28,10 @@ fn chunk_irregular(pcm: &[u8], sizes: &[usize]) -> Vec<Result<(Vec<u8>, bool), S
 }
 
 #[test]
-fn accepted_tokens_and_plan_continuation_cover_all_branches() -> Result<(), StreamError> {
-    let draft = [5, 6, 7, 3];
-    assert_eq!(accepted_tokens(&draft, &[5, 8, 7, 3], 3)?, vec![5]);
-    assert_eq!(
-        accepted_tokens(&draft, &[2, 6, 7, 3], 3)?,
-        Vec::<u32>::new()
-    );
-    assert_eq!(accepted_tokens(&draft, &[5, 6, 7, 9], 3)?, vec![5, 6, 7]);
-    assert_eq!(accepted_tokens(&draft, &draft, 3)?, vec![5, 6, 7, 3]);
-
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 3], &[5, 6, 3], 3, 96)?,
-        Continuation {
-            tail: vec![5, 6, 3],
-            verified: 3,
-            next_token: None,
-            next_pos: 13,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 7, 8, 3], &[5, 9, 7, 8, 3], 3, 96)?,
-        Continuation {
-            tail: vec![5, 9],
-            verified: 1,
-            next_token: Some(9),
-            next_pos: 11,
-            crop_stale: 3,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 7, 3], &[9, 6, 7, 3], 3, 96)?,
-        Continuation {
-            tail: vec![9],
-            verified: 0,
-            next_token: Some(9),
-            next_pos: 10,
-            crop_stale: 3,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 3], &[5, 6, 9], 3, 96)?,
-        Continuation {
-            tail: vec![5, 6, 9],
-            verified: 2,
-            next_token: Some(9),
-            next_pos: 12,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 7], &[5, 3, 7], 3, 96)?,
-        Continuation {
-            tail: vec![5, 3],
-            verified: 1,
-            next_token: None,
-            next_pos: 12,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 7], &[5, 6, 7], 3, 96)?,
-        Continuation {
-            tail: vec![5, 6, 7],
-            verified: 3,
-            next_token: Some(7),
-            next_pos: 12,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5], &[5], 3, 96)?,
-        Continuation {
-            tail: vec![5],
-            verified: 1,
-            next_token: Some(5),
-            next_pos: 10,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 7], &[5, 6, 7], 3, 3)?,
-        Continuation {
-            tail: vec![5, 6, 7],
-            verified: 3,
-            next_token: None,
-            next_pos: 13,
-            crop_stale: 0,
-        }
-    );
-    assert!(plan_continuation(10, &[], &[], 3, 96).is_err());
-    assert!(plan_continuation(10, &[5, 6], &[5], 3, 96).is_err());
-    Ok(())
-}
-
-#[test]
 fn long_stream_splits_on_nine_second_limit() -> Result<(), StreamError> {
     let pcm = pcm_sample(1300, 22 * RATE + 13);
     for policy in [Policy::Fixed, Policy::Pause] {
-        let mut cfg = StreamConfig::new(Segmenter::with_policy(policy)?);
+        let mut cfg = StreamConfig::new(segmenter(policy)?);
         cfg.first_preview_ms = None;
         let updates = stream_packets(
             chunk_irregular(&pcm, &[333, 77, 640]),
@@ -156,7 +68,7 @@ fn quiet_tail_skips_asr_and_preserves_offsets() -> Result<(), StreamError> {
         let mut full = prefix.clone();
         full.extend_from_slice(&pcm_sample(20, duration));
         let mut calls = 0usize;
-        let cfg = StreamConfig::new(Segmenter::with_policy(Policy::Pause)?);
+        let cfg = StreamConfig::new(segmenter(Policy::Pause)?);
         let updates = stream_packets(
             chunk_irregular(&full, &[333, 77, 640]),
             cfg,
@@ -190,7 +102,7 @@ fn digital_silence_never_invokes_recognizer() -> Result<(), StreamError> {
     let mut called = false;
     let updates = stream_packets(
         packets,
-        StreamConfig::new(Segmenter::with_policy(Policy::Pause)?),
+        StreamConfig::new(segmenter(Policy::Pause)?),
         FnRecognizer(|_: &[u8], _| {
             called = true;
             Ok(DecodedSegment::normal("unexpected"))
@@ -219,11 +131,7 @@ fn retry_decoder_forwards_draft_and_retries_without_dictionary() -> Result<(), S
     impl RawBackend for FakeBackend {
         type Features = usize;
 
-        fn encode(
-            &mut self,
-            pcm: &[u8],
-            _mode: TranscriptionMode,
-        ) -> Result<Self::Features, StreamError> {
+        fn encode(&mut self, pcm: &[u8]) -> Result<Self::Features, StreamError> {
             self.encodes += 1;
             Ok(pcm.len())
         }
@@ -266,12 +174,7 @@ fn retry_decoder_forwards_draft_and_retries_without_dictionary() -> Result<(), S
             },
         ],
     };
-    let mut decoder = RetryDecoder::new(
-        backend,
-        TranscriptionMode::Clean,
-        vec!["Tokio".to_owned()],
-        true,
-    );
+    let mut decoder = RetryDecoder::new(backend, vec!["Tokio".to_owned()], true);
     let pcm1 = pcm_sample(500, 320);
     let p1 = decoder.decode(&pcm1, false)?;
     assert!(p1.valid);
@@ -297,7 +200,7 @@ fn retry_decoder_forwards_draft_and_retries_without_dictionary() -> Result<(), S
 
 #[test]
 fn preview_cadence_and_backlog_suppression() -> Result<(), StreamError> {
-    let mut cfg = StreamConfig::new(Segmenter::with_policy(Policy::Pause)?);
+    let mut cfg = StreamConfig::new(segmenter(Policy::Pause)?);
     cfg.first_preview_ms = Some(240);
     cfg.preview_ms = 480;
     let mut processor = StreamProcessor::new(
@@ -336,7 +239,7 @@ fn quiet_frames_keep_the_preview_that_can_confirm_a_sentence() -> Result<(), Str
     let mut calls = Vec::new();
     let events = stream_packets(
         chunk_irregular(&pcm, &[FRAME_BYTES]),
-        StreamConfig::new(Segmenter::for_mode(TranscriptionMode::Clean)?),
+        StreamConfig::new(clean_segmenter()?),
         FnRecognizer(|buf: &[u8], final_decode| {
             calls.push((buf.len() / FRAME_BYTES, final_decode));
             Ok(DecodedSegment::normal("draft"))
@@ -361,7 +264,7 @@ fn pause_cut_takes_priority_over_a_due_preview() -> Result<(), StreamError> {
     for policy in [Policy::Pause, Policy::Fixed] {
         let events = stream_packets(
             chunk_irregular(&pcm, &[FRAME_BYTES]),
-            StreamConfig::new(Segmenter::new(policy, 720, 9000, 440, DEFAULT_THRESHOLD)?),
+            StreamConfig::new(Segmenter::new(policy, 720, 9000, 440, 115.0)?),
             FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("draft"))),
             None,
         )?;
@@ -385,7 +288,7 @@ fn release_after_quiet_preview_decodes_all_samples() -> Result<(), StreamError> 
     let mut calls = Vec::new();
     let events = stream_packets(
         chunk_irregular(&pcm, &[127, 640, 301]),
-        StreamConfig::new(Segmenter::for_mode(TranscriptionMode::Clean)?),
+        StreamConfig::new(clean_segmenter()?),
         FnRecognizer(|buf: &[u8], final_decode| {
             calls.push((buf.len(), final_decode));
             assert_eq!(buf, &pcm[..buf.len()]);
@@ -416,24 +319,13 @@ fn quiet_frames_do_not_hide_new_speech_or_delay_an_empty_preview() -> Result<(),
         pcm.extend(pcm_sample(20, (36 - loud_frames) * FRAME));
         let events = stream_packets(
             chunk_irregular(&pcm, &[FRAME_BYTES]),
-            StreamConfig::new(Segmenter::for_mode(TranscriptionMode::Clean)?),
+            StreamConfig::new(clean_segmenter()?),
             FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal(text))),
             None,
         )?;
         assert_eq!(events[0], Update::preview(0, 12 * FRAME, text));
         assert_eq!(events[1], Update::preview(0, 36 * FRAME, text));
     }
-    Ok(())
-}
-
-#[test]
-fn plan_continuation_saturates_without_off_by_one_at_usize_max() -> Result<(), StreamError> {
-    let plan = plan_continuation(usize::MAX, &[5], &[5], 3, 96)?;
-    assert_eq!(plan.tail, vec![5]);
-    assert_eq!(plan.verified, 1);
-    assert_eq!(plan.next_token, Some(5));
-    assert_eq!(plan.next_pos, usize::MAX);
-    assert_eq!(plan.crop_stale, 0);
     Ok(())
 }
 
@@ -446,11 +338,7 @@ fn retry_decoder_preserves_cached_features_across_decode_error() -> Result<(), S
     impl RawBackend for FeatureEchoBackend {
         type Features = Vec<u8>;
 
-        fn encode(
-            &mut self,
-            pcm: &[u8],
-            _mode: TranscriptionMode,
-        ) -> Result<Self::Features, StreamError> {
+        fn encode(&mut self, pcm: &[u8]) -> Result<Self::Features, StreamError> {
             Ok(pcm.to_vec())
         }
 
@@ -484,7 +372,6 @@ fn retry_decoder_preserves_cached_features_across_decode_error() -> Result<(), S
 
     let mut decoder = RetryDecoder::new(
         FeatureEchoBackend { fail_on_b: true },
-        TranscriptionMode::Clean,
         vec!["x".to_owned()],
         true,
     );
@@ -511,11 +398,7 @@ fn retry_decoder_propagates_primary_verified_count_to_timings_trace() -> Result<
     impl RawBackend for VerifiedRetryBackend {
         type Features = usize;
 
-        fn encode(
-            &mut self,
-            pcm: &[u8],
-            _mode: TranscriptionMode,
-        ) -> Result<Self::Features, StreamError> {
+        fn encode(&mut self, pcm: &[u8]) -> Result<Self::Features, StreamError> {
             Ok(pcm.len())
         }
 
@@ -559,10 +442,10 @@ fn retry_decoder_propagates_primary_verified_count_to_timings_trace() -> Result<
         }
     }
 
-    for (mode, fallback_ok, expected_status, expected_verified) in [
-        (TranscriptionMode::Clean, true, "retried_empty", 2usize),
-        (TranscriptionMode::Clean, false, "unresolved", 2usize),
-        (TranscriptionMode::Verbatim, true, "normal", 0usize),
+    for (reuse_drafts, fallback_ok, expected_status, expected_verified) in [
+        (true, true, "retried_empty", 2usize),
+        (true, false, "unresolved", 2usize),
+        (false, true, "normal", 0usize),
     ] {
         let sink = Arc::new(VecSink::new());
         let clock = Arc::new(SystemTraceClock::new());
@@ -574,9 +457,8 @@ fn retry_decoder_propagates_primary_verified_count_to_timings_trace() -> Result<
         let terms = vec!["Tokio".to_owned()];
         let decoder = RetryDecoder::new(
             VerifiedRetryBackend { fallback_ok },
-            mode,
             terms.clone(),
-            true,
+            reuse_drafts,
         );
         let mut timings = Timings::new(decoder, &terms, tracer);
         let pcm1 = pcm_sample(500, 320);
@@ -588,7 +470,10 @@ fn retry_decoder_propagates_primary_verified_count_to_timings_trace() -> Result<
         let update = if res.valid {
             Update::commit(0, 640, res.text, Some(BoundaryReason::Release), res.status)
         } else {
-            Update::review(0, 640, res.text, Some(BoundaryReason::Release), res.status)
+            Update {
+                kind: UpdateKind::Review,
+                ..Update::commit(0, 640, res.text, Some(BoundaryReason::Release), res.status)
+            }
         };
         timings.observe(&update);
         let events = sink.events()?;
@@ -605,7 +490,7 @@ fn retry_decoder_propagates_primary_verified_count_to_timings_trace() -> Result<
 #[test]
 fn stream_processor_errors_are_strictly_terminal() -> Result<(), StreamError> {
     let mut proc = StreamProcessor::new(
-        StreamConfig::new(Segmenter::with_policy(Policy::Pause)?),
+        StreamConfig::new(segmenter(Policy::Pause)?),
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("ok"))),
     )?;
     let mut events = Vec::new();
@@ -655,7 +540,7 @@ fn stream_processor_cancel_and_finish_are_idempotent_no_ops() -> Result<(), Stre
 
     // Cancel on an active processor suppresses subsequent pushes and finish.
     let mut cancelled = StreamProcessor::new(
-        StreamConfig::new(Segmenter::with_policy(Policy::Pause)?),
+        StreamConfig::new(segmenter(Policy::Pause)?),
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("ok"))),
     )?;
     let mut events = Vec::new();
@@ -667,7 +552,7 @@ fn stream_processor_cancel_and_finish_are_idempotent_no_ops() -> Result<(), Stre
 
     // Finish transitions to closed; subsequent pushes, finish, and cancel emit nothing.
     let mut closed = StreamProcessor::new(
-        StreamConfig::new(Segmenter::with_policy(Policy::Pause)?),
+        StreamConfig::new(segmenter(Policy::Pause)?),
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("ok"))),
     )?;
     let mut closed_events = Vec::new();
@@ -684,51 +569,6 @@ fn stream_processor_cancel_and_finish_are_idempotent_no_ops() -> Result<(), Stre
 }
 
 #[test]
-fn plan_continuation_caps_tail_at_max_new_tokens_including_zero() -> Result<(), StreamError> {
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 7, 8], &[5, 6, 7, 8], 3, 2)?,
-        Continuation {
-            tail: vec![5, 6],
-            verified: 2,
-            next_token: None,
-            next_pos: 12,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 3], &[5, 6, 3], 3, 2)?,
-        Continuation {
-            tail: vec![5, 6],
-            verified: 2,
-            next_token: None,
-            next_pos: 12,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6, 7, 8], &[5, 6, 7, 8], 3, 0)?,
-        Continuation {
-            tail: Vec::new(),
-            verified: 0,
-            next_token: None,
-            next_pos: 10,
-            crop_stale: 0,
-        }
-    );
-    assert_eq!(
-        plan_continuation(10, &[5, 6], &[9, 6], 3, 0)?,
-        Continuation {
-            tail: Vec::new(),
-            verified: 0,
-            next_token: None,
-            next_pos: 10,
-            crop_stale: 0,
-        }
-    );
-    Ok(())
-}
-
-#[test]
 fn retry_decoder_cache_hit_and_replace_terms_final_decode_reuse_features() -> Result<(), StreamError>
 {
     #[derive(Default)]
@@ -740,11 +580,7 @@ fn retry_decoder_cache_hit_and_replace_terms_final_decode_reuse_features() -> Re
     impl RawBackend for CountingBackend {
         type Features = Vec<u8>;
 
-        fn encode(
-            &mut self,
-            pcm: &[u8],
-            _mode: TranscriptionMode,
-        ) -> Result<Self::Features, StreamError> {
+        fn encode(&mut self, pcm: &[u8]) -> Result<Self::Features, StreamError> {
             self.encodes += 1;
             Ok(pcm.to_vec())
         }
@@ -773,12 +609,7 @@ fn retry_decoder_cache_hit_and_replace_terms_final_decode_reuse_features() -> Re
         }
     }
 
-    let mut decoder = RetryDecoder::new(
-        CountingBackend::default(),
-        TranscriptionMode::Clean,
-        vec!["init".to_owned()],
-        true,
-    );
+    let mut decoder = RetryDecoder::new(CountingBackend::default(), vec!["init".to_owned()], true);
     let pcm = pcm_sample(400, 16);
     let first = decoder.decode(&pcm, false)?;
     assert_eq!(first.verified_tokens, 2);
@@ -814,7 +645,7 @@ fn push_packet_aligned_and_split_packets_produce_identical_frames_and_events()
         pcm.extend_from_slice(&pcm_sample(300 + (idx as i16) * 10, FRAME));
     }
     let make_cfg = || -> Result<StreamConfig, StreamError> {
-        let mut cfg = StreamConfig::new(Segmenter::with_policy(Policy::Pause)?);
+        let mut cfg = StreamConfig::new(segmenter(Policy::Pause)?);
         cfg.first_preview_ms = Some(240);
         cfg.preview_ms = 480;
         Ok(cfg)
@@ -877,11 +708,7 @@ fn retry_decoder_reuses_prefix_buffer_and_preserves_cache_on_error() -> Result<(
     impl RawBackend for ScriptedBackend {
         type Features = Vec<u8>;
 
-        fn encode(
-            &mut self,
-            pcm: &[u8],
-            _mode: TranscriptionMode,
-        ) -> Result<Self::Features, StreamError> {
+        fn encode(&mut self, pcm: &[u8]) -> Result<Self::Features, StreamError> {
             self.encodes += 1;
             Ok(pcm.to_vec())
         }
@@ -911,7 +738,6 @@ fn retry_decoder_reuses_prefix_buffer_and_preserves_cache_on_error() -> Result<(
             encodes: 0,
             drafts: Vec::new(),
         },
-        TranscriptionMode::Clean,
         vec!["Rust".to_owned()],
         true,
     );

@@ -15,7 +15,7 @@ struct Checks {
     #[arg(long)]
     language: Option<String>,
     #[arg(long)]
-    qwen: bool,
+    proofreader: bool,
 }
 
 fn verify_reader(checks: &Checks, reader: impl Read) -> Result<(), &'static str> {
@@ -37,8 +37,8 @@ fn verify_reader(checks: &Checks, reader: impl Read) -> Result<(), &'static str>
     {
         return Err("The Lexis worker reports an incompatible language.");
     }
-    if checks.qwen && state["qwen"] != true {
-        return Err("Start a Lexis worker with Qwen before requesting proofreading.");
+    if checks.proofreader && state["proofreader"] != true {
+        return Err("Start a Lexis worker with a proofreader before requesting proofreading.");
     }
     if checks.stop && busy {
         return Err("Finish the active dictation before stopping Lexis.");
@@ -67,7 +67,7 @@ mod tests {
         Checks {
             stop: false,
             language: None,
-            qwen: false,
+            proofreader: false,
         }
     }
 
@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_reader_enforces_ready_stop_language_and_qwen_flags() {
+    fn verify_reader_enforces_ready_stop_language_and_proofreader_flags() {
         assert_eq!(
             verify_reader(&default_checks(), &b"not json"[..]),
             Err("Invalid Lexis health response.")
@@ -155,16 +155,22 @@ mod tests {
             Err("The Lexis worker reports an incompatible language.")
         );
 
-        let qwen = Checks {
-            qwen: true,
+        let proofreader = Checks {
+            proofreader: true,
             ..default_checks()
         };
         assert_eq!(
-            verify_reader(&qwen, &br#"{"ready":true,"busy":false,"qwen":false}"#[..]),
-            Err("Start a Lexis worker with Qwen before requesting proofreading.")
+            verify_reader(
+                &proofreader,
+                &br#"{"ready":true,"busy":false,"proofreader":false}"#[..]
+            ),
+            Err("Start a Lexis worker with a proofreader before requesting proofreading.")
         );
         assert_eq!(
-            verify_reader(&qwen, &br#"{"ready":true,"busy":false,"qwen":true}"#[..]),
+            verify_reader(
+                &proofreader,
+                &br#"{"ready":true,"busy":false,"proofreader":true}"#[..]
+            ),
             Ok(())
         );
     }

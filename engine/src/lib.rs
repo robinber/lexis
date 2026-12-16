@@ -23,11 +23,13 @@ mod ffi;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use asr::MockAsr;
-pub use asr::{AsrEngine, AsrOutput, AsrRequest, AsrSession, Mode};
+pub use asr::{
+    AsrEngine, AsrLimits, AsrModel, AsrOutput, AsrRequest, AsrSession, Cohere, Mode,
+    is_language_identifier,
+};
 pub use control::{Control, EngineError};
-
-pub use asr::Cohere;
 #[cfg(any(test, feature = "test-support"))]
 pub use proofread::MockProofreader;
-pub use proofread::Qwen;
-pub use proofread::{ProofreadEngine, ProofreadOutput, ProofreadRequest};
+pub use proofread::{
+    ChatModel, ChatOptions, ProofreadEngine, ProofreadLimits, ProofreadOutput, ProofreadRequest,
+};
