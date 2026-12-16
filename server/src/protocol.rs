@@ -33,6 +33,7 @@ use crate::{
     input::object,
     progressive::SessionConfig,
     prompts::{TranscriptionMode, WritingProfile, is_valid_dictionary},
+    replacements::{Replacement, Replacements},
 };
 
 pub(super) type Client = (WebSocket, OwnedSemaphorePermit);
@@ -185,9 +186,15 @@ pub(super) struct Open {
     correction: bool,
     #[serde(default)]
     dictionary: Vec<String>,
+    #[serde(default)]
+    replacements: Vec<Pair>,
     first_preview_ms: Option<u16>,
     preview_ms: Option<u16>,
 }
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Pair(#[serde(deserialize_with = "object")] Replacement);
 
 fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= MAX_ID_BYTES && !id.contains(char::is_control)
@@ -205,6 +212,11 @@ impl Open {
             mode: self.mode,
             correction: self.correction,
             dictionary: self.dictionary,
+            replacements: self
+                .replacements
+                .into_iter()
+                .map(|Pair(pair)| pair)
+                .collect(),
             preview_ms: self.preview_ms.map_or(preview.interval_ms, u32::from),
             first_preview_ms: Some(self.first_preview_ms.map_or(preview.first_ms, u32::from)),
         }
@@ -217,6 +229,9 @@ impl Open {
         }
         if !is_valid_dictionary(&request.dictionary) {
             return Err("invalid dictionary");
+        }
+        if Replacements::new(request.replacements.iter().map(|Pair(pair)| pair)).is_err() {
+            return Err("invalid replacements");
         }
         if [request.first_preview_ms, request.preview_ms]
             .into_iter()
@@ -292,6 +307,13 @@ mod tests {
             json!({"op":"open","id":"a","dictionary":[""]}),
             json!({"op":"open","id":"a","dictionary":["a\nb"]}),
             json!({"op":"open","id":"a","dictionary":vec!["x"; 513]}),
+            json!({"op":"open","id":"a","replacements":[{"heard":"...","written":"x"}]}),
+            json!({"op":"open","id":"a","replacements":[{"heard":"x","written":""}]}),
+            json!({"op":"open","id":"a","replacements":[{"heard":"x"}]}),
+            json!({"op":"open","id":"a","replacements":[{"heard":"x","written":"y","note":1}]}),
+            json!({"op":"open","id":"a","replacements":[["x", "y"]]}),
+            json!({"op":"open","id":"a","replacements":[
+                {"heard":"Zorka","written":"Zorca"},{"heard":"zorka","written":"Other"}]}),
             json!({"op":"open","id":"a","profile":"unknown"}),
             json!({"op":"open","id":"a","mode":"unknown"}),
             json!({"op":"open","id":"a","preview_ms":0}),
@@ -307,6 +329,13 @@ mod tests {
             assert!(Open::parse(&data.to_string()).is_err(), "{data}");
         }
         assert!(Open::parse(r#"{"op":"open","id":"a","id":"b"}"#).is_err());
+        let pairs =
+            json!({"op":"open","id":"a","replacements":[{"heard":"Zorka","written":"Zorca"}]});
+        let config =
+            Open::parse(&pairs.to_string()).map(|open| open.into_config(&Preview::default()));
+        assert!(config.is_ok_and(|config| {
+            config.replacements.len() == 1 && config.replacements[0].written == "Zorca"
+        }));
         assert!(Open::parse(r#"{"op":"open","id":"a"} trailing"#).is_err());
     }
 

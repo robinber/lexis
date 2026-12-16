@@ -1,0 +1,382 @@
+//! Session replacement pairs applied to recognized text.
+//!
+//! A client supplies pairs of a heard form and the written form it stands
+//! for. The session rewrites every preview and committed segment before
+//! proofreading, and rejects a correction that changes how often a written
+//! form appears.
+//!
+//! Matching is case-insensitive, treats any run of whitespace as one space and
+//! only fires on whole words. Each segment is rewritten once, so a heard form
+//! split by a segment boundary is left unchanged.
+
+use std::{borrow::Cow, collections::HashSet, error::Error, fmt};
+
+use lexis_protocol::{MAX_REPLACEMENTS, is_valid_term};
+use serde::Deserialize;
+
+use crate::text::{casefold_cow, is_word};
+
+/// One client-supplied pair.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    /// Text the recognizer writes.
+    pub heard: String,
+    /// Text the speaker wants in its place.
+    pub written: String,
+}
+
+/// Why a set of replacement pairs was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplacementError {
+    /// More than [`MAX_REPLACEMENTS`] pairs.
+    TooMany,
+    /// A form is not a valid dictionary term, or a heard form contains no
+    /// letter or digit.
+    InvalidForm,
+    /// Two pairs share a heard form once case and spacing are ignored.
+    DuplicateHeard,
+}
+
+impl fmt::Display for ReplacementError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooMany => "too many replacement pairs",
+            Self::InvalidForm => "invalid replacement form",
+            Self::DuplicateHeard => "duplicate heard form",
+        })
+    }
+}
+
+impl Error for ReplacementError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rule {
+    pattern: Vec<char>,
+    written: String,
+    starts_word: bool,
+    ends_word: bool,
+}
+
+/// One case-folded character of the searched text with its source byte range.
+#[derive(Debug, Clone, Copy)]
+struct Unit {
+    ch: char,
+    start: usize,
+    end: usize,
+    /// First folded character of its source character or whitespace run.
+    head: bool,
+}
+
+/// Validated replacement pairs for one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Replacements {
+    rules: Vec<Rule>,
+}
+
+/// Fold `text` for matching: case-folded characters, with each run of
+/// whitespace reduced to one space that spans the whole run.
+fn units(text: &str) -> Vec<Unit> {
+    let mut units: Vec<Unit> = Vec::with_capacity(text.len());
+    for (start, ch) in text.char_indices() {
+        let end = start + ch.len_utf8();
+        if ch.is_whitespace() {
+            match units.last_mut() {
+                Some(run) if run.ch == ' ' => run.end = end,
+                _ => units.push(Unit {
+                    ch: ' ',
+                    start,
+                    end,
+                    head: true,
+                }),
+            }
+            continue;
+        }
+        let mut buffer = [0; 4];
+        let folded = casefold_cow(ch.encode_utf8(&mut buffer));
+        units.extend(folded.chars().enumerate().map(|(index, ch)| Unit {
+            ch,
+            start,
+            end,
+            head: index == 0,
+        }));
+    }
+    units
+}
+
+fn word_before(text: &str, offset: usize) -> bool {
+    text.get(..offset)
+        .and_then(|head| head.chars().next_back())
+        .is_some_and(is_word)
+}
+
+fn word_after(text: &str, offset: usize) -> bool {
+    text.get(offset..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(is_word)
+}
+
+fn occurrences(text: &str, written: &str) -> usize {
+    let starts_word = written.chars().next().is_some_and(is_word);
+    let ends_word = written.chars().next_back().is_some_and(is_word);
+    text.match_indices(written)
+        .filter(|(start, found)| {
+            !(starts_word && word_before(text, *start))
+                && !(ends_word && word_after(text, start + found.len()))
+        })
+        .count()
+}
+
+impl Replacements {
+    /// Validate client pairs. Forms are trimmed of surrounding whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplacementError`] when there are too many pairs, a form is
+    /// invalid or two pairs share a heard form.
+    pub fn new<'a>(
+        pairs: impl IntoIterator<Item = &'a Replacement>,
+    ) -> Result<Self, ReplacementError> {
+        let mut seen = HashSet::new();
+        let mut rules = Vec::new();
+        for pair in pairs {
+            if rules.len() == MAX_REPLACEMENTS {
+                return Err(ReplacementError::TooMany);
+            }
+            let heard = pair.heard.trim();
+            let written = pair.written.trim();
+            if !is_valid_term(heard) || !is_valid_term(written) || !heard.chars().any(is_word) {
+                return Err(ReplacementError::InvalidForm);
+            }
+            let pattern: Vec<char> = units(heard).iter().map(|unit| unit.ch).collect();
+            if !seen.insert(pattern.clone()) {
+                return Err(ReplacementError::DuplicateHeard);
+            }
+            rules.push(Rule {
+                starts_word: pattern.first().copied().is_some_and(is_word),
+                ends_word: pattern.last().copied().is_some_and(is_word),
+                pattern,
+                written: written.to_owned(),
+            });
+        }
+        Ok(Self { rules })
+    }
+
+    /// Number of pairs in this session.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Whether this session has no pairs.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    fn match_at(&self, text: &str, units: &[Unit], at: usize) -> Option<(usize, &str)> {
+        let first = units.get(at)?;
+        if !first.head {
+            return None;
+        }
+        let mut best: Option<(usize, &str)> = None;
+        for rule in &self.rules {
+            let next = at + rule.pattern.len();
+            let Some(window) = units.get(at..next) else {
+                continue;
+            };
+            let Some(last) = window.last() else {
+                continue;
+            };
+            if best.is_some_and(|(found, _)| found >= next)
+                || units.get(next).is_some_and(|unit| !unit.head)
+                || !window
+                    .iter()
+                    .zip(&rule.pattern)
+                    .all(|(unit, ch)| unit.ch == *ch)
+                || (rule.starts_word && word_before(text, first.start))
+                || (rule.ends_word && word_after(text, last.end))
+            {
+                continue;
+            }
+            best = Some((next, rule.written.as_str()));
+        }
+        best
+    }
+
+    /// Replace every heard form in `text` with its written form.
+    ///
+    /// The longest heard form wins where several start at the same position.
+    /// Returns the input unchanged when nothing matches.
+    #[must_use]
+    pub fn apply<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.rules.is_empty() || text.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let units = units(text);
+        let mut output: Option<String> = None;
+        let mut copied = 0;
+        let mut at = 0;
+        while let Some(unit) = units.get(at) {
+            let Some((next, written)) = self.match_at(text, &units, at) else {
+                at += 1;
+                continue;
+            };
+            let end = units
+                .get(next.saturating_sub(1))
+                .map_or(unit.end, |last| last.end);
+            let buffer = output.get_or_insert_with(|| String::with_capacity(text.len()));
+            buffer.push_str(text.get(copied..unit.start).unwrap_or_default());
+            buffer.push_str(written);
+            copied = end;
+            at = next;
+        }
+        match output {
+            Some(mut buffer) => {
+                buffer.push_str(text.get(copied..).unwrap_or_default());
+                Cow::Owned(buffer)
+            }
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    /// Whether `corrected` contains each written form as often as `raw` does.
+    ///
+    /// Written forms are compared exactly, including case, as whole words.
+    #[must_use]
+    pub fn preserved(&self, raw: &str, corrected: &str) -> bool {
+        self.rules
+            .iter()
+            .all(|rule| occurrences(raw, &rule.written) == occurrences(corrected, &rule.written))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<Replacement> {
+        items
+            .iter()
+            .map(|(heard, written)| Replacement {
+                heard: (*heard).to_owned(),
+                written: (*written).to_owned(),
+            })
+            .collect()
+    }
+
+    fn rules(items: &[(&str, &str)]) -> Replacements {
+        Replacements::new(&pairs(items)).unwrap()
+    }
+
+    #[test]
+    fn whole_words_are_replaced_whatever_their_case_or_spacing() {
+        let rules = rules(&[
+            ("Zorka", "Zorca"),
+            ("alpha et beta", "AlphaBeta"),
+            ("tango delta", "TangoDelta"),
+        ]);
+        for (text, expected) in [
+            ("In zorka, see o'Zorka.", "In Zorca, see o'Zorca."),
+            ("Two Alpha  et\u{a0}beta here", "Two AlphaBeta here"),
+            ("Note in Tango Delta.", "Note in TangoDelta."),
+            ("Zorka", "Zorca"),
+        ] {
+            assert_eq!(rules.apply(text), expected);
+        }
+    }
+
+    #[test]
+    fn text_without_a_whole_word_match_is_borrowed_unchanged() {
+        let rules = rules(&[("Zorka", "Zorca"), ("XI", "eleven")]);
+        for text in ["Zorkadev and Dzorka", "taxi, maxi, XIV", "zorka_dev", ""] {
+            assert!(matches!(rules.apply(text), Cow::Borrowed(same) if same == text));
+        }
+        assert!(matches!(
+            Replacements::default().apply("Zorka"),
+            Cow::Borrowed("Zorka")
+        ));
+    }
+
+    #[test]
+    fn the_longest_heard_form_wins_and_output_is_not_rescanned() {
+        let rules = rules(&[
+            ("Tail", "Long Tail"),
+            ("zorka", "Zorca"),
+            ("zorka dev", "ZorkaDev"),
+        ]);
+        assert_eq!(rules.apply("zorka dev on Tail"), "ZorkaDev on Long Tail");
+        assert_eq!(rules.apply("zorka. dev"), "Zorca. dev");
+    }
+
+    #[test]
+    fn punctuation_in_a_heard_form_must_match_exactly() {
+        let rules = rules(&[("lib.rs", "Lib.rs"), ("slash help", "/help")]);
+        assert_eq!(rules.apply("with LIB.rs here"), "with Lib.rs here");
+        assert_eq!(rules.apply("lib rs"), "lib rs");
+        assert_eq!(rules.apply("type slash help."), "type /help.");
+    }
+
+    #[test]
+    fn folded_characters_keep_their_source_boundaries() {
+        let rules = rules(&[("strasse", "Straße"), ("éCOLE", "École")]);
+        assert_eq!(rules.apply("la STRASSE et l'école"), "la Straße et l'École");
+        assert_eq!(rules.apply("la straße"), "la Straße");
+        assert_eq!(rules.apply("strasses"), "strasses");
+    }
+
+    #[test]
+    fn invalid_sets_are_rejected() {
+        for (items, error) in [
+            (vec![("", "x")], ReplacementError::InvalidForm),
+            (vec![("x", "  ")], ReplacementError::InvalidForm),
+            (vec![("...", "x")], ReplacementError::InvalidForm),
+            (vec![("a\nb", "x")], ReplacementError::InvalidForm),
+            (
+                vec![("Zorka", "Zorca"), (" zorka ", "Other")],
+                ReplacementError::DuplicateHeard,
+            ),
+            (
+                vec![("tango  delta", "a"), ("Tango Delta", "b")],
+                ReplacementError::DuplicateHeard,
+            ),
+        ] {
+            assert_eq!(Replacements::new(&pairs(&items)), Err(error));
+        }
+        let long = "é".repeat(lexis_protocol::MAX_TERM_BYTES / 2 + 1);
+        assert_eq!(
+            Replacements::new(&pairs(&[(long.as_str(), "x")])),
+            Err(ReplacementError::InvalidForm)
+        );
+        let many: Vec<Replacement> = (0..=MAX_REPLACEMENTS)
+            .map(|index| Replacement {
+                heard: format!("mot{index}"),
+                written: "x".to_owned(),
+            })
+            .collect();
+        assert_eq!(Replacements::new(&many), Err(ReplacementError::TooMany));
+        assert_eq!(
+            Replacements::new(&many[..MAX_REPLACEMENTS]).map(|set| set.len()),
+            Ok(MAX_REPLACEMENTS)
+        );
+    }
+
+    #[test]
+    fn a_correction_must_keep_every_written_form() {
+        let rules = rules(&[("Zorka", "Zorca"), ("xi", "eleven")]);
+        let raw = "In Zorca at eleven, then Zorca.";
+        for (corrected, kept) in [
+            ("In Zorca, at eleven, then Zorca.", true),
+            ("In Zorca at eleven, then zorca.", false),
+            ("In Zorca at Eleven, then Zorca.", false),
+            ("In Zorca at eleven.", false),
+            ("In Zorca at eleven, then Zorca and Zorca.", false),
+            ("In Zorcas at eleven, then Zorca.", false),
+        ] {
+            assert_eq!(rules.preserved(raw, corrected), kept, "{corrected}");
+        }
+        assert!(Replacements::default().preserved("a", "b"));
+        assert!(rules.preserved("nothing", "something else"));
+    }
+}

@@ -292,6 +292,7 @@ pub(super) fn run_session<R: SegmentRecognizer>(
 fn session_message(error: &SessionError) -> &'static str {
     match error {
         SessionError::InvalidVocabulary => "Invalid session vocabulary",
+        SessionError::InvalidReplacements(_) => "Invalid session replacements",
         SessionError::InvalidPreviewInterval => "Preview intervals must be positive integers",
         SessionError::CorrectionNotLoaded => "Correction requested but no proofreader is loaded",
         SessionError::ContextTooLong(_) => "Writing context exceeds available decoder positions",
