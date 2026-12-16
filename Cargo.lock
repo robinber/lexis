@@ -540,6 +540,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hound",
+ "lexis-protocol",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -555,8 +556,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "lexis-search"
+name = "lexis-protocol"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "lexis-server"
@@ -570,6 +575,7 @@ dependencies = [
  "icu_properties",
  "icu_segmenter",
  "lexis-engine",
+ "lexis-protocol",
  "serde",
  "serde_json",
  "sha2",

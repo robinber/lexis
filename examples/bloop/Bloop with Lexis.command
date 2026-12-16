@@ -11,7 +11,7 @@ check=(--language fr)
 if [[ "${1:-}" == "--proofread" ]]; then
     binary="$root/.local/bloop-proofread"
     export BLOOP_CORE_CORRECTION=1
-    check+=(--qwen)
+    check+=(--proofreader)
 fi
 if [[ ! -x "$binary" ]]; then
     echo "Configure the Bloop test binary. See docs/usage.md." >&2
@@ -23,6 +23,6 @@ if pgrep -x Bloop >/dev/null; then
 fi
 health="$("$root/scripts/lexis" start)"
 "$root/target/release/lexis-health" "${check[@]}" <<<"$health"
-echo "Bloop uses Lexis on the Spark. Hold Right Command to dictate."
+echo "Bloop uses Lexis. Hold Right Command to dictate."
 export BLOOP_CORE_PORT=8765
 exec "$binary"

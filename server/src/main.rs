@@ -1,9 +1,10 @@
-//! Serve a single resident Lexis inference engine over WebSocket.
+//! Serve one resident speech model, and optionally a proofreader, over WebSocket.
 
 use std::{net::SocketAddr, path::PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
+use lexis_server::config::Config;
 
 mod runtime;
 
@@ -11,16 +12,16 @@ fn parse_language(value: &str) -> std::result::Result<String, &'static str> {
     if lexis_server::language::is_valid_speech_language(value) {
         Ok(value.to_owned())
     } else {
-        Err("expected 2-3 lowercase ASCII letters (not \"pnc\") or \"unklang\"")
+        Err("expected 2 to 16 lowercase ASCII letters")
     }
 }
 
 #[derive(Parser)]
 #[command(about)]
 struct Args {
-    #[arg(long, default_value = "127.0.0.1:8765")]
+    #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], lexis_protocol::DEFAULT_PORT)))]
     listen: SocketAddr,
-    /// Cohere decoder GGUF.
+    /// Speech decoder GGUF.
     #[arg(long)]
     model: PathBuf,
     /// Matching audio encoder GGUF.
@@ -29,18 +30,21 @@ struct Args {
     /// Optional LoRA GGUF for transcription.
     #[arg(long)]
     adapter: Option<PathBuf>,
-    /// Qwen GGUF for sessions requesting correction.
+    /// Chat GGUF for sessions requesting correction.
     #[arg(long)]
-    qwen: Option<PathBuf>,
+    proofreader: Option<PathBuf>,
     /// Optional shared writing profile JSON.
     #[arg(long)]
     profiles: Option<PathBuf>,
-    /// Speech language token identifier.
-    #[arg(long, default_value = "fr", value_parser = parse_language)]
+    /// Language identifier given to the speech model.
+    #[arg(long, value_parser = parse_language)]
     language: String,
     /// Optional JSON writing pack matching the selected speech language.
     #[arg(long)]
     language_pack: Option<PathBuf>,
+    /// Optional JSON file overriding tunable behaviour.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -48,16 +52,25 @@ fn main() -> Result<()> {
 }
 
 async fn serve(args: Args) -> Result<()> {
+    let config = args
+        .config
+        .as_deref()
+        .map(Config::load)
+        .transpose()
+        .context("load configuration")?
+        .unwrap_or_default();
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    let config = lexis_server::NativeConfig {
+    let server = lexis_server::ServerConfig {
         model: args.model,
         mmproj: args.mmproj,
         adapter: args.adapter,
-        qwen: args.qwen,
+        proofreader: args.proofreader,
         profiles: args.profiles,
         language: args.language,
+        language_pack: args.language_pack,
+        config,
     };
-    lexis_server::serve_native_with_pack(listener, config, args.language_pack, shutdown()).await
+    lexis_server::serve(listener, server, shutdown()).await
 }
 
 #[cfg(unix)]
@@ -80,73 +93,70 @@ mod tests {
     use super::*;
     use clap::error::{ContextKind, ContextValue};
 
-    #[test]
-    fn native_proofreading_does_not_require_an_adapter() -> Result<()> {
-        let args = Args::try_parse_from(["s", "--model", "m", "--mmproj", "p", "--qwen", "q"])?;
-        assert_eq!(args.qwen, Some(PathBuf::from("q")));
-        assert_eq!(args.adapter, None);
-        assert_eq!(args.listen, "127.0.0.1:8765".parse()?);
-        assert_eq!(args.language, "fr");
-        assert_eq!(args.language_pack, None);
-        Ok(())
-    }
+    const REQUIRED: [&str; 7] = ["s", "--model", "m", "--mmproj", "p", "--language", "xx"];
 
     #[test]
-    fn decoder_and_encoder_are_required_together() {
+    fn only_the_speech_model_and_its_language_are_required() -> Result<()> {
+        let args = Args::try_parse_from(REQUIRED)?;
+        assert_eq!(args.listen.port(), lexis_protocol::DEFAULT_PORT);
+        assert!(args.listen.ip().is_loopback());
+        assert_eq!(args.language, "xx");
+        assert!(args.adapter.is_none() && args.proofreader.is_none());
+        assert!(args.profiles.is_none() && args.language_pack.is_none());
+        assert!(args.config.is_none());
+
         assert!(Args::try_parse_from(["s"]).is_err());
-        for (supplied, missing) in [
-            ("--model", "--mmproj <MMPROJ>"),
-            ("--mmproj", "--model <MODEL>"),
+        for (index, missing) in [
+            (1, "--model <MODEL>"),
+            (3, "--mmproj <MMPROJ>"),
+            (5, "--language <LANGUAGE>"),
         ] {
-            let error = Args::try_parse_from(["s", supplied, "file"]).err();
+            let mut partial = REQUIRED.to_vec();
+            partial.drain(index..index + 2);
+            let error = Args::try_parse_from(partial).err();
             assert!(matches!(
                 error.as_ref().and_then(|e| e.get(ContextKind::InvalidArg)),
                 Some(ContextValue::Strings(required)) if required == &[missing]
             ));
         }
-        assert!(Args::try_parse_from(["s", "--model", "m", "--mmproj", "p"]).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn accepts_optional_native_settings() -> Result<()> {
-        let args = Args::try_parse_from([
-            "s",
-            "--model",
-            "m",
-            "--mmproj",
-            "p",
+    fn accepts_every_optional_setting() -> Result<()> {
+        let args = Args::try_parse_from(REQUIRED.into_iter().chain([
             "--adapter",
             "a",
-            "--qwen",
+            "--proofreader",
             "q",
             "--profiles",
             "f",
-            "--language",
-            "en",
             "--language-pack",
             "test pack.json",
+            "--config",
+            "tuning.json",
             "--listen",
             "127.0.0.1:18765",
-        ])?;
+        ]))?;
         assert_eq!(args.model, PathBuf::from("m"));
         assert_eq!(args.mmproj, PathBuf::from("p"));
         assert_eq!(args.adapter, Some(PathBuf::from("a")));
-        assert_eq!(args.qwen, Some(PathBuf::from("q")));
+        assert_eq!(args.proofreader, Some(PathBuf::from("q")));
         assert_eq!(args.profiles, Some(PathBuf::from("f")));
-        assert_eq!(args.language, "en");
         assert_eq!(args.language_pack, Some(PathBuf::from("test pack.json")));
+        assert_eq!(args.config, Some(PathBuf::from("tuning.json")));
         assert_eq!(args.listen, "127.0.0.1:18765".parse()?);
         Ok(())
     }
 
     #[test]
-    fn validates_speech_language_argument_at_parse_time() -> Result<()> {
+    fn rejects_a_malformed_language_identifier_before_loading() -> Result<()> {
         for valid in ["fr", "en", "deu", "unklang"] {
             let args =
                 Args::try_parse_from(["s", "--model", "m", "--mmproj", "p", "--language", valid])?;
             assert_eq!(args.language, valid);
         }
-        for invalid in ["pnc", "FR", "a", "abcd", "invalid", "", "a0", "éé"] {
+        for invalid in ["FR", "a", "", "a0", "éé", "fr-fr"] {
             assert!(
                 Args::try_parse_from(["s", "--model", "m", "--mmproj", "p", "--language", invalid])
                     .is_err(),

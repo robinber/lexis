@@ -1,9 +1,8 @@
 //! Short-lived, content-free worker metrics (`lexis_trace`).
 //!
-//! Emitted JSON records contain only timing
-//! and counter metrics—never transcript text, dictionary words, or raw PCM—and
-//! are written strictly to the configured trace sink (stderr by default), never
-//! to stdout or the WebSocket event stream.
+//! Records hold timings and counters only, never transcript text, dictionary
+//! words or audio. They go to the trace sink (stderr by default), never to
+//! stdout or the WebSocket event stream.
 
 use std::{
     collections::HashSet,
@@ -12,91 +11,28 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    literals::{
-        is_py_lower, is_py_whitespace, is_py_word, py_casefold, py_decimal_value, py_strip,
-    },
+    progressive::{CorrectionStatus, ProofreadCounters},
     streaming::{
         DecodedSegment, RATE, SegmentRecognizer, SegmentStatus, StreamError, Update, UpdateKind,
     },
+    text::{casefold, is_lowercase, is_word},
 };
 
 /// Maximum valid trace window duration in seconds (24 hours).
 pub const MAX_TRACE_WINDOW_SECS: f64 = 86_400.0;
 
-/// CPython's default `sys.get_int_max_str_digits()` limit for base-10 `int()`.
-const MAX_INT_STR_DIGITS: usize = 4_300;
-
-/// Round a millisecond value to 0.1 ms using exact binary-float-to-decimal
-/// round-half-to-even semantics, matching Python 3's `round(ms, 1)`.
-///
-/// Evaluates the exact value of the IEEE-754 `f64` rather than multiplying by
-/// `10.0` first (which can double-round values like `0.05` or `0.15`).
+/// Round a millisecond value to 0.1 ms.
 #[must_use]
 pub fn round_tenths(ms: f64) -> f64 {
-    if !ms.is_finite() {
-        return ms;
-    }
-    if ms == 0.0 {
-        return ms;
-    }
-    let abs = ms.abs();
-    // Every IEEE-754 f64 with |x| >= 2^51 is already an exact multiple of 0.5
-    // (and thus an exact multiple of 0.1).
-    if abs >= (1u64 << 51) as f64 {
-        return ms;
-    }
-
-    let bits = abs.to_bits();
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    let (mantissa, bin_exp): (u128, i32) = if exp_bits == 0 {
-        (u128::from(frac), -1074)
-    } else {
-        ((1u128 << 52) | u128::from(frac), exp_bits - 1075)
-    };
-
-    // Since abs < 2^51, bin_exp <= -2 and shift = -(bin_exp + 1) >= 1.
-    // Exact tenths value is (mantissa * 5) / 2^shift.
-    let shift = (-(bin_exp + 1)) as u32;
-    if shift >= 57 {
-        // mantissa < 2^53 => mantissa * 5 < 2^56 <= 2^(shift - 1) => < 0.05.
-        return if ms.is_sign_negative() { -0.0 } else { 0.0 };
-    }
-    let num = mantissa * 5;
-    let q = num >> shift;
-    let rem = num & ((1u128 << shift) - 1);
-    let half = 1u128 << (shift - 1);
-    let rounded = if rem > half || (rem == half && (q & 1) == 1) {
-        q + 1
-    } else {
-        q
-    };
-    if rounded == 0 {
-        return if ms.is_sign_negative() { -0.0 } else { 0.0 };
-    }
-    let magnitude = if rounded <= (1u128 << 53) {
-        // Both `rounded as f64` and `10.0` are exact in f64, so IEEE-754 division
-        // produces the exact nearest f64 to `rounded / 10`.
-        (rounded as f64) / 10.0
-    } else {
-        let formatted = format!("{}.{}", rounded / 10, rounded % 10);
-        formatted.parse::<f64>().unwrap_or(abs)
-    };
-    if ms.is_sign_negative() {
-        -magnitude
-    } else {
-        magnitude
-    }
+    (ms * 10.0).round() / 10.0
 }
 
-/// Round a floating-point value to the nearest integer using round-half-to-even.
-#[must_use]
-pub fn round_ties_even_i64(value: f64) -> i64 {
-    value.round_ties_even() as i64
+fn samples_to_ms(samples: usize) -> usize {
+    (samples.saturating_mul(1000).saturating_add(RATE / 2)) / RATE
 }
 
 /// Monotonic and wall-clock time source for diagnostics tracing.
@@ -228,71 +164,12 @@ impl TraceConfig {
         }
     }
 
-    /// Parse a raw `LEXIS_TRACE_UNTIL` string matching CPython 3's `int(raw)`.
-    ///
-    /// Trims CPython `int()` whitespace (excluding `U+001C..=U+001F`), accepts
-    /// an optional leading `+`/`-`, accepts Unicode `Nd` decimal digits with
-    /// valid single interior `_` separators up to CPython's default 4,300-digit
-    /// limit (`sys.get_int_max_str_digits()`), and saturates out-of-`i64`-range
-    /// valid integers so `enabled_at` matches Python's arbitrary-precision
-    /// `0 < until - now <= 86400` check.
+    /// Parse a UNIX epoch deadline in seconds. Any other text disables tracing.
     #[must_use]
     pub fn parse(raw: &str) -> Self {
-        let trimmed =
-            raw.trim_matches(|ch| is_py_whitespace(ch) && !matches!(ch, '\u{001c}'..='\u{001f}'));
-        let mut chars = trimmed.chars().peekable();
-        let negative = match chars.peek().copied() {
-            Some('+') => {
-                chars.next();
-                false
-            }
-            Some('-') => {
-                chars.next();
-                true
-            }
-            _ => false,
-        };
-
-        let mut digit_count: usize = 0;
-        let mut prev_underscore = false;
-        let mut mag = 0u128;
-
-        for ch in chars {
-            if ch == '_' {
-                if digit_count == 0 || prev_underscore {
-                    return Self::disabled();
-                }
-                prev_underscore = true;
-            } else if let Some(digit) = py_decimal_value(ch) {
-                digit_count += 1;
-                if digit_count > MAX_INT_STR_DIGITS {
-                    return Self::disabled();
-                }
-                prev_underscore = false;
-                mag = mag.saturating_mul(10).saturating_add(u128::from(digit));
-            } else {
-                return Self::disabled();
-            }
-        }
-
-        if digit_count == 0 || prev_underscore {
-            return Self::disabled();
-        }
-
-        let until = if negative {
-            let max_neg = (i64::MAX as u128) + 1;
-            if mag >= max_neg {
-                i64::MIN
-            } else {
-                -(mag as i64)
-            }
-        } else if mag >= (i64::MAX as u128) {
-            i64::MAX
-        } else {
-            mag as i64
-        };
-
-        Self::until(until)
+        raw.trim()
+            .parse()
+            .map_or_else(|_| Self::disabled(), Self::until)
     }
 
     /// Parse `LEXIS_TRACE_UNTIL` from the process environment.
@@ -315,26 +192,13 @@ impl TraceConfig {
     }
 }
 
-/// Progressive proofreading counters included in `end` trace events when active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ProgressiveCountersTrace {
-    /// Number of speculative prefix attempts started.
-    pub prefix_attempts: usize,
-    /// Number of speculative prefixes reused in an `ok` final result.
-    pub prefix_reused: usize,
-    /// Number of speculative prefixes discarded (`prefix_attempts - prefix_reused`).
-    pub prefix_rejected: usize,
-    /// Number of confirmed blocks kept verbatim due to `protected_value`.
-    pub protected_fallback_blocks: usize,
-}
-
 /// Structured fields for a `segment` trace event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SegmentTrace<'a> {
     /// Rounded segment start timestamp in milliseconds.
-    pub start_ms: i64,
+    pub start_ms: usize,
     /// Rounded segment end timestamp in milliseconds.
-    pub end_ms: i64,
+    pub end_ms: usize,
     /// Commit boundary reason (`"pause"`, `"limit"`, `"release"`, or `""`).
     pub reason: &'a str,
     /// Segment decode status (`"normal"`, `"quiet_tail"`, `"retried_empty"`, `"unresolved"`).
@@ -366,8 +230,8 @@ pub struct EndTrace<'a> {
     pub retries: usize,
     /// Count of early background proofreading jobs submitted.
     pub early_jobs: usize,
-    /// Optional progressive counters (present only when progressive proofreading ran).
-    pub progressive: Option<ProgressiveCountersTrace>,
+    /// Progressive counters, present only when progressive proofreading ran.
+    pub progressive: Option<ProofreadCounters>,
 }
 
 /// Content-free diagnostics emitter bound to a clock, configuration, and sink.
@@ -442,24 +306,6 @@ impl Tracer {
         });
     }
 
-    /// Emit a `{"lexis_trace": "decode", "backend": ..., "verified_tokens": ...}` trace line.
-    pub fn log_decode(&self, backend: &str, verified_tokens: usize) {
-        if !self.enabled() {
-            return;
-        }
-        #[derive(Serialize)]
-        struct DecodeRecord<'a> {
-            lexis_trace: &'static str,
-            backend: &'a str,
-            verified_tokens: usize,
-        }
-        self.emit_record(&DecodeRecord {
-            lexis_trace: "decode",
-            backend,
-            verified_tokens,
-        });
-    }
-
     /// Emit a `{"lexis_trace": "preview", "elapsed_ms": ...}` trace line.
     pub fn log_preview(&self, elapsed_ms: f64) {
         if !self.enabled() {
@@ -484,11 +330,10 @@ impl Tracer {
         #[derive(Serialize)]
         struct SegmentRecord<'a> {
             lexis_trace: &'static str,
-            start_ms: i64,
-            end_ms: i64,
+            start_ms: usize,
+            end_ms: usize,
             reason: &'a str,
             status: &'a str,
-            #[serde(serialize_with = "serialize_decode_ms")]
             decode_ms: f64,
             verified_tokens: usize,
             characters: usize,
@@ -540,10 +385,12 @@ impl Tracer {
             correction_ms: round_tenths(end.correction_ms),
             retries: end.retries,
             early_jobs: end.early_jobs,
-            prefix_attempts: end.progressive.map(|p| p.prefix_attempts),
-            prefix_reused: end.progressive.map(|p| p.prefix_reused),
-            prefix_rejected: end.progressive.map(|p| p.prefix_rejected),
-            protected_fallback_blocks: end.progressive.map(|p| p.protected_fallback_blocks),
+            prefix_attempts: end.progressive.map(|counters| counters.prefix_attempts),
+            prefix_reused: end.progressive.map(|counters| counters.prefix_reused),
+            prefix_rejected: end.progressive.map(|counters| counters.prefix_rejected),
+            protected_fallback_blocks: end
+                .progressive
+                .map(|counters| counters.protected_fallback_blocks),
         });
     }
 
@@ -562,32 +409,20 @@ impl Tracer {
     }
 }
 
-fn serialize_decode_ms<S: Serializer>(ms: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-    if *ms == 0.0 {
-        serializer.serialize_u8(0)
-    } else {
-        serializer.serialize_f64(*ms)
-    }
-}
-
-/// Token and timing counters for a single proofreading generation call.
-///
-/// Metrics for one generation.
+/// Token and timing counters of one proofreading request.
 #[derive(Debug, Clone)]
 pub struct Generation {
     started: Duration,
-    /// Estimated input tokens (`max(1, (chars + 2) / 3)`).
+    /// Estimated input tokens.
     pub input_tokens: usize,
-    /// Prompt tokens reported by the backend usage payload.
+    /// Prompt tokens counted by the model.
     pub prompt_tokens: usize,
-    /// Output token budget passed to the backend.
+    /// Output tokens allowed for this request.
     pub budget: usize,
-    /// Output tokens (reported `completion_tokens`, or content chunk count fallback).
+    /// Output tokens generated.
     pub output_tokens: usize,
-    /// Whether the backend reported explicit token usage counts.
-    pub usage_reported: bool,
-    /// Whether generation terminated with `finish_reason == "length"`.
-    pub length_stop: bool,
+    /// Whether generation stopped before the model ended its answer.
+    pub truncated: bool,
 }
 
 impl Generation {
@@ -600,26 +435,33 @@ impl Generation {
             prompt_tokens: 0,
             budget: 0,
             output_tokens: 0,
-            usage_reported: false,
-            length_stop: false,
+            truncated: false,
         }
     }
 
-    /// Resolve the trace cause (`incomplete` + `length_stop` -> `output_budget` or `length`)
-    /// and emit a `correction` trace line.
+    /// Name the outcome of a request that returned `status`.
+    ///
+    /// A truncated answer is `output_budget` when it used its whole
+    /// allowance and `length` when the context window ended it first.
+    #[must_use]
+    pub fn cause(&self, status: CorrectionStatus) -> &'static str {
+        match status {
+            CorrectionStatus::Incomplete if self.truncated => {
+                if self.output_tokens >= self.budget {
+                    "output_budget"
+                } else {
+                    "length"
+                }
+            }
+            other => other.as_str(),
+        }
+    }
+
+    /// Emit a `correction` trace line for an outcome named by `cause`.
     pub fn finish(&self, tracer: &Tracer, cause: &str, early: bool) {
         if !tracer.enabled() {
             return;
         }
-        let resolved_cause = if cause == "incomplete" && self.length_stop {
-            if self.usage_reported && self.output_tokens >= self.budget {
-                "output_budget"
-            } else {
-                "length"
-            }
-        } else {
-            cause
-        };
         let elapsed_ms = round_tenths(
             tracer
                 .now_monotonic()
@@ -637,40 +479,26 @@ impl Generation {
             prompt_tokens: usize,
             budget: usize,
             output_tokens: usize,
-            usage_reported: bool,
         }
         tracer.emit_record(&CorrectionRecord {
             lexis_trace: "correction",
             early,
-            cause: resolved_cause,
+            cause,
             elapsed_ms,
             input_tokens: self.input_tokens,
             prompt_tokens: self.prompt_tokens,
             budget: self.budget,
             output_tokens: self.output_tokens,
-            usage_reported: self.usage_reported,
         });
     }
 }
 
-/// Match Python `re.compile(r"(?<!\w)" + re.escape(needle) + r"(?!\w)").search(haystack)`.
+/// Whether `needle` occurs in `haystack` without a word character on either side.
 #[must_use]
 pub fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
-        let chars: Vec<char> = haystack.chars().collect();
-        for pos in 0..=chars.len() {
-            let left_word = pos
-                .checked_sub(1)
-                .and_then(|i| chars.get(i))
-                .is_some_and(|&c| is_py_word(c));
-            let right_word = chars.get(pos).is_some_and(|&c| is_py_word(c));
-            if !left_word && !right_word {
-                return true;
-            }
-        }
         return false;
     }
-
     let mut search_from = 0usize;
     while let Some(rest) = haystack.get(search_from..) {
         let Some(rel) = rest.find(needle) else {
@@ -681,11 +509,11 @@ pub fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
         let left_ok = haystack
             .get(..start)
             .and_then(|prefix| prefix.chars().next_back())
-            .is_none_or(|ch| !is_py_word(ch));
+            .is_none_or(|ch| !is_word(ch));
         let right_ok = haystack
             .get(end..)
             .and_then(|suffix| suffix.chars().next())
-            .is_none_or(|ch| !is_py_word(ch));
+            .is_none_or(|ch| !is_word(ch));
         if left_ok && right_ok {
             return true;
         }
@@ -699,8 +527,6 @@ pub fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
 }
 
 /// Segment recognizer decorator recording per-session timings and hit counts.
-///
-/// Timing data for one session.
 pub struct Timings<R: SegmentRecognizer> {
     decoder: R,
     tracer: Arc<Tracer>,
@@ -718,10 +544,7 @@ impl<R: SegmentRecognizer> Timings<R> {
     /// Wrap `decoder` for a session with `terms` and immediately log the `open` trace event.
     #[must_use]
     pub fn new(decoder: R, terms: &[String], tracer: Arc<Tracer>) -> Self {
-        let folded_terms: Vec<String> = terms
-            .iter()
-            .map(|term| py_casefold(py_strip(term)))
-            .collect();
+        let folded_terms: Vec<String> = terms.iter().map(|term| casefold(term.trim())).collect();
         let started = tracer.now_monotonic();
         tracer.log_open(terms.len());
         Self {
@@ -744,14 +567,8 @@ impl<R: SegmentRecognizer> Timings<R> {
         self.retries
     }
 
-    /// Access the wrapped recognizer.
-    #[must_use]
-    pub const fn inner(&self) -> &R {
-        &self.decoder
-    }
-
     fn match_terms(&self, text: &str) -> HashSet<usize> {
-        let folded = py_casefold(text);
+        let folded = casefold(text);
         self.folded_terms
             .iter()
             .enumerate()
@@ -795,13 +612,10 @@ impl<R: SegmentRecognizer> Timings<R> {
                         .as_ref()
                         .map(|prev| hits.difference(prev).count());
                     let broken_join =
-                        self.previous_stop && text.chars().next().is_some_and(is_py_lower);
-                    let start_ms =
-                        round_ties_even_i64((event.start as f64) * 1000.0 / (RATE as f64));
-                    let end_ms = round_ties_even_i64((event.end as f64) * 1000.0 / (RATE as f64));
+                        self.previous_stop && text.chars().next().is_some_and(is_lowercase);
                     self.tracer.log_segment(&SegmentTrace {
-                        start_ms,
-                        end_ms,
+                        start_ms: samples_to_ms(event.start),
+                        end_ms: samples_to_ms(event.end),
                         reason: event.reason.map_or("", |r| r.as_str()),
                         status: event.status.as_str(),
                         decode_ms: self.decode_ms,
@@ -983,17 +797,18 @@ mod tests {
         let mut g1 = Generation::start(&tracer);
         g1.budget = 64;
         g1.output_tokens = 64;
-        g1.usage_reported = true;
-        g1.length_stop = true;
+        g1.truncated = true;
         clock.advance_mono_ms(12);
-        g1.finish(&tracer, "incomplete", false);
+        g1.finish(&tracer, g1.cause(CorrectionStatus::Incomplete), false);
 
         let mut g2 = Generation::start(&tracer);
         g2.budget = 64;
         g2.output_tokens = 12;
-        g2.usage_reported = false;
-        g2.length_stop = true;
-        g2.finish(&tracer, "incomplete", true);
+        g2.truncated = true;
+        g2.finish(&tracer, g2.cause(CorrectionStatus::Incomplete), true);
+        assert_eq!(g2.cause(CorrectionStatus::Ok), "ok");
+        g2.truncated = false;
+        assert_eq!(g2.cause(CorrectionStatus::Incomplete), "incomplete");
 
         let events = sink.events()?;
         assert_eq!(events[0]["cause"], "output_budget");
@@ -1005,66 +820,24 @@ mod tests {
     }
 
     #[test]
-    fn round_tenths_matches_python_ieee754_decimal_ties() {
-        assert_eq!(round_tenths(0.0).to_bits(), 0.0_f64.to_bits());
-        assert_eq!(round_tenths(-0.0).to_bits(), (-0.0_f64).to_bits());
-        assert_eq!(round_tenths(-0.01).to_bits(), (-0.0_f64).to_bits());
-        assert_eq!(round_tenths(-1e-20).to_bits(), (-0.0_f64).to_bits());
-        assert_eq!(round_tenths(0.05), 0.1);
-        assert_eq!(
-            round_tenths(Duration::from_micros(50).as_secs_f64() * 1000.0),
-            0.1
-        );
-        assert_eq!(round_tenths(0.15), 0.1);
-        assert_eq!(round_tenths(0.25), 0.2);
-        assert_eq!(round_tenths(0.35), 0.3);
-        assert_eq!(round_tenths(0.75), 0.8);
-        assert_eq!(round_tenths(-0.15), -0.1);
-        assert_eq!(round_tenths(-0.05), -0.1);
-        assert_eq!(round_tenths(1e-20).to_bits(), 0.0_f64.to_bits());
-        assert!(round_tenths(f64::NAN).is_nan());
-        assert_eq!(round_tenths(f64::INFINITY), f64::INFINITY);
+    fn durations_round_to_tenths_and_samples_to_milliseconds() {
+        assert_eq!(round_tenths(0.0), 0.0);
+        assert_eq!(round_tenths(0.04), 0.0);
+        assert_eq!(round_tenths(0.06), 0.1);
+        assert_eq!(round_tenths(12.34), 12.3);
+        assert_eq!(round_tenths(1234.56), 1234.6);
+        assert_eq!(samples_to_ms(0), 0);
+        assert_eq!(samples_to_ms(1234), 77);
+        assert_eq!(samples_to_ms(2468), 154);
+        assert_eq!(samples_to_ms(RATE), 1000);
     }
 
     #[test]
-    fn trace_config_parse_matches_python_int_rules() {
+    fn the_trace_deadline_is_a_plain_integer_of_seconds() {
         assert_eq!(TraceConfig::parse("101"), TraceConfig::until(101));
-        assert_eq!(TraceConfig::parse("+101"), TraceConfig::until(101));
-        assert_eq!(TraceConfig::parse(" 1_01\n"), TraceConfig::until(101));
+        assert_eq!(TraceConfig::parse(" 101\n"), TraceConfig::until(101));
         assert_eq!(TraceConfig::parse("-5"), TraceConfig::until(-5));
-        assert_eq!(
-            TraceConfig::parse("\u{0661}\u{0660}\u{0661}"),
-            TraceConfig::until(101)
-        );
-        let giant = TraceConfig::parse("1000000000000000000000000000000");
-        assert!(giant.until_epoch_secs.is_some());
-        assert!(!giant.enabled_at(100.0));
-        let limit_ok = format!("{}200", "0".repeat(4_297));
-        assert_eq!(TraceConfig::parse(&limit_ok), TraceConfig::until(200));
-        let limit_exceeded = format!("{}200", "0".repeat(4_298));
-        assert_eq!(TraceConfig::parse(&limit_exceeded), TraceConfig::disabled());
-        let limit_underscored = format!("1_{}", "0".repeat(4_299));
-        assert!(
-            TraceConfig::parse(&limit_underscored)
-                .until_epoch_secs
-                .is_some()
-        );
-        assert!(!TraceConfig::parse(&limit_underscored).enabled_at(100.0));
-        for bad in [
-            "",
-            "+",
-            "-",
-            "_1",
-            "1_",
-            "1__0",
-            "+_1",
-            "1.0",
-            "invalid",
-            "\u{001c}200",
-            "200\u{001d}",
-            "\u{001e}200",
-            "\u{001f}200",
-        ] {
+        for bad in ["", "+", "1_01", "1.0", "invalid", "99999999999999999999"] {
             assert_eq!(TraceConfig::parse(bad), TraceConfig::disabled(), "{bad:?}");
         }
     }
@@ -1124,7 +897,7 @@ mod tests {
             .find(|ev| ev["lexis_trace"] == "segment")
             .expect("segment trace");
         assert_eq!(seg["status"], "quiet_tail");
-        assert_eq!(seg["decode_ms"], 0);
+        assert_eq!(seg["decode_ms"], 0.0);
         assert_eq!(seg["verified_tokens"], 0);
         Ok(())
     }
@@ -1192,7 +965,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["lexis_trace"], "segment");
         assert_eq!(events[0]["broken_join"], true);
-        assert_eq!(events[0]["decode_ms"], 0);
+        assert_eq!(events[0]["decode_ms"], 0.0);
         assert_eq!(events[0]["verified_tokens"], 0);
         Ok(())
     }
@@ -1204,7 +977,6 @@ mod tests {
         let sink = Arc::new(VecSink::new());
         let disabled = Tracer::new(TraceConfig::disabled(), clock.clone(), sink.clone());
         disabled.log_open(4);
-        disabled.log_decode("graph", 2);
         disabled.log_preview(12.34);
         disabled.log_segment(&SegmentTrace {
             start_ms: 0,
@@ -1233,7 +1005,6 @@ mod tests {
 
         let enabled = Tracer::new(TraceConfig::until(200), clock.clone(), sink.clone());
         enabled.log_open(3);
-        enabled.log_decode("graph", 2);
         enabled.log_preview(25.05);
         enabled.log_segment(&SegmentTrace {
             start_ms: 0,
@@ -1273,7 +1044,8 @@ mod tests {
             correction_ms: 0.0,
             retries: 0,
             early_jobs: 2,
-            progressive: Some(ProgressiveCountersTrace {
+            progressive: Some(ProofreadCounters {
+                early_jobs: 2,
                 prefix_attempts: 3,
                 prefix_reused: 2,
                 prefix_rejected: 1,
@@ -1284,29 +1056,25 @@ mod tests {
 
         let lines = sink.lines();
         assert_eq!(lines[0], r#"{"lexis_trace":"open","dictionary_size":3}"#);
+        assert_eq!(lines[1], r#"{"lexis_trace":"preview","elapsed_ms":25.1}"#);
         assert_eq!(
-            lines[1],
-            r#"{"lexis_trace":"decode","backend":"graph","verified_tokens":2}"#
+            lines[2],
+            r#"{"lexis_trace":"segment","start_ms":0,"end_ms":100,"reason":"pause","status":"normal","decode_ms":0.0,"verified_tokens":0,"characters":5,"dictionary_hits":1,"new_hits":null,"broken_join":false}"#
         );
-        assert_eq!(lines[2], r#"{"lexis_trace":"preview","elapsed_ms":25.1}"#);
         assert_eq!(
             lines[3],
-            r#"{"lexis_trace":"segment","start_ms":0,"end_ms":100,"reason":"pause","status":"normal","decode_ms":0,"verified_tokens":0,"characters":5,"dictionary_hits":1,"new_hits":null,"broken_join":false}"#
-        );
-        assert_eq!(
-            lines[4],
             r#"{"lexis_trace":"segment","start_ms":100,"end_ms":200,"reason":"release","status":"retried_empty","decode_ms":12.5,"verified_tokens":3,"characters":8,"dictionary_hits":2,"new_hits":1,"broken_join":true}"#
         );
         assert_eq!(
-            lines[5],
+            lines[4],
             r#"{"lexis_trace":"end","review":false,"status":"ok","correction_ms":4.5,"retries":1,"early_jobs":0}"#
         );
         assert_eq!(
-            lines[6],
+            lines[5],
             r#"{"lexis_trace":"end","review":true,"status":"needs_review","correction_ms":0.0,"retries":0,"early_jobs":2,"prefix_attempts":3,"prefix_reused":2,"prefix_rejected":1,"protected_fallback_blocks":4}"#
         );
-        assert_eq!(lines[7], r#"{"lexis_trace":"cancel"}"#);
-        assert_eq!(sink.events()?.len(), 8);
+        assert_eq!(lines[6], r#"{"lexis_trace":"cancel"}"#);
+        assert_eq!(sink.events()?.len(), 7);
         Ok(())
     }
 }

@@ -3,27 +3,29 @@
 use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
 
 use crate::{
-    diagnostics::{EndTrace, ProgressiveCountersTrace, Timings, Tracer, round_tenths},
-    language::{self, JoinPolicy, LanguagePack},
-    literals::py_strip,
+    config::{Config, Preview},
+    diagnostics::{EndTrace, Timings, Tracer, round_tenths},
+    language::{JoinPolicy, LanguagePack},
     prompts::{
-        ContextTooLong, MAX_DICTIONARY_TERMS, PromptError, TranscriptionMode, WritingProfile,
+        ContextTooLong, PromptError, TranscriptionMode, WritingProfile, is_valid_dictionary,
         with_profile,
     },
     streaming::{
-        AudioObserver, FRAME_BYTES, SegmentRecognizer, Segmenter, StreamConfig, StreamError,
-        StreamProcessor, Update, UpdateKind,
+        AudioObserver, FRAME_BYTES, SegmentRecognizer, StreamConfig, StreamError, StreamProcessor,
+        Update, UpdateKind,
     },
 };
 
-use super::{Clock, CorrectionStatus, CorrectionWindow, ProofreadBackend, Proofreader};
+use super::{
+    Clock, CorrectionStatus, CorrectionWindow, ProofreadBackend, ProofreadCounters, Proofreader,
+};
 
 /// Request parameters opening a single dictation session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
     /// Client-assigned session identifier.
     pub id: String,
-    /// Active writing profile (`codex` default).
+    /// Active writing profile.
     pub profile: WritingProfile,
     /// Transcription mode (`clean` vs `verbatim`).
     pub mode: TranscriptionMode,
@@ -31,24 +33,26 @@ pub struct SessionConfig {
     pub correction: bool,
     /// Caller-supplied session dictionary terms.
     pub dictionary: Vec<String>,
-    /// Steady-state preview cadence in milliseconds (`480` default).
+    /// Interval between previews, in milliseconds.
     pub preview_ms: u32,
-    /// First preview delay in milliseconds. Explicit `None` uses the steady cadence.
+    /// Delay before the first preview of a segment, or `preview_ms` when `None`.
     pub first_preview_ms: Option<u32>,
 }
 
 impl SessionConfig {
-    /// Construct a default `clean` + `codex` session config with the given ID.
+    /// A session with the default profile, mode and preview cadence, an empty
+    /// dictionary and no correction.
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
+        let preview = Preview::default();
         Self {
             id: id.into(),
-            profile: WritingProfile::Codex,
-            mode: TranscriptionMode::Clean,
+            profile: WritingProfile::default(),
+            mode: TranscriptionMode::default(),
             correction: false,
             dictionary: Vec::new(),
-            preview_ms: crate::streaming::DEFAULT_PREVIEW_MS,
-            first_preview_ms: Some(crate::streaming::DEFAULT_FIRST_PREVIEW_MS),
+            preview_ms: preview.interval_ms,
+            first_preview_ms: Some(preview.first_ms),
         }
     }
 }
@@ -62,7 +66,7 @@ pub enum SessionEvent {
         id: String,
         /// Count of caller-supplied dictionary terms.
         dictionary_size: usize,
-        /// Count of additional profile terms merged for `clean` mode.
+        /// Count of profile terms added to the session dictionary.
         profile_terms_added: usize,
         /// Active transcription mode.
         mode: TranscriptionMode,
@@ -99,8 +103,8 @@ pub enum SessionEvent {
         correction_ms: f64,
         /// Count of early background proofreading jobs submitted.
         early_jobs: usize,
-        /// Progressive counters (present only when progressive proofreading ran).
-        progressive: Option<ProgressiveCountersTrace>,
+        /// Progressive counters, present only when progressive proofreading ran.
+        progressive: Option<ProofreadCounters>,
     },
     /// Normal terminal event at the end of a finished session.
     End {
@@ -122,7 +126,7 @@ pub enum SessionEvent {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SessionError {
-    /// Session dictionary exceeded 512 terms or contained an empty entry.
+    /// Session dictionary is too long or holds an invalid term.
     InvalidVocabulary,
     /// Preview cadence was zero.
     InvalidPreviewInterval,
@@ -147,7 +151,9 @@ impl fmt::Display for SessionError {
         match self {
             Self::InvalidVocabulary => f.write_str("invalid session vocabulary"),
             Self::InvalidPreviewInterval => f.write_str("preview intervals must be positive"),
-            Self::CorrectionNotLoaded => f.write_str("correction requested but Qwen is not loaded"),
+            Self::CorrectionNotLoaded => {
+                f.write_str("correction requested but no proofreader is loaded")
+            }
             Self::ContextTooLong(err) => write!(f, "{err}"),
             Self::Prompt(err) => write!(f, "{err}"),
             Self::Stream(err) => write!(f, "{err}"),
@@ -222,12 +228,20 @@ impl<R: SegmentRecognizer> SegmentRecognizer for SessionRecognizer<R> {
     }
 }
 
-pub(crate) struct SessionResources<'a> {
-    pub(crate) pack: Option<Arc<LanguagePack>>,
-    pub(crate) profiles: &'a BTreeMap<WritingProfile, Vec<String>>,
-    pub(crate) corrector: Option<Arc<dyn ProofreadBackend>>,
-    pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) tracer: Arc<Tracer>,
+/// Everything a session borrows from the process that hosts it.
+pub struct SessionResources<'a> {
+    /// Writing resources of the dictated language, if any.
+    pub pack: Option<Arc<LanguagePack>>,
+    /// Terms added to the dictionary of each writing profile.
+    pub profiles: &'a BTreeMap<WritingProfile, Vec<String>>,
+    /// Proofreader for sessions that request correction.
+    pub corrector: Option<Arc<dyn ProofreadBackend>>,
+    /// Clock of the release deadline and of the reported correction time.
+    pub clock: Arc<dyn Clock>,
+    /// Destination of the content-free metrics.
+    pub tracer: Arc<Tracer>,
+    /// Segmentation, mode policies and the release duration.
+    pub config: &'a Config,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,61 +274,26 @@ pub struct DictationSession<R: SegmentRecognizer> {
 }
 
 impl<R: SegmentRecognizer> DictationSession<R> {
-    /// Validate request inputs, expand profile terms in `clean` mode (with
-    /// automatic fallback to requested terms on [`SessionError::ContextTooLong`]),
-    /// initialize segmentation and optional progressive proofreading, and emit
+    /// Validate the request, add the profile terms its mode allows (falling
+    /// back to the requested terms on [`SessionError::ContextTooLong`]),
+    /// set up segmentation and optional progressive proofreading, and emit
     /// [`SessionEvent::Opened`].
+    ///
+    /// `make_decoder` receives the mode, the profile and the effective
+    /// dictionary. It may be called a second time with fewer terms.
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError`] on invalid request parameters, missing
-    /// corrector, unrecoverable [`ContextTooLong`], or segmenter failure.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit dependency injection of decoder, corrector, readiness probe, segmenter, clock, and tracer keeps the session state machine deterministic and I/O-free"
-    )]
-    pub fn open<F, S>(
-        config: SessionConfig,
-        profiles: &BTreeMap<WritingProfile, Vec<String>>,
-        make_decoder: F,
-        corrector: Option<Arc<dyn ProofreadBackend>>,
-        prepare_correction: Option<&mut dyn FnMut() -> bool>,
-        make_segmenter: Option<S>,
-        clock: Arc<dyn Clock>,
-        tracer: Arc<Tracer>,
-        emit: impl FnMut(SessionEvent),
-    ) -> Result<Self, SessionError>
-    where
-        F: FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
-        S: FnOnce(u32) -> Result<Segmenter, StreamError>,
-    {
-        Self::open_with(
-            config,
-            SessionResources {
-                pack: Some(language::french_shared().map_err(PromptError::from)?),
-                profiles,
-                corrector,
-                clock,
-                tracer,
-            },
-            make_decoder,
-            prepare_correction,
-            make_segmenter,
-            emit,
-        )
-    }
-
-    pub(crate) fn open_with<F, S>(
+    /// Returns [`SessionError`] on invalid request parameters, a missing
+    /// proofreader, an unrecoverable [`ContextTooLong`] or a segmenter failure.
+    pub fn open<F>(
         config: SessionConfig,
         resources: SessionResources<'_>,
         mut make_decoder: F,
-        prepare_correction: Option<&mut dyn FnMut() -> bool>,
-        make_segmenter: Option<S>,
         mut emit: impl FnMut(SessionEvent),
     ) -> Result<Self, SessionError>
     where
         F: FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
-        S: FnOnce(u32) -> Result<Segmenter, StreamError>,
     {
         let SessionResources {
             pack,
@@ -322,13 +301,13 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             corrector,
             clock,
             tracer,
+            config: tuning,
         } = resources;
+        let policy = tuning.mode(config.mode);
         let join = pack
             .as_deref()
             .map_or(JoinPolicy::Space, LanguagePack::join);
-        if config.dictionary.len() > MAX_DICTIONARY_TERMS
-            || config.dictionary.iter().any(|t| py_strip(t).is_empty())
-        {
+        if !is_valid_dictionary(&config.dictionary) {
             return Err(SessionError::InvalidVocabulary);
         }
         if config.preview_ms == 0 || config.first_preview_ms == Some(0) {
@@ -338,7 +317,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             return Err(SessionError::CorrectionNotLoaded);
         }
 
-        let additions: &[String] = if config.mode == TranscriptionMode::Clean {
+        let additions: &[String] = if policy.profile_terms {
             profiles.get(&config.profile).map_or(&[], Vec::as_slice)
         } else {
             &[]
@@ -362,25 +341,15 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             SessionRecognizer::Direct(decoder)
         };
 
-        let quiet_ms = match config.mode {
-            TranscriptionMode::Clean => crate::streaming::CLEAN_QUIET_MS,
-            TranscriptionMode::Verbatim => crate::streaming::VERBATIM_QUIET_MS,
-        };
-        let segmenter = match make_segmenter {
-            Some(factory) => factory(quiet_ms)?,
-            None => Segmenter::for_mode(config.mode)?,
-        };
-
         let stream_cfg = StreamConfig {
-            segmenter,
+            segmenter: tuning.segmenter(config.mode)?,
             preview_ms: config.preview_ms,
             first_preview_ms: Some(config.first_preview_ms.unwrap_or(config.preview_ms)),
-            checked_commits: true,
+            quiet_tail_ms: tuning.segmentation.quiet_tail_ms,
         };
         let stream = StreamProcessor::new(stream_cfg, recognizer)?;
 
         let correction_ready = config.correction
-            && prepare_correction.is_none_or(|probe| probe())
             && corrector
                 .as_ref()
                 .is_some_and(|backend| backend.prepare_session());
@@ -390,6 +359,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
                     backend,
                     Arc::clone(&clock),
                     Some(Arc::clone(&tracer)),
+                    tuning.proofreading.release(),
                 ))
             })
         } else {
@@ -397,11 +367,9 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         };
         let progressive = match (&window, pack) {
             (Some(win), Some(pack))
-                if correction_ready
-                    && config.mode == TranscriptionMode::Clean
-                    && pack.progressive() =>
+                if correction_ready && policy.progressive && pack.progressive() =>
             {
-                Some(Proofreader::with_pack(
+                Some(Proofreader::new(
                     Arc::clone(win),
                     terms.clone(),
                     config.profile,
@@ -516,7 +484,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             } else if raw.is_empty() {
                 (raw.clone(), CorrectionStatus::Silence)
             } else if let Some(progressive) = self.progressive.as_mut() {
-                progressive.apply(&raw, &self.terms, self.profile)
+                progressive.apply(&raw)
             } else if let Some(window) = &self.window {
                 window.apply(&raw, &self.terms, self.profile)
             } else {
@@ -532,13 +500,11 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         } else {
             0.0
         };
-        let (early_jobs, progressive_trace) = match &self.progressive {
-            Some(prog) => {
-                let c = prog.counters(status);
-                (c.early_jobs, Some(c.to_trace()))
-            }
-            None => (0, None),
-        };
+        let counters = self
+            .progressive
+            .as_ref()
+            .map(|progressive| progressive.counters(status));
+        let early_jobs = counters.map_or(0, |counters| counters.early_jobs);
 
         // Join background workers BEFORE publishing Final/end so a panicked
         // superseded draft job cannot leak a spurious Final(Ok) event.
@@ -556,7 +522,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             status,
             correction_ms,
             early_jobs,
-            progressive: progressive_trace,
+            progressive: counters,
         });
 
         self.tracer.log_end(&EndTrace {
@@ -565,7 +531,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             correction_ms,
             retries: self.stream.recognizer().retries(),
             early_jobs,
-            progressive: progressive_trace,
+            progressive: counters,
         });
 
         emit(SessionEvent::End {
@@ -680,7 +646,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         Ok(())
     }
 
-    /// Finish audio capture, flush remaining PCM, emit `Raw`, start the 15 s
+    /// Finish audio capture, flush remaining PCM, emit `Raw`, start the release
     /// deadline, proofread, and emit `Final` + `End` (or `EndCancelled` if aborted).
     ///
     /// # Errors

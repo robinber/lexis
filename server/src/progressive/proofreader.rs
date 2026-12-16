@@ -11,14 +11,13 @@ use std::{
 };
 
 use crate::{
-    diagnostics::ProgressiveCountersTrace,
-    language::{self, LanguagePack, segment},
-    literals::{preserves_literals, py_strip},
-    prompts::{PromptError, WritingProfile},
+    language::{LanguagePack, segment},
+    literals::preserves_literals,
+    prompts::WritingProfile,
     streaming::{Update, UpdateKind},
 };
 
-use super::{CorrectionStatus, CorrectionWindow, ProofreadBackend, SessionError};
+use super::{CorrectionStatus, CorrectionWindow, SessionError, visible};
 
 /// Summary counters produced by [`Proofreader::counters`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,19 +32,6 @@ pub struct ProofreadCounters {
     pub prefix_rejected: usize,
     /// Confirmed blocks kept verbatim after a `protected_value` fallback.
     pub protected_fallback_blocks: usize,
-}
-
-impl ProofreadCounters {
-    /// Convert into diagnostics trace counters.
-    #[must_use]
-    pub const fn to_trace(self) -> ProgressiveCountersTrace {
-        ProgressiveCountersTrace {
-            prefix_attempts: self.prefix_attempts,
-            prefix_reused: self.prefix_reused,
-            prefix_rejected: self.prefix_rejected,
-            protected_fallback_blocks: self.protected_fallback_blocks,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -153,22 +139,14 @@ pub struct Proofreader {
 }
 
 impl Proofreader {
-    /// Start a progressive proofreader bound to a shared [`CorrectionWindow`].
+    /// Start a progressive proofreader bound to a shared [`CorrectionWindow`],
+    /// using the sentence rules of `pack`.
     ///
     /// # Errors
     ///
     /// Returns [`SessionError::ThreadSpawn`] if the background proofreading
     /// thread cannot be spawned.
     pub fn new(
-        window: Arc<CorrectionWindow>,
-        terms: Vec<String>,
-        profile: WritingProfile,
-    ) -> Result<Self, SessionError> {
-        let pack = language::french_shared().map_err(PromptError::from)?;
-        Self::with_pack(window, terms, profile, pack)
-    }
-
-    pub(super) fn with_pack(
         window: Arc<CorrectionWindow>,
         terms: Vec<String>,
         profile: WritingProfile,
@@ -218,24 +196,6 @@ impl Proofreader {
         })
     }
 
-    /// Convenience constructor wrapping a [`ProofreadBackend`] in a default [`CorrectionWindow`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::ThreadSpawn`] if the background proofreading
-    /// thread cannot be spawned.
-    pub fn with_backend(
-        backend: Arc<dyn ProofreadBackend>,
-        terms: Vec<String>,
-        profile: WritingProfile,
-    ) -> Result<Self, SessionError> {
-        Self::new(
-            Arc::new(CorrectionWindow::with_system_clock(backend)),
-            terms,
-            profile,
-        )
-    }
-
     /// Invalidate any active job and join the background worker thread.
     ///
     /// # Errors
@@ -268,12 +228,6 @@ impl Proofreader {
     #[must_use]
     pub fn parts(&self) -> &[String] {
         &self.parts
-    }
-
-    /// Return whether a background job handle is currently tracked.
-    #[must_use]
-    pub const fn has_active_job(&self) -> bool {
-        self.active.is_some()
     }
 
     /// Block up to `timeout` waiting for the current background job to complete
@@ -311,7 +265,7 @@ impl Proofreader {
         let (text, status) = result;
         if status == CorrectionStatus::ProtectedValue && text == source {
             self.protected_fallback_blocks += 1;
-        } else if status != CorrectionStatus::Ok || py_strip(&text).is_empty() {
+        } else if status != CorrectionStatus::Ok || visible(&text).is_empty() {
             self.failure = Some(if status != CorrectionStatus::Ok {
                 status
             } else {
@@ -527,12 +481,7 @@ impl Proofreader {
     /// Finalize progressive proofreading for `raw`, joining any remaining
     /// pending block and enforcing whole-result source and literal invariants.
     #[must_use]
-    pub fn apply(
-        &mut self,
-        raw: &str,
-        terms: &[String],
-        profile: WritingProfile,
-    ) -> (String, CorrectionStatus) {
+    pub fn apply(&mut self, raw: &str) -> (String, CorrectionStatus) {
         if self.speculation.is_some() || self.crossing.is_some() {
             self.invalidate();
         }
@@ -545,7 +494,10 @@ impl Proofreader {
         }
         if self.failure.is_none() && !self.pending.is_empty() {
             let source = self.pending.join(self.pack.join().separator());
-            match self.window.apply_checked(None, &source, terms, profile) {
+            match self
+                .window
+                .apply_checked(None, &source, &self.terms, self.profile)
+            {
                 Ok(result) => self.accept(source, None, result),
                 Err(_) => self.failure = Some(CorrectionStatus::Unavailable),
             }

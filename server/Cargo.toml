@@ -13,6 +13,7 @@ workspace = true
 sha2 = "0.10"
 lexis-engine = { version = "0.1.0", path = "../engine" }
 anyhow.workspace = true
+lexis-protocol.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "ws"] }
 clap.workspace = true
 futures-util.workspace = true

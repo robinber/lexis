@@ -6,7 +6,16 @@ use std::{
 };
 
 use super::{ErrorBuffer, NativeControl, c_string, copy_output, flag, model_path, status};
-use crate::{AsrOutput, AsrRequest, EngineError, Mode, control::Run};
+use crate::{AsrLimits, AsrOutput, AsrRequest, EngineError, Mode, control::Run};
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct Limits {
+    max_samples: usize,
+    max_tokens: usize,
+    context_tokens: usize,
+    max_context_bytes: usize,
+}
 
 #[repr(C)]
 struct Request {
@@ -35,9 +44,10 @@ struct Output {
     cache_hit: c_int,
 }
 
-// SAFETY: Matches lexis_llama.h. Opaque engine pointers are never
+// SAFETY: Matches lexis_cohere.h. Opaque engine pointers are never
 // dereferenced by Rust. All entry points catch native exceptions.
 unsafe extern "C" {
+    fn lexis_cohere_get_limits(out: *mut Limits);
     fn lexis_cohere_open(
         model: *const c_char,
         mmproj: *const c_char,
@@ -45,7 +55,6 @@ unsafe extern "C" {
         out: *mut *mut c_void,
         error: *mut ErrorBuffer,
     ) -> c_int;
-    fn lexis_cohere_scale(engine: *mut c_void, scale: f32, error: *mut ErrorBuffer) -> c_int;
     fn lexis_cohere_validate(
         engine: *mut c_void,
         context: *const c_char,
@@ -72,8 +81,20 @@ fn mode_name(mode: Mode) -> &'static std::ffi::CStr {
     }
 }
 
+fn native_limits() -> Limits {
+    let mut limits = Limits::default();
+    // SAFETY: The pointer refers to writable, aligned storage that lives
+    // through this call. The function writes four integers and retains
+    // nothing.
+    unsafe { lexis_cohere_get_limits(&raw mut limits) };
+    limits
+}
+
 // NonNull is neither Send nor Sync. Only this owner releases the allocation.
-pub(crate) struct CohereHandle(NonNull<c_void>);
+pub(crate) struct CohereHandle {
+    raw: NonNull<c_void>,
+    limits: Limits,
+}
 
 impl fmt::Debug for CohereHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -105,9 +126,19 @@ impl CohereHandle {
                 &raw mut error,
             )
         })?;
-        NonNull::new(handle)
-            .map(Self)
-            .ok_or(EngineError::InvalidOutput)
+        let raw = NonNull::new(handle).ok_or(EngineError::InvalidOutput)?;
+        Ok(Self {
+            raw,
+            limits: native_limits(),
+        })
+    }
+
+    pub(crate) const fn limits(&self) -> AsrLimits {
+        AsrLimits {
+            max_samples: self.limits.max_samples,
+            max_tokens: self.limits.max_tokens,
+            max_context_bytes: self.limits.max_context_bytes,
+        }
     }
 
     pub(crate) fn validate_context(
@@ -125,7 +156,7 @@ impl CohereHandle {
         // validator retains no input and receives distinct writable error storage.
         status(unsafe {
             lexis_cohere_validate(
-                self.0.as_ptr(),
+                self.raw.as_ptr(),
                 context.as_ptr(),
                 mode_name(mode).as_ptr(),
                 language.as_ptr(),
@@ -135,18 +166,11 @@ impl CohereHandle {
         })
     }
 
-    pub(crate) fn scale(&mut self, scale: f32) -> Result<(), EngineError> {
-        let mut error = ErrorBuffer::new();
-        // SAFETY: The live handle is exclusively borrowed. Error storage is
-        // initialized and private to this synchronous call.
-        status(unsafe { lexis_cohere_scale(self.0.as_ptr(), scale, &raw mut error) })
-    }
-
     pub(crate) fn reset(&mut self) -> Result<(), EngineError> {
         let mut error = ErrorBuffer::new();
         // SAFETY: Exclusive access to the live handle and distinct writable
         // error storage. No borrowed result from a previous call survives.
-        status(unsafe { lexis_cohere_reset(self.0.as_ptr(), &raw mut error) })
+        status(unsafe { lexis_cohere_reset(self.raw.as_ptr(), &raw mut error) })
     }
 
     pub(crate) fn decode(
@@ -185,7 +209,7 @@ impl CohereHandle {
         // ABI never retains inputs or invokes the callback off-thread.
         status(unsafe {
             lexis_cohere_decode(
-                self.0.as_ptr(),
+                self.raw.as_ptr(),
                 &raw const request,
                 NativeControl::new(run),
                 &raw mut output,
@@ -195,7 +219,7 @@ impl CohereHandle {
         if output.token_count == 0
             || output.token_count > req.max_tokens
             || output.prefix_len == 0
-            || output.prefix_len.saturating_add(output.token_count) > 4096
+            || output.prefix_len.saturating_add(output.token_count) > self.limits.context_tokens
             || output.verified > draft.len().min(output.token_count)
             || output.cropped > draft.len()
         {
@@ -206,7 +230,8 @@ impl CohereHandle {
         // holds them stable while the copies below are made.
         let tokens = unsafe { copy_output(output.tokens, output.token_count, req.max_tokens) }?;
         // SAFETY: The same native result guarantees prefix_len live i32 values.
-        let prefix = unsafe { copy_output(output.prefix, output.prefix_len, 4096) }?;
+        let prefix =
+            unsafe { copy_output(output.prefix, output.prefix_len, self.limits.context_tokens) }?;
         // SAFETY: Native text comprises text_len bytes, immutable until reuse.
         let bytes =
             unsafe { copy_output(output.text.cast::<u8>(), output.text_len, i32::MAX as usize) }?;
@@ -240,6 +265,20 @@ impl Drop for CohereHandle {
     fn drop(&mut self) {
         // SAFETY: This non-cloneable owner uniquely holds the successful
         // open result. No calls or borrowed native results remain.
-        unsafe { lexis_cohere_free(self.0.as_ptr()) };
+        unsafe { lexis_cohere_free(self.raw.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_limits;
+
+    #[test]
+    fn the_native_build_reports_usable_limits() {
+        let limits = native_limits();
+        assert!(limits.max_samples > 0);
+        assert!(limits.max_tokens > 0);
+        assert!(limits.context_tokens > limits.max_tokens);
+        assert!(limits.max_context_bytes > 0);
     }
 }

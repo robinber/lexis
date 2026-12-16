@@ -1,73 +1,25 @@
-//! Progressive sentence proofreading, shared post-`raw` deadlines, and dictation
-//! session orchestration.
+//! Dictation sessions, progressive sentence proofreading and the shared
+//! deadline that follows the raw transcript.
 
 mod proofreader;
 mod session;
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
 mod window;
 
-use std::time::Duration;
-
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    language::{self, segment},
-    literals::{preserves_literals, py_strip},
-};
+use crate::literals::preserves_literals;
 
 pub use proofreader::{ProofreadCounters, Proofreader};
-pub(crate) use session::SessionResources;
-pub use session::{DictationSession, SessionConfig, SessionError, SessionEvent};
+pub use session::{DictationSession, SessionConfig, SessionError, SessionEvent, SessionResources};
 pub(crate) use window::CancelGate;
 pub use window::{
     Clock, CorrectionContext, CorrectionWindow, GenerationStats, ProofreadBackend, ProofreadError,
     SystemClock,
 };
-
-/// Post-`raw` correction budget inside the server's 45-second drain timeout.
-pub const RELEASE_DURATION: Duration = Duration::from_secs(15);
-
-/// Check sentence completeness with the default writing resources.
-#[must_use]
-pub fn complete(text: &str) -> bool {
-    language::french().is_ok_and(|pack| segment::complete(pack, text))
-}
-
-/// Check whether adjacent segments can safely be proofread independently.
-#[must_use]
-pub fn boundary(left: &str, right: &str, committed: bool) -> bool {
-    language::french().is_ok_and(|pack| segment::boundary(pack, left, right, committed))
-}
-
-/// Find the first stable sentence using the default writing resources.
-#[must_use]
-pub fn sentence_prefix(text: &str) -> Option<&str> {
-    segment::split(language::french().ok()?, text).map(|split| split.prefix)
-}
-
-// Qwen token budget and output validation
-// ---------------------------------------------------------------------------
-
-/// Estimate input token count for Qwen proofreading (`max(1, (chars + 2) / 3)`).
-#[must_use]
-pub fn estimated_input_tokens(raw: &str) -> usize {
-    raw.chars()
-        .count()
-        .saturating_add(2)
-        .saturating_div(3)
-        .max(1)
-}
-
-/// Compute the Qwen output token budget (`min(1024, max(64, estimated * 2 + 32))`).
-#[must_use]
-pub fn proofread_token_budget(raw: &str) -> usize {
-    let estimated = estimated_input_tokens(raw);
-    estimated
-        .saturating_mul(2)
-        .saturating_add(32)
-        .clamp(64, 1024)
-}
 
 /// Reason a proofreading call was halted cooperatively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +29,7 @@ pub enum StopReason {
     Cancelled,
     /// A speculative draft or provisional crossing was superseded.
     Superseded,
-    /// The shared 15-second post-`raw` release deadline expired.
+    /// The release deadline that follows the raw transcript expired.
     Deadline,
 }
 
@@ -135,8 +87,13 @@ impl CorrectionStatus {
     }
 }
 
+/// Strip surrounding whitespace and control characters, which carry no text.
+pub(crate) fn visible(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control())
+}
+
 fn validate_completed_text(raw: &str, raw_output: &str) -> (String, CorrectionStatus) {
-    let trimmed = py_strip(raw_output);
+    let trimmed = visible(raw_output);
     if trimmed.is_empty() || trimmed.contains('\u{fffd}') {
         return (raw.to_owned(), CorrectionStatus::Invalid);
     }
@@ -146,21 +103,19 @@ fn validate_completed_text(raw: &str, raw_output: &str) -> (String, CorrectionSt
     (trimmed.to_owned(), CorrectionStatus::Ok)
 }
 
-/// Validate one completed proofreading model response against `raw`.
+/// Validate one proofreading answer against `raw`.
 ///
-/// Returns `(text, status, length_stop)`.
+/// An answer the model did not finish is never used. A finished one must be
+/// visible text that keeps every protected literal of `raw`.
 #[must_use]
 pub fn validate_correction_output(
     raw: &str,
-    raw_output: &str,
-    finish_reason: Option<&str>,
-) -> (String, CorrectionStatus, bool) {
-    if finish_reason == Some("length") {
-        return (raw.to_owned(), CorrectionStatus::Incomplete, true);
+    output: &str,
+    finished: bool,
+) -> (String, CorrectionStatus) {
+    if finished {
+        validate_completed_text(raw, output)
+    } else {
+        (raw.to_owned(), CorrectionStatus::Incomplete)
     }
-    if finish_reason != Some("stop") {
-        return (raw.to_owned(), CorrectionStatus::Incomplete, false);
-    }
-    let (text, status) = validate_completed_text(raw, raw_output);
-    (text, status, false)
 }

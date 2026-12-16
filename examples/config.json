@@ -1,0 +1,55 @@
+{
+  "segmentation": {
+    "policy": "pause",
+    "min_ms": 3700,
+    "max_ms": 9000,
+    "threshold": 115.0,
+    "quiet_tail_ms": 100
+  },
+  "modes": {
+    "clean": {
+      "quiet_ms": 440,
+      "profile_terms": true,
+      "reuse_drafts": true,
+      "progressive": true
+    },
+    "verbatim": {
+      "quiet_ms": 240,
+      "profile_terms": false,
+      "reuse_drafts": false,
+      "progressive": false
+    }
+  },
+  "preview": {
+    "first_ms": 240,
+    "interval_ms": 480
+  },
+  "speech": {
+    "max_tokens": 96,
+    "warmup_ms": 500,
+    "warmup_timeout_ms": 30000
+  },
+  "proofreading": {
+    "architecture": "qwen35",
+    "context_tokens": 4096,
+    "speculative": true,
+    "budget": {
+      "chars_per_token": 3,
+      "growth": 2,
+      "margin": 32,
+      "min": 64,
+      "max": 1024
+    },
+    "request_ms": 30000,
+    "recovery_ms": 10000,
+    "release_ms": 15000
+  },
+  "timeouts": {
+    "startup_ms": 600000,
+    "first_message_ms": 10000,
+    "open_ms": 30000,
+    "idle_ms": 60000,
+    "drain_ms": 45000,
+    "write_ms": 5000
+  }
+}

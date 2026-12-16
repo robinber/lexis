@@ -1,7 +1,5 @@
 //! Checked segment recognizer traits and retry-without-dictionary adapter.
 
-use crate::prompts::TranscriptionMode;
-
 use super::{SegmentStatus, StreamError};
 
 /// Raw output produced by an ASR decode pass before EOS/replacement validation.
@@ -88,11 +86,7 @@ pub trait RawBackend {
     /// # Errors
     ///
     /// Returns [`StreamError`] on encoding failure.
-    fn encode(
-        &mut self,
-        pcm: &[u8],
-        mode: TranscriptionMode,
-    ) -> Result<Self::Features, StreamError>;
+    fn encode(&mut self, pcm: &[u8]) -> Result<Self::Features, StreamError>;
 
     /// Run greedy decoding with optional `terms` dictionary and speculative `draft`.
     ///
@@ -116,16 +110,16 @@ struct CachedSegment<F> {
 
 /// Control recognition, verification and retries within one segment.
 ///
-/// Caches encoder features and last decoded segment across preview/commit calls
-/// on identical PCM, forwards valid `clean`-mode draft tokens when PCM grows as
-/// a prefix, clears draft/PCM caches on `final_decode`, and retries once with
-/// an empty dictionary when a final decode is invalid and session terms were set.
+/// Caches encoder features and the last decoded segment across preview and
+/// commit calls on identical PCM, optionally offers the tokens of a valid
+/// preview as a draft when PCM grows as a prefix, clears both caches on
+/// `final_decode`, and retries once with an empty dictionary when a final
+/// decode is invalid and session terms were set.
 #[derive(Debug)]
 pub struct RetryDecoder<B: RawBackend> {
     backend: B,
-    mode: TranscriptionMode,
     terms: Vec<String>,
-    verify_preview: bool,
+    reuse_drafts: bool,
     cached: Option<CachedSegment<B::Features>>,
     draft: Vec<u32>,
     verified: usize,
@@ -134,17 +128,11 @@ pub struct RetryDecoder<B: RawBackend> {
 impl<B: RawBackend> RetryDecoder<B> {
     /// Construct a checked decoder for one dictation session.
     #[must_use]
-    pub fn new(
-        backend: B,
-        mode: TranscriptionMode,
-        terms: Vec<String>,
-        verify_preview: bool,
-    ) -> Self {
+    pub const fn new(backend: B, terms: Vec<String>, reuse_drafts: bool) -> Self {
         Self {
             backend,
-            mode,
             terms,
-            verify_preview: verify_preview && mode == TranscriptionMode::Clean,
+            reuse_drafts,
             cached: None,
             draft: Vec::new(),
             verified: 0,
@@ -201,7 +189,7 @@ impl<B: RawBackend> RetryDecoder<B> {
 impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
     fn decode(&mut self, pcm: &[u8], final_decode: bool) -> Result<DecodedSegment, StreamError> {
         self.verified = 0;
-        // A preview can become a commit without any further native call.
+        // A preview can become a commit without any further model call.
         if let Err(error) = self.backend.check_active() {
             self.cached = None;
             self.draft.clear();
@@ -213,7 +201,7 @@ impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
             if cached.pcm == pcm {
                 let decoded = match cached.last.take() {
                     Some(mut hit) => {
-                        // Match SegmentDecoder: cache hits report 0 newly verified tokens.
+                        // A cache hit verifies no new tokens.
                         hit.verified_tokens = 0;
                         Ok(hit)
                     }
@@ -223,7 +211,7 @@ impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
                         .map(|raw| {
                             let unpacked = DecodedSegment::from_raw(&raw, SegmentStatus::Normal);
                             self.verified = raw.verified;
-                            self.draft = if self.verify_preview && unpacked.valid {
+                            self.draft = if self.reuse_drafts && unpacked.valid {
                                 raw.tokens
                             } else {
                                 Vec::new()
@@ -251,7 +239,7 @@ impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
             self.cached = Some(cached);
         }
 
-        let features = self.backend.encode(pcm, self.mode)?;
+        let features = self.backend.encode(pcm)?;
         let draft_slice: &[u32] = if !self.draft.is_empty()
             && self
                 .cached
@@ -272,7 +260,7 @@ impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
             self.cached = None;
             self.retry_if_needed(unpacked, &features)
         } else {
-            self.draft = if self.verify_preview && unpacked.valid {
+            self.draft = if self.reuse_drafts && unpacked.valid {
                 raw.tokens
             } else {
                 Vec::new()

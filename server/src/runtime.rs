@@ -8,7 +8,7 @@ pub(crate) fn run(server: impl Future<Output = Result<()>>) -> Result<()> {
         .build()?;
     let result = runtime.block_on(server);
     if result.is_err() {
-        // The supervisor handles cancellation and joins. A native load may
+        // The supervisor handles cancellation and joins. A model load may
         // outlive its startup grace period. Don't wait for it again on exit.
         runtime.shutdown_background();
     }

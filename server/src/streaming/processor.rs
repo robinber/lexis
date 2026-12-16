@@ -1,9 +1,10 @@
 //! Incremental streaming driver and synchronous packet adapter.
 
+use crate::config::{Preview, Segmentation};
+
 use super::{
-    BoundaryReason, DEFAULT_FIRST_PREVIEW_MS, DEFAULT_PREVIEW_MS, FRAME_BYTES, QUIET_TAIL_SAMPLES,
-    SegmentRecognizer, SegmentStatus, Segmenter, StreamError, Update, UpdateKind,
-    segmenter::ms_to_samples,
+    BoundaryReason, FRAME_BYTES, SegmentRecognizer, SegmentStatus, Segmenter, StreamError, Update,
+    UpdateKind, segmenter::ms_to_samples,
 };
 
 /// Callback observing each reassembled PCM16 frame (`flush = false`) and a
@@ -15,25 +16,24 @@ pub type AudioObserver<'a> = dyn FnMut(&[u8], bool) + 'a;
 pub struct StreamConfig {
     /// Segmenter governing pause/limit boundaries.
     pub segmenter: Segmenter,
-    /// Steady-state preview cadence in milliseconds (`480` default).
+    /// Interval between previews, in milliseconds.
     pub preview_ms: u32,
-    /// Optional first-preview cadence in milliseconds (falls back to `preview_ms` when `None`).
+    /// Delay before the first preview of a segment, or `preview_ms` when `None`.
     pub first_preview_ms: Option<u32>,
-    /// When `true` (default), commits invoke `decode(..., final=true)`
-    /// and may emit `review` on invalid results. When `false` (matching `stream(..., checked_decode=None)`),
-    /// commits reuse identical-end preview text and always emit `commit` / `normal`.
-    pub checked_commits: bool,
+    /// Longest quiet residue after a pause that is dropped without recognition.
+    pub quiet_tail_ms: u32,
 }
 
 impl StreamConfig {
-    /// Construct a default streaming configuration for a given [`Segmenter`].
+    /// Use the default preview cadence and quiet tail with `segmenter`.
     #[must_use]
-    pub const fn new(segmenter: Segmenter) -> Self {
+    pub fn new(segmenter: Segmenter) -> Self {
+        let preview = Preview::default();
         Self {
             segmenter,
-            preview_ms: DEFAULT_PREVIEW_MS,
-            first_preview_ms: Some(DEFAULT_FIRST_PREVIEW_MS),
-            checked_commits: true,
+            preview_ms: preview.interval_ms,
+            first_preview_ms: Some(preview.first_ms),
+            quiet_tail_ms: Segmentation::default().quiet_tail_ms,
         }
     }
 }
@@ -48,16 +48,16 @@ enum StreamState {
 
 /// Deterministic incremental streaming state machine.
 ///
-/// Reassembles arbitrarily split capture packets (`<= 640` bytes each) into
-/// 20 ms PCM16 frames, enforces preview cadence and backlog suppression,
-/// optimizes digital silence and `quiet_tail` residues, and drives an optional
-/// audio observer callback.
+/// Reassembles arbitrarily split capture packets of at most [`FRAME_BYTES`]
+/// into 20 ms PCM16 frames, enforces preview cadence and backlog suppression,
+/// skips recognition of digital silence and quiet tails, and drives an
+/// optional audio observer.
 pub struct StreamProcessor<R: SegmentRecognizer> {
     segmenter: Segmenter,
     recognizer: R,
     step: usize,
     next_interval: usize,
-    checked_commits: bool,
+    quiet_tail: usize,
     pending: Vec<u8>,
     last_end: Option<usize>,
     last_text: String,
@@ -85,7 +85,7 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             recognizer,
             step,
             next_interval,
-            checked_commits: config.checked_commits,
+            quiet_tail: ms_to_samples(config.quiet_tail_ms),
             pending: Vec::with_capacity(FRAME_BYTES * 2),
             last_end: None,
             last_text: String::new(),
@@ -147,7 +147,7 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         let length = end.saturating_sub(start);
         if reason == BoundaryReason::Release
             && self.previous_boundary == Some(BoundaryReason::Pause)
-            && length <= QUIET_TAIL_SAMPLES
+            && length <= self.quiet_tail
             && self.segmenter.quiet() == length
         {
             return Ok(Update::commit(
@@ -158,12 +158,11 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
                 SegmentStatus::QuietTail,
             ));
         }
-        if !self.checked_commits || !self.segmenter.nonzero() {
-            let text = self.recognize_preview()?;
+        if !self.segmenter.nonzero() {
             return Ok(Update::commit(
                 start,
                 end,
-                text,
+                String::new(),
                 Some(reason),
                 SegmentStatus::Normal,
             ));
@@ -182,6 +181,26 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             reason: Some(reason),
             status: result.status,
         })
+    }
+
+    fn commit_boundary(
+        &mut self,
+        boundary: BoundaryReason,
+        emit: &mut impl FnMut(Update),
+    ) -> Result<(), StreamError> {
+        let update = match self.commit_segment(boundary) {
+            Ok(update) => update,
+            Err(err) => {
+                self.mark_errored();
+                return Err(err);
+            }
+        };
+        emit(update);
+        self.previous_boundary = Some(boundary);
+        self.segmenter.reset();
+        self.last_end = None;
+        self.last_text.clear();
+        Ok(())
     }
 
     /// Ingest one capture packet of at most [`FRAME_BYTES`] bytes.
@@ -249,18 +268,7 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             reason
         };
         if let Some(boundary) = reason {
-            let update = match self.commit_segment(boundary) {
-                Ok(update) => update,
-                Err(err) => {
-                    self.mark_errored();
-                    return Err(err);
-                }
-            };
-            emit(update);
-            self.previous_boundary = Some(boundary);
-            self.segmenter.reset();
-            self.last_end = None;
-            self.last_text.clear();
+            self.commit_boundary(boundary, &mut emit)?;
         } else if backlog_empty && self.preview_due() {
             self.next_interval = self.step;
             let text = match self.recognize_preview() {
@@ -317,18 +325,7 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
                 observer(&frame, false);
             }
             if let Some(boundary) = reason {
-                let update = match self.commit_segment(boundary) {
-                    Ok(update) => update,
-                    Err(err) => {
-                        self.mark_errored();
-                        return Err(err);
-                    }
-                };
-                emit(update);
-                self.previous_boundary = Some(boundary);
-                self.segmenter.reset();
-                self.last_end = None;
-                self.last_text.clear();
+                self.commit_boundary(boundary, &mut emit)?;
             }
         }
         if let Some(observer) = observe_audio {
@@ -349,12 +346,11 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
     }
 }
 
-/// Drive [`StreamProcessor`] synchronously over an iterator of capture packets.
+/// Drive [`StreamProcessor`] synchronously over recorded capture packets.
 ///
-/// Run the stream processor on deterministic in-memory inputs:
-/// every packet is checked against [`FRAME_BYTES`], errors discard remaining
-/// audio without invoking `observe_audio(_, true)` or committing, and
-/// `backlog_empty` is passed through from each `(packet, backlog_empty)` item.
+/// Every packet is checked against [`FRAME_BYTES`], an error discards the
+/// remaining audio without flushing the observer or committing, and each
+/// item supplies its own `backlog_empty` flag.
 ///
 /// # Errors
 ///

@@ -1,0 +1,443 @@
+[
+  [
+    {
+      "correction": false,
+      "correction_ready": false,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "clean",
+      "profile_terms_added": 1
+    },
+    {
+      "end": 3840,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 7680 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "commit",
+      "reason": "release",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "id": "same",
+      "kind": "raw",
+      "needs_review": false,
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "correction_ms": 0,
+      "early_jobs": 0,
+      "id": "same",
+      "kind": "final",
+      "status": "disabled",
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "end",
+      "reason": "",
+      "start": 11520,
+      "status": "normal",
+      "text": ""
+    }
+  ],
+  [
+    {
+      "correction": true,
+      "correction_ready": true,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "clean",
+      "profile_terms_added": 1
+    },
+    {
+      "end": 3840,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 7680 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "commit",
+      "reason": "release",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "id": "same",
+      "kind": "raw",
+      "needs_review": false,
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "correction_ms": 0,
+      "early_jobs": 0,
+      "id": "same",
+      "kind": "final",
+      "prefix_attempts": 0,
+      "prefix_rejected": 0,
+      "prefix_reused": 0,
+      "protected_fallback_blocks": 0,
+      "status": "ok",
+      "text": "CLEAN CODEX A,B 23040 1"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "end",
+      "reason": "",
+      "start": 11520,
+      "status": "normal",
+      "text": ""
+    }
+  ],
+  [
+    {
+      "correction": true,
+      "correction_ready": true,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "clean",
+      "profile_terms_added": 0
+    },
+    {
+      "end": 3840,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean terminal A 7680 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean terminal A 23040 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "commit",
+      "reason": "release",
+      "start": 0,
+      "status": "normal",
+      "text": "clean terminal A 23040 1"
+    },
+    {
+      "id": "same",
+      "kind": "raw",
+      "needs_review": false,
+      "text": "clean terminal A 23040 1"
+    },
+    {
+      "correction_ms": 0,
+      "early_jobs": 0,
+      "id": "same",
+      "kind": "final",
+      "prefix_attempts": 0,
+      "prefix_rejected": 0,
+      "prefix_reused": 0,
+      "protected_fallback_blocks": 1,
+      "status": "protected_value",
+      "text": "clean terminal A 23040 1"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "end",
+      "reason": "",
+      "start": 11520,
+      "status": "normal",
+      "text": ""
+    }
+  ],
+  [
+    {
+      "correction": true,
+      "correction_ready": true,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "verbatim",
+      "profile_terms_added": 0
+    },
+    {
+      "end": 3840,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "verbatim codex A 7680 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "verbatim codex A 23040 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "commit",
+      "reason": "release",
+      "start": 0,
+      "status": "normal",
+      "text": "verbatim codex A 23040 1"
+    },
+    {
+      "id": "same",
+      "kind": "raw",
+      "needs_review": false,
+      "text": "verbatim codex A 23040 1"
+    },
+    {
+      "correction_ms": 0,
+      "early_jobs": 0,
+      "id": "same",
+      "kind": "final",
+      "status": "ok",
+      "text": "VERBATIM CODEX A 23040 1"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "end",
+      "reason": "",
+      "start": 11520,
+      "status": "normal",
+      "text": ""
+    }
+  ],
+  [
+    {
+      "correction": true,
+      "correction_ready": false,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "clean",
+      "profile_terms_added": 1
+    },
+    {
+      "end": 3840,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 7680 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "commit",
+      "reason": "release",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "id": "same",
+      "kind": "raw",
+      "needs_review": false,
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "correction_ms": 0,
+      "early_jobs": 0,
+      "id": "same",
+      "kind": "final",
+      "status": "unavailable",
+      "text": "clean codex A,B 23040 1"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "end",
+      "reason": "",
+      "start": 11520,
+      "status": "normal",
+      "text": ""
+    }
+  ],
+  [
+    {
+      "correction": true,
+      "correction_ready": true,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "clean",
+      "profile_terms_added": 1
+    },
+    {
+      "end": 3840,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 7680 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "review",
+      "reason": "release",
+      "start": 0,
+      "status": "unresolved",
+      "text": ""
+    },
+    {
+      "id": "same",
+      "kind": "raw",
+      "needs_review": true,
+      "text": ""
+    },
+    {
+      "correction_ms": 0,
+      "early_jobs": 0,
+      "id": "same",
+      "kind": "final",
+      "prefix_attempts": 0,
+      "prefix_rejected": 0,
+      "prefix_reused": 0,
+      "protected_fallback_blocks": 0,
+      "status": "needs_review",
+      "text": ""
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "end",
+      "reason": "",
+      "start": 11520,
+      "status": "normal",
+      "text": ""
+    }
+  ],
+  [
+    {
+      "correction": true,
+      "correction_ready": true,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "clean",
+      "profile_terms_added": 1
+    },
+    {
+      "end": 3840,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 7680 0"
+    },
+    {
+      "end": 11520,
+      "id": "same",
+      "kind": "preview",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": "clean codex A,B 23040 0"
+    }
+  ],
+  [
+    {
+      "correction": false,
+      "correction_ready": false,
+      "dictionary_size": 1,
+      "id": "same",
+      "kind": "opened",
+      "mode": "clean",
+      "profile_terms_added": 1
+    },
+    {
+      "id": "same",
+      "kind": "raw",
+      "needs_review": false,
+      "text": ""
+    },
+    {
+      "correction_ms": 0,
+      "early_jobs": 0,
+      "id": "same",
+      "kind": "final",
+      "status": "silence",
+      "text": ""
+    },
+    {
+      "end": 0,
+      "id": "same",
+      "kind": "end",
+      "reason": "",
+      "start": 0,
+      "status": "normal",
+      "text": ""
+    }
+  ]
+]

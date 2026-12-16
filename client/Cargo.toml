@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+lexis-protocol.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hound = "3.5.1"

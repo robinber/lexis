@@ -1,6 +1,6 @@
 // Cohere Transcribe 2.0 using the pinned llama.cpp encoder-decoder API.
-// Keep the tokenization and draft semantics from the archived GGUF study.
-#include "lexis_llama.h"
+// The prompt layout and draft verification follow the exported model.
+#include "lexis_cohere.h"
 #include "backend.hpp"
 
 #include "llama-cpp.h"
@@ -380,6 +380,10 @@ struct lexis_cohere {
     }
 };
 
+void lexis_cohere_get_limits(lexis_cohere_limits * out) noexcept {
+    if (out) *out = {max_samples, max_tokens, static_cast<size_t>(context_size), max_context_bytes};
+}
+
 int lexis_cohere_open(const char * model, const char * mmproj, const char * adapter,
                       lexis_cohere ** out, lexis_error * error) noexcept {
     if (out) *out = nullptr;
@@ -389,13 +393,6 @@ int lexis_cohere_open(const char * model, const char * mmproj, const char * adap
         }
         lexis::ensure_backend();
         *out = new lexis_cohere(model, mmproj, adapter);
-    });
-}
-
-int lexis_cohere_scale(lexis_cohere * engine, float scale, lexis_error * error) noexcept {
-    return lexis::guard(error, [&] {
-        if (!engine) lexis::fail(LEXIS_INVALID, "Missing Cohere engine");
-        engine->scale(scale);
     });
 }
 

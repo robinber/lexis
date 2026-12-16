@@ -11,11 +11,12 @@ use std::{
 };
 
 use crate::{
+    config::Proofreading,
     diagnostics::{Generation, Tracer},
     prompts::WritingProfile,
 };
 
-use super::{CorrectionStatus, RELEASE_DURATION, StopReason, validate_completed_text};
+use super::{CorrectionStatus, StopReason, validate_completed_text};
 
 /// Injectable monotonic clock for deterministic deadline and latency tests.
 pub trait Clock: Send + Sync {
@@ -75,21 +76,19 @@ impl fmt::Display for ProofreadError {
 
 impl Error for ProofreadError {}
 
-/// Optional generation metrics reported by a [`ProofreadBackend`] for `lexis_trace`.
+/// Generation metrics a [`ProofreadBackend`] can report for `lexis_trace`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GenerationStats {
-    /// Estimated input tokens (`max(1, (chars + 2) / 3)`).
+    /// Estimated input tokens.
     pub input_tokens: usize,
-    /// Prompt tokens reported by the backend usage object.
+    /// Prompt tokens counted by the model.
     pub prompt_tokens: usize,
-    /// Output token budget passed to the backend.
+    /// Output tokens allowed for this request.
     pub budget: usize,
-    /// Output tokens reported (or content chunk fallback).
+    /// Output tokens generated.
     pub output_tokens: usize,
-    /// Whether explicit token usage counts were reported.
-    pub usage_reported: bool,
-    /// Whether generation terminated with `finish_reason == "length"`.
-    pub length_stop: bool,
+    /// Whether generation stopped before the model ended its answer.
+    pub truncated: bool,
 }
 
 /// Per-call cooperative cancellation and tracing context passed into [`ProofreadBackend::apply`].
@@ -143,13 +142,12 @@ impl<'a> CorrectionContext<'a> {
             gen_trace.prompt_tokens = stats.prompt_tokens;
             gen_trace.budget = stats.budget;
             gen_trace.output_tokens = stats.output_tokens;
-            gen_trace.usage_reported = stats.usage_reported;
-            gen_trace.length_stop = stats.length_stop;
+            gen_trace.truncated = stats.truncated;
         }
     }
 }
 
-/// Backend interface implemented by the native Qwen proofreader and CPU test doubles.
+/// A proofreader that corrects one block of text at a time.
 pub trait ProofreadBackend: Send + Sync {
     /// Check readiness once at session open without waiting for recovery.
     /// Returning false keeps the entire session on its raw transcript.
@@ -163,8 +161,7 @@ pub trait ProofreadBackend: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`ProofreadError`] when the backend is unavailable or encounters
-    /// a transport/runtime error.
+    /// Returns [`ProofreadError`] when the backend is unavailable or fails.
     fn apply(
         &self,
         raw: &str,
@@ -217,29 +214,36 @@ impl CancelGate {
     }
 }
 
+enum Outcome {
+    Stopped(StopReason),
+    Status(CorrectionStatus),
+}
+
 /// Shared release deadline and cancellation gate across all correction calls in a session.
-///
-/// Track the shared deadline and cancellation state.
 pub struct CorrectionWindow {
     backend: Arc<dyn ProofreadBackend>,
     clock: Arc<dyn Clock>,
     tracer: Option<Arc<Tracer>>,
+    release: Duration,
     cancelled: Arc<CancelGate>,
     deadline: Mutex<Option<Duration>>,
 }
 
 impl CorrectionWindow {
-    /// Construct a correction window with explicit clock and optional diagnostics tracer.
+    /// Construct a correction window that allows `release` for all
+    /// corrections once the raw transcript has been sent.
     #[must_use]
     pub fn new(
         backend: Arc<dyn ProofreadBackend>,
         clock: Arc<dyn Clock>,
         tracer: Option<Arc<Tracer>>,
+        release: Duration,
     ) -> Self {
         Self {
             backend,
             clock,
             tracer,
+            release,
             cancelled: Arc::new(CancelGate::default()),
             deadline: Mutex::new(None),
         }
@@ -251,18 +255,24 @@ impl CorrectionWindow {
         Arc::clone(&self.cancelled)
     }
 
-    /// Construct a correction window using [`SystemClock`] and no diagnostics tracer.
+    /// Construct a correction window with [`SystemClock`], no tracer and the
+    /// default release duration.
     #[must_use]
     pub fn with_system_clock(backend: Arc<dyn ProofreadBackend>) -> Self {
-        Self::new(backend, Arc::new(SystemClock::new()), None)
+        Self::new(
+            backend,
+            Arc::new(SystemClock::new()),
+            None,
+            Proofreading::default().release(),
+        )
     }
 
-    /// Start the 15-second post-`raw` release deadline at the current clock reading.
+    /// Start the release deadline at the current clock reading.
     ///
-    /// Must only be called after `raw` has been emitted so final ASR never
-    /// consumes proofreading budget.
+    /// Call this only after the raw transcript has been emitted, so the final
+    /// recognition never consumes proofreading time.
     pub fn release(&self) {
-        let limit = self.clock.now().saturating_add(RELEASE_DURATION);
+        let limit = self.clock.now().saturating_add(self.release);
         let mut guard = match self.deadline.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -347,27 +357,31 @@ impl CorrectionWindow {
             generation: Mutex::new(generation),
         };
 
-        let finish_trace = |cause: &str| {
+        let finish_trace = |outcome: Outcome| {
             if let Some(tracer) = active_tracer {
                 let guard = match ctx.generation.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 if let Some(gen_trace) = guard.as_ref() {
+                    let cause = match outcome {
+                        Outcome::Stopped(reason) => reason.as_str(),
+                        Outcome::Status(status) => gen_trace.cause(status),
+                    };
                     gen_trace.finish(tracer, cause, early);
                 }
             }
         };
 
         if let Some(reason) = ctx.stop_reason() {
-            finish_trace(reason.as_str());
+            finish_trace(Outcome::Stopped(reason));
             return Ok((raw.to_owned(), CorrectionStatus::Incomplete));
         }
 
         match self.backend.apply(raw, terms, profile, &ctx) {
             Ok((text, status)) => {
                 if let Some(reason) = ctx.stop_reason() {
-                    finish_trace(reason.as_str());
+                    finish_trace(Outcome::Stopped(reason));
                     Ok((raw.to_owned(), CorrectionStatus::Incomplete))
                 } else {
                     let (validated_text, validated_status) = if status == CorrectionStatus::Ok {
@@ -375,12 +389,12 @@ impl CorrectionWindow {
                     } else {
                         (raw.to_owned(), status)
                     };
-                    finish_trace(validated_status.as_str());
+                    finish_trace(Outcome::Status(validated_status));
                     Ok((validated_text, validated_status))
                 }
             }
             Err(err) => {
-                finish_trace(CorrectionStatus::Unavailable.as_str());
+                finish_trace(Outcome::Status(CorrectionStatus::Unavailable));
                 Err(err)
             }
         }

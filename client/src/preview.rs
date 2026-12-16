@@ -161,7 +161,7 @@ fn match_word(rest: &str) -> Option<&str> {
     Some(cur)
 }
 
-/// Tokenize text into byte spans using the reference word-stability pattern.
+/// Split text into the byte spans that count as one word when deferring a preview.
 fn tokenize(text: &str) -> Vec<TokenSpan> {
     let mut tokens = Vec::new();
     let mut rest = text;
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(token_strings("1-3"), ["1", "3"]);
         assert_eq!(token_strings("1--3"), ["1", "-3"]);
 
-        // Suffix word characters match Python regex backtracking.
+        // A number directly followed by a word character ends at its last separator.
         assert_eq!(token_strings("-12px"), ["12px"]);
         assert_eq!(token_strings("-12.5px"), ["-12", "5px"]);
         assert_eq!(token_strings("1e-3px"), ["1e", "3px"]);

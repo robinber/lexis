@@ -1,5 +1,5 @@
 [workspace]
-members = ["server", "client", "search", "engine"]
+members = ["server", "client", "engine", "protocol"]
 resolver = "3"
 
 [workspace.package]
@@ -13,6 +13,7 @@ codegen-units = 1
 overflow-checks = true
 
 [workspace.dependencies]
+lexis-protocol = { version = "0.1.0", path = "protocol" }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }

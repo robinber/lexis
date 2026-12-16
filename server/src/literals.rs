@@ -1,67 +1,12 @@
 //! Ordered literal values that proofreading must leave unchanged.
 //!
-//! Implements protected-value checks in safe Rust with
-//! Python-compatible Unicode character classification (`Nd` decimal digits,
-//! `L*` alphabetic characters, `\w`, whitespace, printability, and full Unicode
-//! casefolding).
-//!
-//! # Dependency justification
-//!
-//! Unicode general categories, `Lowercase`, and full case folding are backed by
-//! `icu_properties = "2.4.0"` and `icu_casemap = "2.4.0"` (**23 total production
-//! packages** added to `Cargo.lock`: 2 direct crates plus 21 transitive
-//! packages; `Unicode-3.0`, `Apache-2.0`, and `MIT` licenses verified by
-//! `cargo deny check`). Unit tests additionally use test-only
-//! `[dev-dependencies]` `sha2 = "0.10"` (resolving to `0.10.9` in `Cargo.lock`,
-//! +1 lockfile package, `MIT OR Apache-2.0`, excluded from production binaries,
-//! containing SIMD assembly `unsafe`). While `lexis-server` itself enforces
-//! `#![forbid(unsafe_code)]`, the 23 added production packages break down as:
-//! - Runtime crates with `unsafe` blocks or `unsafe` traits/impls (13 crates):
-//!   `icu_casemap` (including `src/provider/exceptions.rs:141`),
-//!   `icu_collections`, `icu_locale_core`, `icu_provider`, `potential_utf`,
-//!   `stable_deref_trait`, `tinystr`, `utf8_iter`, `utf_types`, `writeable`,
-//!   `yoke`, `zerotrie`, and `zerovec`.
-//! - Macro-related crates quoting `unsafe` tokens during expansion (3 crates):
-//!   helper library `synstructure` plus proc-macro crates `yoke-derive` and
-//!   `zerovec-derive`.
-//! - Generated baked-data macro crates containing `unsafe` in `.rs.data` files
-//!   (2 crates): `icu_casemap_data` (e.g. `data/case_map_v1.rs.data:25`) and
-//!   `icu_properties_data` (e.g. `data/property_binary_lowercase_v1.rs.data:26`).
-//! - Crates without explicit `unsafe` tokens (5 crates): `displaydoc`,
-//!   `icu_properties`, `litemap`, `zerofrom`, and `zerofrom-derive`.
-//!
-//! Compiled zero-copy ICU4X tries replace ~580 lines of hand-maintained lookup
-//! tables while fixing unassigned-codepoint drift and Cherokee casefolding
-//! parity.
-//!
-//! # Unicode parity scope
-//!
-//! [`is_py_decimal`], [`is_py_alpha`], [`is_py_alnum`], [`is_py_word`],
-//! [`is_py_lower`], [`is_py_whitespace`], [`is_py_printable`], and
-//! [`py_casefold`] match Python's `str.isdecimal()`, `str.isalpha()`,
-//! `str.isalnum()`, `re.UNICODE` `\w`, `str.islower()`, `str.isspace()`,
-//! `str.isprintable()`, and `str.casefold()` code-point-by-code-point across
-//! all Unicode scalar values assigned (`GeneralCategory != Unassigned` /
-//! `unicodedata.category(ch) != "Cn"`) in both ICU4X 2.4.0 (Unicode 18.0) and
-//! the host Python runtime's Unicode database, with one Unicode-standard
-//! reclassification note: `U+0295` (`LATIN LETTER PHARYNGEAL VOICED FRICATIVE`)
-//! was reclassified in Unicode 17.0 (UAX #44 Revision 36) from `Ll`
-//! (`islower() == True` in Python 3.12 / Unicode 15.0) to `Lo`
-//! (`islower() == False` in Python 3.15 / Unicode 17.0 and ICU4X 2.4.0 /
-//! Unicode 18.0). Other divergences against older Python Unicode databases
-//! (such as `U+0558`, `Cn` in Unicode 17.0 and assigned as a Letter in Unicode
-//! 18.0) occur solely on scalar values that are `Cn` (`Unassigned`) in one of
-//! those databases. Unassigned `Cn` scalar values in ICU4X 2.4.0
-//! ([`GeneralCategory::Unassigned`], e.g. `U+0378`) return `false` in both
-//! [`is_py_printable`] and [`is_py_word`].
+//! Numbers, versions and slash commands are compared in their original
+//! spelling and order. Classification relies on Unicode properties so the
+//! rules hold in any script.
 
-use std::borrow::Cow;
+use icu_properties::{CodePointMapData, props::LineBreak};
 
-use icu_casemap::CaseMapper;
-use icu_properties::{
-    CodePointMapData, CodePointSetData,
-    props::{GeneralCategory, GeneralCategoryGroup, LineBreak, Lowercase},
-};
+use crate::text::{is_decimal, is_letter, is_mark, is_word};
 
 /// Extract all protected literals from `text` in left-to-right non-overlapping
 /// order.
@@ -123,7 +68,7 @@ fn byte_offset(text: &str, chars: &[(usize, char)], index: usize) -> usize {
 // without spaces. Keep these boundaries local to literal recognition.
 fn compact_letter(ch: char) -> bool {
     !ch.is_ascii()
-        && is_py_alpha(ch)
+        && is_letter(ch)
         && matches!(
             CodePointMapData::<LineBreak>::new().get(ch),
             LineBreak::Ideographic
@@ -138,7 +83,7 @@ fn compact_letter(ch: char) -> bool {
 }
 
 fn is_literal_neighbor(ch: char) -> bool {
-    is_py_word(ch) && !compact_letter(ch)
+    is_word(ch) && !compact_letter(ch)
 }
 
 fn follows_compact_text(chars: &[(usize, char)], start: usize) -> bool {
@@ -176,14 +121,14 @@ fn identifier_end(
                     }
                 } else if suffix.is_some()
                     && matches!(ch, 'v' | 'V')
-                    && char_at(chars, cursor + 1).is_some_and(is_py_decimal)
+                    && char_at(chars, cursor + 1).is_some_and(is_decimal)
                 {
                     // The prose introduces another protected value.
                     return suffix;
                 } else {
                     suffix = None;
                 }
-            } else if !GeneralCategoryGroup::Mark.contains(category(ch)) {
+            } else if !is_mark(ch) {
                 break;
             }
             cursor += 1;
@@ -204,12 +149,12 @@ fn identifier_end(
 
 #[inline]
 fn is_command_char(ch: char) -> bool {
-    is_py_word(ch) || ch == '-'
+    is_word(ch) || ch == '-'
 }
 
 #[inline]
 fn is_semver_tail_char(ch: char) -> bool {
-    is_py_word(ch) || ch == '+' || ch == '-'
+    is_word(ch) || ch == '+' || ch == '-'
 }
 
 #[inline]
@@ -231,9 +176,7 @@ pub(crate) fn match_standalone_command(text: &str) -> Option<usize> {
         loop {
             let mut next_chars = rest.chars();
             match next_chars.next() {
-                Some(ch)
-                    if is_command_char(ch) || GeneralCategoryGroup::Mark.contains(category(ch)) =>
-                {
+                Some(ch) if is_command_char(ch) || is_mark(ch) => {
                     rest = next_chars.as_str();
                 }
                 _ => break,
@@ -281,7 +224,7 @@ fn match_tagged_version(
         cursor += 1;
     }
     let first_digits_start = cursor;
-    while char_at(chars, cursor).is_some_and(is_py_decimal) {
+    while char_at(chars, cursor).is_some_and(is_decimal) {
         cursor += 1;
     }
     if cursor == first_digits_start {
@@ -289,11 +232,11 @@ fn match_tagged_version(
     }
     let mut dot_groups = 0usize;
     while char_at(chars, cursor) == Some('.') {
-        if !char_at(chars, cursor + 1).is_some_and(is_py_decimal) {
+        if !char_at(chars, cursor + 1).is_some_and(is_decimal) {
             break;
         }
         cursor += 1;
-        while char_at(chars, cursor).is_some_and(is_py_decimal) {
+        while char_at(chars, cursor).is_some_and(is_decimal) {
             cursor += 1;
         }
         dot_groups += 1;
@@ -325,7 +268,7 @@ fn match_prefixed_version(
     }
     let mut cursor = start + 1;
     let digits_start = cursor;
-    while char_at(chars, cursor).is_some_and(is_py_decimal) {
+    while char_at(chars, cursor).is_some_and(is_decimal) {
         cursor += 1;
     }
     if cursor == digits_start {
@@ -335,11 +278,11 @@ fn match_prefixed_version(
     // after the end, failing `(?!\w)`. Only full group endpoints can succeed.
     let mut best = (!char_at(chars, cursor).is_some_and(is_literal_neighbor)).then_some(cursor);
     while char_at(chars, cursor) == Some('.') {
-        if !char_at(chars, cursor + 1).is_some_and(is_py_decimal) {
+        if !char_at(chars, cursor + 1).is_some_and(is_decimal) {
             break;
         }
         cursor += 1;
-        while char_at(chars, cursor).is_some_and(is_py_decimal) {
+        while char_at(chars, cursor).is_some_and(is_decimal) {
             cursor += 1;
         }
         if !char_at(chars, cursor).is_some_and(is_literal_neighbor) {
@@ -357,12 +300,11 @@ fn match_number(chars: &[(usize, char)], start: usize, prev_is_word: bool) -> Op
     let signed = is_number_sign(first)
         && (!prev_is_word
             || (first == '\u{2212}'
-                || char_at(chars, start + 1)
-                    .is_some_and(|ch| !ch.is_ascii() && is_py_decimal(ch)))
+                || char_at(chars, start + 1).is_some_and(|ch| !ch.is_ascii() && is_decimal(ch)))
                 && start
                     .checked_sub(1)
                     .and_then(|i| char_at(chars, i))
-                    .is_some_and(is_py_alpha));
+                    .is_some_and(is_letter));
     let (core_start, core_prev_is_word) = if signed {
         (start + 1, false)
     } else {
@@ -378,7 +320,7 @@ fn match_number(chars: &[(usize, char)], start: usize, prev_is_word: bool) -> Op
             exp_cursor += 1;
         }
         let exp_digits_start = exp_cursor;
-        while char_at(chars, exp_cursor).is_some_and(is_py_decimal) {
+        while char_at(chars, exp_cursor).is_some_and(is_decimal) {
             exp_cursor += 1;
         }
         if exp_cursor > exp_digits_start {
@@ -391,9 +333,9 @@ fn match_number(chars: &[(usize, char)], start: usize, prev_is_word: bool) -> Op
 
 fn match_number_core(chars: &[(usize, char)], start: usize, prev_is_word: bool) -> Option<usize> {
     let ch = char_at(chars, start)?;
-    if is_py_decimal(ch) {
+    if is_decimal(ch) {
         let mut cursor = start + 1;
-        while char_at(chars, cursor).is_some_and(is_py_decimal) {
+        while char_at(chars, cursor).is_some_and(is_decimal) {
             cursor += 1;
         }
         // U+066B separates the fraction and U+066C groups digits.
@@ -401,11 +343,11 @@ fn match_number_core(chars: &[(usize, char)], start: usize, prev_is_word: bool) 
             char_at(chars, cursor),
             Some('.' | ',' | '\u{066b}' | '\u{066c}')
         ) {
-            if !char_at(chars, cursor + 1).is_some_and(is_py_decimal) {
+            if !char_at(chars, cursor + 1).is_some_and(is_decimal) {
                 break;
             }
             cursor += 1;
-            while char_at(chars, cursor).is_some_and(is_py_decimal) {
+            while char_at(chars, cursor).is_some_and(is_decimal) {
                 cursor += 1;
             }
         }
@@ -413,149 +355,15 @@ fn match_number_core(chars: &[(usize, char)], start: usize, prev_is_word: bool) 
     }
     if !prev_is_word
         && matches!(ch, '.' | ',' | '\u{066b}')
-        && char_at(chars, start + 1).is_some_and(is_py_decimal)
+        && char_at(chars, start + 1).is_some_and(is_decimal)
     {
         let mut cursor = start + 2;
-        while char_at(chars, cursor).is_some_and(is_py_decimal) {
+        while char_at(chars, cursor).is_some_and(is_decimal) {
             cursor += 1;
         }
         return Some(cursor);
     }
     None
-}
-
-// ---------------------------------------------------------------------------
-// Python-compatible Unicode classification and case folding backed by ICU4X.
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn category(ch: char) -> GeneralCategory {
-    CodePointMapData::<GeneralCategory>::new().get(ch)
-}
-
-/// Return `true` if `ch` is assigned in ICU4X 2.4.0 (`GeneralCategory != Unassigned`).
-#[inline]
-#[must_use]
-pub fn is_unicode_assigned(ch: char) -> bool {
-    category(ch) != GeneralCategory::Unassigned
-}
-
-/// Match Python's `str.isdecimal()` / `re` `\d` (Unicode General Category `Nd`).
-#[inline]
-#[must_use]
-pub fn is_py_decimal(ch: char) -> bool {
-    category(ch) == GeneralCategory::DecimalNumber
-}
-
-/// Return the numeric value (`0..=9`) of a Unicode `Nd` decimal digit, or `None`.
-///
-/// Every Unicode `Nd` script occupies a contiguous 10-code-point `0..=9` block,
-/// so counting consecutive preceding `Nd` scalar values modulo 10 recovers the
-/// exact decimal digit without maintaining a separate table.
-#[inline]
-pub(crate) fn py_decimal_value(ch: char) -> Option<u32> {
-    if ch.is_ascii() {
-        return ch.to_digit(10);
-    }
-    if !is_py_decimal(ch) {
-        return None;
-    }
-    let mut offset = 0u32;
-    let mut cursor = u32::from(ch);
-    while let Some(prev_code) = cursor.checked_sub(1) {
-        let Some(prev_ch) = char::from_u32(prev_code) else {
-            break;
-        };
-        if !is_py_decimal(prev_ch) {
-            break;
-        }
-        offset += 1;
-        cursor = prev_code;
-    }
-    Some(offset % 10)
-}
-
-/// Match Python's `str.islower()` for a single code point (Unicode `Lowercase`).
-#[inline]
-#[must_use]
-pub fn is_py_lower(ch: char) -> bool {
-    CodePointSetData::new::<Lowercase>().contains(ch)
-}
-
-/// Match Python's `str.isalpha()` (Unicode General Categories `L*`).
-#[inline]
-#[must_use]
-pub fn is_py_alpha(ch: char) -> bool {
-    GeneralCategoryGroup::Letter.contains(category(ch))
-}
-
-/// Match Python's `str.isalnum()` (Unicode General Categories `L* | N*`).
-#[inline]
-#[must_use]
-pub fn is_py_alnum(ch: char) -> bool {
-    let kind = category(ch);
-    GeneralCategoryGroup::Letter.contains(kind) || GeneralCategoryGroup::Number.contains(kind)
-}
-
-/// Match Python 3 `re.UNICODE` `\w` (`L* | N* | '_'`).
-///
-/// Unassigned (`Cn`) code points return `false`.
-#[inline]
-#[must_use]
-pub fn is_py_word(ch: char) -> bool {
-    ch == '_' || is_py_alnum(ch)
-}
-
-/// Match Python's `str.isspace()` / `re` `\s`.
-#[inline]
-#[must_use]
-pub fn is_py_whitespace(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '\x1c'..='\x1f')
-}
-
-/// Match Python's `str.strip()`.
-#[inline]
-pub(crate) fn py_strip(text: &str) -> &str {
-    text.trim_matches(is_py_whitespace)
-}
-
-/// Split `text` on runs of Python whitespace, matching `str.split()`.
-#[inline]
-pub(crate) fn py_split_whitespace(text: &str) -> impl Iterator<Item = &str> {
-    text.split(is_py_whitespace).filter(|part| !part.is_empty())
-}
-
-/// Match Python's `str.isprintable()`.
-///
-/// Only ASCII space (`U+0020`) is printable among separator (`Z*`) categories;
-/// all `C*` (`Cc`, `Cf`, `Cs`, `Co`, `Cn`) and other `Z*` code points return `false`.
-#[inline]
-#[must_use]
-pub fn is_py_printable(ch: char) -> bool {
-    let kind = category(ch);
-    ch == ' '
-        || !(GeneralCategoryGroup::Other.contains(kind)
-            || GeneralCategoryGroup::Separator.contains(kind))
-}
-
-/// Return `true` when every character in `text` satisfies [`is_py_printable`].
-#[inline]
-pub(crate) fn is_py_printable_str(text: &str) -> bool {
-    text.chars().all(is_py_printable)
-}
-
-/// Borrowed-or-owned full Unicode case folding matching Python 3's `str.casefold()`.
-#[inline]
-#[must_use]
-pub(crate) fn py_casefold_cow(text: &str) -> Cow<'_, str> {
-    CaseMapper::new().fold_string(text)
-}
-
-/// Full Unicode case folding matching Python 3's `str.casefold()`.
-#[inline]
-#[must_use]
-pub fn py_casefold(text: &str) -> String {
-    py_casefold_cow(text).into_owned()
 }
 
 #[cfg(test)]
@@ -664,40 +472,5 @@ mod tests {
         assert_eq!(extract_literals("1.2\u{2212}3"), vec!["1.2", "3"]);
         assert_eq!(extract_literals("1.2-3"), vec!["1.2-3"]);
         assert_eq!(extract_literals("1.2e3.4"), vec!["1.2e3", "4"]);
-    }
-
-    #[test]
-    fn unicode_helpers_match_python_semantics() {
-        assert!(is_py_decimal('0'));
-        assert!(is_py_decimal('\u{0660}'));
-        assert!(!is_py_decimal('\u{00B2}'));
-        assert!(!is_py_decimal('\u{00BD}'));
-        assert!(is_py_word('\u{00B2}'));
-        assert!(!is_py_alpha('\u{0345}'));
-        assert!(!is_py_alpha('\u{0363}'));
-        assert!(!is_py_alpha('\u{2160}'));
-        assert!(is_py_word('\u{2160}'));
-        assert!(is_py_whitespace('\x1c'));
-        assert!(is_py_printable(' '));
-        assert!(!is_py_printable('\u{00A0}'));
-        assert!(!is_py_printable('\u{202F}'));
-        assert!(!is_py_printable('\n'));
-        assert_eq!(py_casefold("Stra\u{00DF}e"), "strasse");
-        assert_eq!(py_casefold("GRO\u{1E9E}"), "gross");
-        assert_eq!(py_casefold("\u{03C2}"), "\u{03C3}");
-        assert_eq!(py_casefold("\u{0130}"), "i\u{0307}");
-        assert!(matches!(
-            py_casefold_cow("bonjour"),
-            Cow::Borrowed("bonjour")
-        ));
-        assert!(matches!(py_casefold_cow("etc"), Cow::Borrowed("etc")));
-        assert!(matches!(
-            py_casefold_cow("Stra\u{00DF}e"),
-            Cow::Owned(ref s) if s == "strasse"
-        ));
-        assert!(matches!(
-            py_casefold_cow("ETC"),
-            Cow::Owned(ref s) if s == "etc"
-        ));
     }
 }

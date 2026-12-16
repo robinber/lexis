@@ -1,7 +1,7 @@
 #ifndef LEXIS_BACKEND_HPP
 #define LEXIS_BACKEND_HPP
 
-#include "lexis_llama.h"
+#include "lexis_engine.h"
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
