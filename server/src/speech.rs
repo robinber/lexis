@@ -18,7 +18,7 @@ use crate::{
     language::LanguagePack,
     progressive::SessionError,
     prompts::{ContextTooLong, PromptError, TranscriptionMode, WritingProfile, context_text},
-    streaming::{RATE, RawBackend, RawDecode, RetryDecoder, StreamError},
+    streaming::{RawBackend, RawDecode, RetryDecoder, StreamError},
 };
 
 /// Cooperative cancellation and deadline bounds for speech model startup.
@@ -51,9 +51,10 @@ fn warmup_asr(
     context: &str,
     language: &str,
     speech: &Speech,
+    samples: usize,
     control: LoadControl<'_>,
 ) -> Result<(), SessionError> {
-    let pcm = vec![0.0; (speech.warmup_ms as usize).saturating_mul(RATE / 1000)];
+    let pcm = vec![0.0; samples];
     let stopped = || {
         control
             .cancelled
@@ -233,13 +234,25 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
         check_load_control(control)?;
         let context = warmup_context(language, pack.as_deref())?;
         let speech = &config.speech;
-        if speech.max_tokens > engine.limits().max_tokens {
-            return Err(decode_error(EngineError::InvalidInput("token budget")).into());
+        let limits = engine.limits();
+        let invalid = |setting| Err(decode_error(EngineError::InvalidInput(setting)).into());
+        if speech.max_tokens > limits.max_tokens {
+            return invalid("token budget");
         }
+        // A committed segment and the startup audio must both fit the model.
+        if config.segmentation.max_segment_samples() > limits.max_samples {
+            return invalid("segment length");
+        }
+        let Some(warmup) = speech
+            .warmup_samples()
+            .filter(|samples| (1..=limits.max_samples).contains(samples))
+        else {
+            return invalid("warmup length");
+        };
         engine
             .validate_context(&context, Mode::Clean, language, speech.max_tokens)
             .map_err(decode_error)?;
-        warmup_asr(&mut engine, &context, language, speech, control)?;
+        warmup_asr(&mut engine, &context, language, speech, warmup, control)?;
         Ok(Self {
             engine,
             language: language.to_owned(),
@@ -303,7 +316,7 @@ mod tests {
     use lexis_engine::MockAsr;
 
     use super::*;
-    use crate::streaming::SegmentRecognizer;
+    use crate::streaming::{RATE, SegmentRecognizer};
 
     fn backend<'a>(
         engine: &'a mut MockAsr,
@@ -461,6 +474,64 @@ mod tests {
     }
 
     #[test]
+    fn segments_and_startup_audio_must_fit_the_model() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::streaming::{FRAME, FRAME_BYTES, Policy, StreamConfig, UpdateKind};
+
+        let limit_ms = (MockAsr::LIMITS.max_samples / (RATE / 1000)) as u32;
+        let load = |config: &Config| {
+            SpeechModel::new(
+                MockAsr::new("x"),
+                "xx",
+                None,
+                config,
+                LoadControl::default(),
+            )
+        };
+        let fixed = |max_ms| {
+            let mut config = Config::default();
+            config.segmentation.policy = Policy::Fixed;
+            config.segmentation.max_ms = max_ms;
+            config
+        };
+        assert!(load(&fixed(limit_ms + 1)).is_err());
+        for warmup_ms in [0, limit_ms + 1, u32::MAX] {
+            let mut config = Config::default();
+            config.speech.warmup_ms = warmup_ms;
+            assert!(load(&config).is_err(), "{warmup_ms}");
+        }
+        let mut longest_warmup = Config::default();
+        longest_warmup.speech.warmup_ms = limit_ms;
+        assert!(load(&longest_warmup).is_ok());
+
+        // The longest accepted segment commits through the real decoder.
+        let config = fixed(limit_ms);
+        let mut model = load(&config)?;
+        let cancelled = AtomicBool::new(false);
+        let mut factory = model.decoder_factory(&cancelled);
+        let decoder = factory(TranscriptionMode::Clean, WritingProfile::default(), &[])?;
+        let stream = StreamConfig {
+            segmenter: config.segmenter(TranscriptionMode::Clean)?,
+            preview_ms: u32::MAX,
+            first_preview_ms: None,
+            quiet_tail_ms: config.segmentation.quiet_tail_ms,
+        };
+        let mut processor = crate::streaming::StreamProcessor::new(stream, decoder)?;
+        let frame = [1u8, 0].repeat(FRAME);
+        assert_eq!(frame.len(), FRAME_BYTES);
+        let mut commits = Vec::new();
+        while commits.is_empty() {
+            processor.push_packet(&frame, false, None, |update| {
+                if update.kind == UpdateKind::Commit {
+                    commits.push(update);
+                }
+            })?;
+        }
+        assert_eq!(commits[0].end, MockAsr::LIMITS.max_samples);
+        assert_eq!(commits[0].text, "x");
+        Ok(())
+    }
+
+    #[test]
     fn each_mode_decides_whether_previews_seed_the_next_decode()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut config = Config::default();
@@ -526,6 +597,7 @@ mod tests {
             "",
             "xx",
             &speech,
+            RATE / 2,
             LoadControl {
                 cancelled: None,
                 deadline: Some(tight_deadline),
@@ -549,7 +621,7 @@ mod tests {
             cancelled: Some(&cancelled),
             deadline: None,
         };
-        assert!(warmup_asr(&mut cancelling, "", "xx", &speech, cancel).is_err());
+        assert!(warmup_asr(&mut cancelling, "", "xx", &speech, RATE / 2, cancel).is_err());
         assert_eq!(calls, 1);
 
         // A set flag or an expired deadline aborts before any decode.
@@ -558,12 +630,12 @@ mod tests {
             untouched += 1;
             MockAsr::new("ok").transcribe(req, ctl)
         });
-        assert!(warmup_asr(&mut probe, "", "xx", &speech, cancel).is_err());
+        assert!(warmup_asr(&mut probe, "", "xx", &speech, RATE / 2, cancel).is_err());
         let expired = LoadControl {
             cancelled: None,
             deadline: Some(Instant::now()),
         };
-        assert!(warmup_asr(&mut probe, "", "xx", &speech, expired).is_err());
+        assert!(warmup_asr(&mut probe, "", "xx", &speech, RATE / 2, expired).is_err());
         assert_eq!(untouched, 0);
         Ok(())
     }

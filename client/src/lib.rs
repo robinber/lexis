@@ -13,7 +13,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{ArgGroup, Parser};
 use lexis_protocol::{
     DEFAULT_PORT, DICTATION_PATH, MAX_AUDIO_SAMPLES, MAX_DICTIONARY_TERMS, MAX_TERM_BYTES,
-    MAX_TEXT_MESSAGE_BYTES, SAMPLE_RATE, TranscriptionMode, WritingProfile, is_valid_term,
+    MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, SAMPLE_RATE, TranscriptionMode, WritingProfile,
+    is_valid_term,
 };
 use preview::PreviewDisplay;
 use serde_json::{Value, json};
@@ -21,9 +22,6 @@ use serde_json::{Value, json};
 const MAX_SAMPLES: u32 = MAX_AUDIO_SAMPLES as u32;
 /// Bound of the `open` request and of the dictionary file that feeds it.
 const MAX_OPEN: usize = MAX_TEXT_MESSAGE_BYTES;
-/// Delay this client requests before the first preview of a segment.
-const FIRST_PREVIEW_MS: u16 = 240;
-
 fn local_url() -> String {
     format!("ws://127.0.0.1:{DEFAULT_PORT}{DICTATION_PATH}")
 }
@@ -51,9 +49,9 @@ struct Args {
     /// Ask the server to proofread the final transcript.
     #[arg(long)]
     correction: bool,
-    /// Request previews every 20 to 65535 ms after the first preview at 240 ms.
-    #[arg(long, default_value_t = 480, value_parser = clap::value_parser!(u16).range(20..))]
-    preview_ms: u16,
+    /// Request previews every 20 to 65535 ms. The server chooses the cadence otherwise.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(i64::from(MIN_PREVIEW_MS)..))]
+    preview_ms: Option<u16>,
     /// Render terminal previews immediately or defer one unconfirmed trailing word.
     #[arg(long, value_enum, default_value_t = PreviewDisplay::Replace)]
     preview_display: PreviewDisplay,
@@ -100,12 +98,14 @@ impl Args {
                 "each term must contain 1 to {MAX_TERM_BYTES} bytes and no control characters"
             );
         }
-        let request = json!({
+        let mut request = json!({
             "op": "open", "id": format!("cli-{}", std::process::id()),
             "profile": self.profile, "mode": self.mode, "correction": self.correction,
-            "dictionary": terms, "first_preview_ms": FIRST_PREVIEW_MS,
-            "preview_ms": self.preview_ms,
+            "dictionary": terms,
         });
+        if let Some(interval) = self.preview_ms {
+            request["preview_ms"] = interval.into();
+        }
         ensure!(
             request.to_string().len() <= MAX_OPEN,
             "session request exceeds 64 KiB"

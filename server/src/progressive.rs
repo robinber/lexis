@@ -87,8 +87,13 @@ impl CorrectionStatus {
     }
 }
 
+/// Strip surrounding whitespace and control characters, which carry no text.
+pub(crate) fn visible(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control())
+}
+
 fn validate_completed_text(raw: &str, raw_output: &str) -> (String, CorrectionStatus) {
-    let trimmed = raw_output.trim();
+    let trimmed = visible(raw_output);
     if trimmed.is_empty() || trimmed.contains('\u{fffd}') {
         return (raw.to_owned(), CorrectionStatus::Invalid);
     }

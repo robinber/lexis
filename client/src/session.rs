@@ -19,6 +19,8 @@ use crate::Args;
 use crate::preview::PreviewRenderer;
 
 const WAIT: Duration = Duration::from_secs(15);
+/// Wait for the result after `finish`. It must cover the server's drain limit.
+const FINISH_WAIT: Duration = Duration::from_secs(60);
 const STOP_GRACE: Duration = Duration::from_millis(50);
 const DEFAULT_TERMINAL_COLUMNS: usize = 80;
 
@@ -224,7 +226,7 @@ pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) ->
     }
     let finish = async {
         session.send(Message::text(r#"{"op":"finish"}"#)).await?;
-        timeout(Duration::from_secs(60), session.finish(args.correction))
+        timeout(FINISH_WAIT, session.finish(args.correction))
             .await
             .context("transcription timed out")?
     };

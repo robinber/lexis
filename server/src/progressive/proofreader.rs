@@ -17,7 +17,7 @@ use crate::{
     streaming::{Update, UpdateKind},
 };
 
-use super::{CorrectionStatus, CorrectionWindow, SessionError};
+use super::{CorrectionStatus, CorrectionWindow, SessionError, visible};
 
 /// Summary counters produced by [`Proofreader::counters`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -265,7 +265,7 @@ impl Proofreader {
         let (text, status) = result;
         if status == CorrectionStatus::ProtectedValue && text == source {
             self.protected_fallback_blocks += 1;
-        } else if status != CorrectionStatus::Ok || text.trim().is_empty() {
+        } else if status != CorrectionStatus::Ok || visible(&text).is_empty() {
             self.failure = Some(if status != CorrectionStatus::Ok {
                 status
             } else {

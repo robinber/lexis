@@ -20,7 +20,9 @@ Two models implement them today:
   verification are in [`csrc/cohere.cpp`](csrc/cohere.cpp).
 - `ChatModel` loads any GGUF chat model that embeds a chat template and has
   the architecture named in `ChatOptions`. It decodes greedily, optionally
-  drafting repeated n-grams for the same result.
+  drafting repeated n-grams for the same result. Drafting rolls back
+  recurrent state, so loading with `speculative` fails on an architecture
+  without that capability: disable it there.
 
 `MockAsr` and `MockProofreader` are deterministic doubles for tests. They
 need a test build or the `test-support` feature.

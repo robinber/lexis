@@ -158,7 +158,7 @@ impl Update {
     }
 }
 
-pub(super) const fn ms_to_samples(ms: u32) -> usize {
+pub(crate) const fn ms_to_samples(ms: u32) -> usize {
     (ms as usize).saturating_mul(RATE / 1000)
 }
 

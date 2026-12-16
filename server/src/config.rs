@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     input::{object, read_regular},
     prompts::TranscriptionMode,
-    streaming::{Policy, Segmenter, StreamError},
+    streaming::{FRAME, Policy, Segmenter, StreamError, ms_to_samples},
 };
 
 /// Maximum size of a configuration file.
@@ -65,8 +65,10 @@ pub struct ModePolicy {
 #[serde(default, deny_unknown_fields)]
 pub struct Modes {
     /// Policy of `clean` sessions.
+    #[serde(deserialize_with = "object")]
     pub clean: ModePolicy,
     /// Policy of `verbatim` sessions.
+    #[serde(deserialize_with = "object")]
     pub verbatim: ModePolicy,
 }
 
@@ -190,6 +192,7 @@ pub struct Proofreading {
     /// same greedy text with or without drafts.
     pub speculative: bool,
     /// Output token allowance.
+    #[serde(deserialize_with = "object")]
     pub budget: Budget,
     /// Time allowed for one request, including waiting for the model.
     pub request_ms: u64,
@@ -249,16 +252,22 @@ impl Default for Timeouts {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Where audio is cut into segments.
+    #[serde(deserialize_with = "object")]
     pub segmentation: Segmentation,
     /// What each transcription mode enables.
+    #[serde(deserialize_with = "object")]
     pub modes: Modes,
     /// Default preview cadence.
+    #[serde(deserialize_with = "object")]
     pub preview: Preview,
     /// Speech model requests.
+    #[serde(deserialize_with = "object")]
     pub speech: Speech,
     /// Proofreading model requests.
+    #[serde(deserialize_with = "object")]
     pub proofreading: Proofreading,
     /// Connection and startup limits.
+    #[serde(deserialize_with = "object")]
     pub timeouts: Timeouts,
 }
 
@@ -364,7 +373,24 @@ impl Proofreading {
     }
 }
 
+impl Segmentation {
+    /// Longest segment the segmenter can commit, in samples: the limit
+    /// rounded up to a whole 20 ms frame.
+    #[must_use]
+    pub const fn max_segment_samples(&self) -> usize {
+        ms_to_samples(self.max_ms)
+            .div_ceil(FRAME)
+            .saturating_mul(FRAME)
+    }
+}
+
 impl Speech {
+    /// Length of the startup audio in samples, or `None` if it overflows.
+    #[must_use]
+    pub const fn warmup_samples(&self) -> Option<usize> {
+        (self.warmup_ms as usize).checked_mul(lexis_protocol::SAMPLE_RATE / 1000)
+    }
+
     /// Limit on each startup decode.
     #[must_use]
     pub const fn warmup_timeout(&self) -> Duration {
@@ -530,6 +556,9 @@ mod tests {
             br#"{"unknown": 1}"#,
             br#"{"segmentation": {"minimum": 1}}"#,
             br#"{"modes": {"clean": {"quiet_ms": 440}}}"#,
+            br#"{"preview": [240, 480]}"#,
+            br#"{"modes": {"clean": [240, false, false, false]}}"#,
+            br#"{"proofreading": {"budget": [3, 2, 32, 64, 1024]}}"#,
             br#"{"segmentation": {"min_ms": 9000}}"#,
             br#"{"modes": {"clean": {"quiet_ms": 0, "profile_terms": true,
                 "reuse_drafts": true, "progressive": true}}}"#,
@@ -550,6 +579,36 @@ mod tests {
             .map_or_else(|error| error.to_string(), |_| String::new());
         assert!(message.starts_with("invalid configuration at line 1"));
         assert!(!message.contains("secret"));
+    }
+
+    #[test]
+    fn the_longest_segment_is_the_limit_rounded_up_to_a_frame() -> Result<(), StreamError> {
+        for max_ms in [21, 9_000, 35_000, 35_001] {
+            let segmentation = Segmentation {
+                policy: Policy::Fixed,
+                min_ms: 20,
+                max_ms,
+                ..Segmentation::default()
+            };
+            let mut segmenter = Segmenter::new(Policy::Fixed, 20, max_ms, 20, 0.0)?;
+            let frame = vec![1u8; 2 * FRAME];
+            while segmenter.append(&frame)?.is_none() {}
+            assert_eq!(
+                segmenter.len_samples(),
+                segmentation.max_segment_samples(),
+                "{max_ms}"
+            );
+        }
+        assert_eq!(
+            Segmentation {
+                max_ms: u32::MAX,
+                ..Segmentation::default()
+            }
+            .max_segment_samples()
+                % FRAME,
+            0
+        );
+        Ok(())
     }
 
     #[test]

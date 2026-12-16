@@ -8,8 +8,8 @@ use crate::{
     config::Config,
     diagnostics::Tracer,
     progressive::{
-        CorrectionContext, CorrectionStatus, ProofreadBackend, ProofreadError, SystemClock,
-        test_support::open_session,
+        CorrectionContext, CorrectionStatus, ProofreadBackend, ProofreadError, SessionEvent,
+        SystemClock, test_support::open_session,
     },
     prompts::WritingProfile,
     streaming::{DecodedSegment, SegmentRecognizer, SegmentStatus, StreamError},
@@ -87,7 +87,12 @@ fn full_sessions_include_previews_checked_commits_and_review() -> Result<()> {
         let groups: &[usize] = if empty { &[] } else { &[3840, 7680] };
         let config = Config::default();
         let mut events = Vec::new();
-        let mut emit = |event| events.extend(event_json(event));
+        let mut ended_cancelled = false;
+        let mut emit = |event| {
+            // The transport reports a cancelled end itself, so it has no wire form here.
+            ended_cancelled |= matches!(event, SessionEvent::EndCancelled { .. });
+            events.extend(event_json(event));
+        };
         let mut session = open_session(
             open.into_config(&config.preview),
             &profiles,
@@ -110,6 +115,9 @@ fn full_sessions_include_previews_checked_commits_and_review() -> Result<()> {
         } else {
             session.finish(None, &mut emit)?;
         }
+        drop(session);
+        assert_eq!(ended_cancelled, cancel);
+        assert_eq!(events.iter().any(|event| event["kind"] == "end"), !cancel);
         assert_eq!(
             events.iter().filter(|e| e["kind"] == "preview").count(),
             groups.len()

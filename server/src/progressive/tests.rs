@@ -247,6 +247,17 @@ fn only_a_finished_answer_that_keeps_every_literal_is_used() {
         ),
         ("bad\u{fffd}", true, "Keep 42", CorrectionStatus::Invalid),
         ("   ", true, "Keep 42", CorrectionStatus::Invalid),
+        ("\u{1c}", true, "Keep 42", CorrectionStatus::Invalid),
+        ("\u{1d}", true, "Keep 42", CorrectionStatus::Invalid),
+        ("\u{1e}", true, "Keep 42", CorrectionStatus::Invalid),
+        ("\u{1f}", true, "Keep 42", CorrectionStatus::Invalid),
+        ("\0 \u{7f}", true, "Keep 42", CorrectionStatus::Invalid),
+        (
+            "\u{1c}Keep 42.\u{1f}\n",
+            true,
+            "Keep 42.",
+            CorrectionStatus::Ok,
+        ),
         ("Keep 42.", false, "Keep 42", CorrectionStatus::Incomplete),
     ] {
         assert_eq!(
@@ -255,6 +266,41 @@ fn only_a_finished_answer_that_keeps_every_literal_is_used() {
             "{output:?}"
         );
     }
+}
+
+#[test]
+fn a_correction_without_visible_text_never_replaces_the_transcript() -> Result<(), SessionError> {
+    let raw = "Keep this sentence.";
+    for control in ["\u{1c}", "\u{1d}", "\u{1e}", "\u{1f}"] {
+        let backend = || {
+            Arc::new(FnBackend(
+                move |_: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                    Ok((control.to_owned(), CorrectionStatus::Ok))
+                },
+            ))
+        };
+        let window = CorrectionWindow::with_system_clock(backend());
+        assert_eq!(
+            window.apply(raw, &[], WritingProfile::Codex),
+            (raw.to_owned(), CorrectionStatus::Invalid),
+            "{control:?}"
+        );
+
+        let mut reader = proofreader(backend(), Vec::new(), WritingProfile::Codex)?;
+        reader.observe(&Update::commit(
+            0,
+            320,
+            raw,
+            Some(BoundaryReason::Release),
+            SegmentStatus::Normal,
+        ));
+        assert_eq!(
+            reader.apply(raw),
+            (raw.to_owned(), CorrectionStatus::Invalid),
+            "{control:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

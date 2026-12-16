@@ -10,6 +10,7 @@ use std::{error::Error, fmt};
 
 pub use decoder::{DecodedSegment, RawBackend, RawDecode, RetryDecoder, SegmentRecognizer};
 pub use processor::{AudioObserver, StreamConfig, StreamProcessor, stream_packets};
+pub(crate) use segmenter::ms_to_samples;
 pub use segmenter::{BoundaryReason, Policy, SegmentStatus, Segmenter, Update, UpdateKind};
 
 pub use lexis_protocol::FRAME_BYTES;

@@ -1,6 +1,6 @@
 //! Compare a result with a JSON snapshot owned by this repository.
 //!
-//! `LEXIS_BLESS=1` rewrites the snapshot instead of comparing.
+//! Exactly `LEXIS_BLESS=1` rewrites the snapshot instead of comparing.
 
 use std::{env, fs, path::PathBuf};
 
@@ -33,7 +33,7 @@ pub(crate) fn check(name: &str, actual: &impl Serialize) -> Result<()> {
         .join("tests/golden")
         .join(format!("{name}.json"));
     let actual = serde_json::to_value(actual)?;
-    if env::var_os("LEXIS_BLESS").is_some_and(|value| !value.is_empty()) {
+    if env::var_os("LEXIS_BLESS").is_some_and(|value| value == "1") {
         let mut text = serde_json::to_string_pretty(&actual)?;
         text.push('\n');
         return fs::write(&path, text).with_context(|| format!("write {}", path.display()));

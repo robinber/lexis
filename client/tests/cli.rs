@@ -153,7 +153,12 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
         let mut ws = ws;
         let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
         let id = &open["id"];
-        assert_eq!(open.as_object().map(serde_json::Map::len), Some(8));
+        let keys = if matches!(case, Case::PreviewInterval(_)) {
+            7
+        } else {
+            6
+        };
+        assert_eq!(open.as_object().map(serde_json::Map::len), Some(keys));
         assert!(open.get("preview_display").is_none());
         assert_eq!(open["op"], "open");
         assert_eq!(
@@ -161,10 +166,11 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
             json!(["Tokio", "API REST", "/doc", "Tokyo"])
         );
         assert_eq!(open["profile"], "codex");
-        assert_eq!(open["first_preview_ms"], 240);
+        // The server's cadence applies to anything the client leaves out.
+        assert!(open.get("first_preview_ms").is_none());
         match case {
             Case::PreviewInterval(ms) => assert_eq!(open["preview_ms"], ms),
-            _ => assert_eq!(open["preview_ms"], 480),
+            _ => assert!(open.get("preview_ms").is_none()),
         }
         if case == Case::Busy {
             ws.send(Message::text(r#"{"kind":"error","message":"worker busy"}"#))

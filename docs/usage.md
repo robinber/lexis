@@ -31,7 +31,7 @@ Include the full spelling of each command, such as `/doc` or `/inspect`. Test bo
 | `--profile codex` | Selects the default profile. The other profiles are `terminal` and `conversation`. The profile name fills the `{profile}` placeholder of the writing pack and selects the terms of a [profiles file](#streaming-behavior). |
 | `--mode clean` | Selects the default transcription mode. Use `verbatim` to retain more features of spoken language. |
 | `--correction` | Requests proofreading. The server must have a proofreader loaded. In clean mode, the server starts proofreading completed sentences during speech. |
-| `--preview-ms 960` | Requests an update every 960 ms of audio after the first request at 240 ms. The default interval is 480 ms. Accepted values range from 20 to 65,535 ms. |
+| `--preview-ms 960` | Requests an update every 960 ms of audio. Without it the server uses its own [cadence](#tuning). Accepted values range from 20 to 65,535 ms. |
 | `--preview-display defer-one` | Hides an unconfirmed trailing word in terminal previews until the next preview agrees or the segment commits, while showing a single-word preview immediately. The default is `replace`. JSON events and the final transcript stay unchanged. |
 | `--json` | Prints one JSON event per line, including local timings. Events can contain dictated text. |
 
@@ -131,9 +131,15 @@ startup before any model is loaded.
 | `proofreading` | Expected model architecture, context window, draft reuse, the output allowance formula and the request, recovery and release limits |
 | `timeouts` | Startup and each phase of a connection |
 
-The speech and proofreading budgets are checked against the limits of the
-loaded models at startup. `proofreading.release_ms` must stay below
-`timeouts.drain_ms`, so the client still receives the final text.
+The speech and proofreading budgets, the longest segment and the startup
+audio are checked against the limits of the loaded models at startup.
+`proofreading.release_ms` must stay below `timeouts.drain_ms`, so the client
+still receives the final text. `lexis-cli` waits 60 seconds for the result
+after `finish`: keep `timeouts.drain_ms` below that when using it.
+
+`proofreading.speculative` relies on rolling back recurrent state, which only
+hybrid architectures such as the default `qwen35` provide. Set it to `false`
+for any other architecture, otherwise the proofreader fails to load.
 
 ```bash
 printf '%s\n' '{"segmentation": {"max_ms": 12000}, "modes": {"verbatim": {"quiet_ms": 300, "profile_terms": true, "reuse_drafts": false, "progressive": false}}}' > /models/tuning.json
@@ -240,7 +246,7 @@ Export these optional settings on the GPU host before creating a container with 
 | `LEXIS_CONFIG=/absolute/path/to/config.json` | Mount a [tuning file](#tuning) read-only. |
 | `LEXIS_TRACE_UNTIL` | Unix timestamp in seconds. Server metrics go to standard error while the deadline is in the next 24 hours. An absent, invalid or expired value disables them. Restarting a container keeps the same deadline. |
 
-Queued audio takes priority over previews. Pause and duration cuts restart the preview interval at the cut. The CLI requests the first 240 ms preview only once per dictation. Later previews normally follow every 480 ms of audio.
+Queued audio takes priority over previews. Pause and duration cuts restart the preview interval at the cut. The first preview comes after `preview.first_ms` of audio (240 ms by default), once per dictation. Later previews follow every `preview.interval_ms` (480 ms by default) unless the client requests its own interval.
 
 Quiet frames count toward the preview interval. A preview during a pause can confirm a sentence for early proofreading. If a segment ends when a preview is due, the commit takes priority. Release processes the complete segment, including any partial frame.
 

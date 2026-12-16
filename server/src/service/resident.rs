@@ -70,6 +70,13 @@ pub(super) struct Resident {
     status: Status,
 }
 
+/// Whether any session of this server can be proofread before its end.
+fn progressive_available(proofreader: bool, pack: Option<&LanguagePack>, config: &Config) -> bool {
+    proofreader
+        && pack.is_some_and(LanguagePack::progressive)
+        && (config.modes.clean.progressive || config.modes.verbatim.progressive)
+}
+
 fn check_startup(cancelled: &AtomicBool, deadline: Instant) -> Result<()> {
     anyhow::ensure!(!cancelled.load(Ordering::Acquire), "startup cancelled");
     anyhow::ensure!(Instant::now() < deadline, "startup timed out");
@@ -171,8 +178,7 @@ impl Resident {
                 },
             }),
             proofreader: corrector.is_some(),
-            progressive: corrector.is_some()
-                && pack.as_deref().is_some_and(LanguagePack::progressive),
+            progressive: progressive_available(corrector.is_some(), pack.as_deref(), &config),
             profile_count: profiles.len(),
             adapter_sha256,
             load_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -372,6 +378,27 @@ mod tests {
                 "load_ms": 1500,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn progressive_proofreading_needs_a_proofreader_a_pack_and_a_mode() -> Result<()> {
+        let pack = |progressive: bool| -> Result<LanguagePack> {
+            let mut data = crate::language::test_pack();
+            data["progressive"] = progressive.into();
+            Ok(LanguagePack::parse(data.to_string().as_bytes())?)
+        };
+        let (on, off) = (pack(true)?, pack(false)?);
+        let config = Config::default();
+        assert!(progressive_available(true, Some(&on), &config));
+        assert!(!progressive_available(false, Some(&on), &config));
+        assert!(!progressive_available(true, Some(&off), &config));
+        assert!(!progressive_available(true, None, &config));
+        let mut disabled = Config::default();
+        disabled.modes.clean.progressive = false;
+        assert!(!progressive_available(true, Some(&on), &disabled));
+        disabled.modes.verbatim.progressive = true;
+        assert!(progressive_available(true, Some(&on), &disabled));
         Ok(())
     }
 
