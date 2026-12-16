@@ -36,11 +36,9 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
 const STARTUP_ABORT_GRACE: Duration = Duration::from_secs(5);
 const HTTP_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-#[cfg(feature = "native-gpu")]
 use std::path::PathBuf;
 
 /// Paths and language for a single resident native worker.
-#[cfg(feature = "native-gpu")]
 pub struct NativeConfig {
     /// Cohere decoder GGUF.
     pub model: PathBuf,
@@ -159,7 +157,6 @@ fn event_json(event: SessionEvent) -> Value {
 ///
 /// Returns a load, network, shutdown or unrecoverable model owner error.
 /// Shutdown cancels active work and waits for model destruction.
-#[cfg(feature = "native-gpu")]
 pub async fn serve_native(
     listener: TcpListener,
     config: NativeConfig,
@@ -175,7 +172,6 @@ pub async fn serve_native(
 ///
 /// Returns a configuration error for an invalid or mismatched pack, or any
 /// load, network, shutdown or worker error documented by [`serve_native`].
-#[cfg(feature = "native-gpu")]
 pub async fn serve_native_with_pack(
     listener: TcpListener,
     config: NativeConfig,

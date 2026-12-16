@@ -3,8 +3,9 @@
 
 use std::fs;
 use std::mem::DropGuard;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -14,11 +15,18 @@ use tokio::time::timeout;
 
 use Outcome::{Refused, RolledBack, Success};
 
+mod support;
+
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const READY: &str = r#"{"ready":true, "busy":false}"#;
 const CONTAINER: &str = "lexis-server";
 const CONNECTED: &str = "spark:8765/lexis-server\n";
 const CHECKER: &str = "target/release/lexis-health";
+
+async fn finish(command: &mut Command) -> Result<Output> {
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    Ok(timeout(Duration::from_secs(5), support::output(command)).await??)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Outcome {
@@ -53,9 +61,9 @@ fn sandbox() -> Result<impl std::ops::Deref<Target = Launcher>> {
         },
     );
     fs::create_dir(app.root.join("scripts"))?;
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/lexis"),
-        app.root.join("scripts/lexis"),
+    support::copy_executable(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/lexis"),
+        &app.root.join("scripts/lexis"),
     )?;
     fs::create_dir_all(app.root.join("target/release"))?;
     symlink(env!("CARGO_BIN_EXE_lexis-health"), app.root.join(CHECKER))?;
@@ -122,12 +130,10 @@ esac"#;
 
 impl Launcher {
     fn fake(&self, name: &str, body: &str) -> Result<()> {
-        let path = self.root.join(name);
-        fs::write(
-            &path,
-            format!("#!/bin/bash\nset -eu\necho \"${{0##*/}} $*\" >> calls\n{body}\n"),
+        support::write_executable(
+            &self.root.join(name),
+            &format!("#!/bin/bash\nset -eu\necho \"${{0##*/}} $*\" >> calls\n{body}\n"),
         )?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
 
@@ -160,9 +166,8 @@ impl Launcher {
                 ("CURL_STATUS", "0"),
             ])
             .envs(changes.iter().copied())
-            .args(args)
-            .kill_on_drop(true);
-        let result = timeout(Duration::from_secs(5), command.output()).await??;
+            .args(args);
+        let result = finish(&mut command).await?;
         let calls = fs::read_to_string(log)?;
         assert_eq!(
             result.status.success(),
@@ -461,9 +466,9 @@ async fn bloop_checks_the_reported_language_and_proofreader_before_launch() -> R
     let proofreading = "Bloop with Lexis Proofreading.command";
     for name in [plain, proofreading] {
         let path = examples.join(name);
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(&path),
-            app.root.join(path),
+        support::copy_executable(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(&path),
+            &app.root.join(path),
         )?;
     }
     app.fake("pgrep", "exit 1")?;
@@ -511,9 +516,8 @@ async fn bloop_checks_the_reported_language_and_proofreader_before_launch() -> R
                 .env(
                     "HEALTH",
                     format!(r#"{{"ready":true,"busy":false,{fields}}}"#),
-                )
-                .kill_on_drop(true);
-            let output = timeout(Duration::from_secs(5), command.output()).await??;
+                );
+            let output = finish(&mut command).await?;
             assert_eq!(output.status.success(), allowed, "{fields}: {output:?}");
             let stdout = String::from_utf8(output.stdout)?;
             if allowed {

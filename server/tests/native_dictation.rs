@@ -1,5 +1,4 @@
 //! Native dictation through both resident models and the Rust session state machine.
-#![cfg(feature = "native-gpu")]
 #![forbid(unsafe_code)]
 
 use lexis_server::{

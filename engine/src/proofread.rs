@@ -1,6 +1,5 @@
 use std::fmt;
 
-#[cfg(any(test, feature = "test-support", feature = "native-gpu"))]
 use crate::control::Run;
 use crate::{Control, EngineError};
 
@@ -23,10 +22,8 @@ impl fmt::Debug for ProofreadRequest<'_> {
     }
 }
 
-#[cfg(any(test, feature = "test-support", feature = "native-gpu"))]
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
-#[cfg(any(test, feature = "test-support", feature = "native-gpu"))]
 impl ProofreadRequest<'_> {
     fn validate(&self) -> Result<(), EngineError> {
         if !(1..=1024).contains(&self.max_tokens) {
@@ -42,7 +39,6 @@ impl ProofreadRequest<'_> {
     }
 }
 
-#[cfg(any(test, feature = "native-gpu"))]
 fn finish_proofread(
     result: Result<ProofreadOutput, EngineError>,
     reset: Result<(), EngineError>,
@@ -173,13 +169,11 @@ impl ProofreadEngine for MockProofreader {
 
 /// Thread-affine Qwen model. Each request gets fresh attention and recurrent
 /// state and uses the model's embedded chat template.
-#[cfg(feature = "native-gpu")]
 #[derive(Debug)]
 pub struct Qwen {
     handle: crate::ffi::QwenHandle,
 }
 
-#[cfg(feature = "native-gpu")]
 impl Qwen {
     /// Load a Qwen GGUF model with speculative decoding enabled.
     ///
@@ -212,7 +206,6 @@ impl Qwen {
     }
 }
 
-#[cfg(feature = "native-gpu")]
 impl ProofreadEngine for Qwen {
     fn proofread(
         &mut self,

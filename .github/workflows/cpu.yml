@@ -2,7 +2,13 @@ name: CPU checks
 
 on:
   push:
+    branches: [main]
+    tags: ['**']
   pull_request:
+
+concurrency:
+  group: cpu-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,10 +20,54 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
       CARGO_BUILD_WARNINGS: deny
+      CARGO_INCREMENTAL: '0'
+      RUSTC_WRAPPER: sccache
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      SCCACHE_DIR: ${{ github.workspace }}/target/sccache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
-      - run: cargo install --locked cargo-deny@0.22.1
-      - run: ./scripts/check-cpu
+          submodules: true
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+
+      - name: Install cargo-deny and sccache
+        id: tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          install_tool() {
+            local repo=$1 tag=$2 sha=$3
+            local tool=${repo##*/}
+            local package="$tool-$tag-x86_64-unknown-linux-musl"
+            curl -fsSL --retry 3 -o "$package.tar.gz" \
+              "https://github.com/$repo/releases/download/$tag/$package.tar.gz"
+            echo "$sha  $package.tar.gz" | sha256sum -c -
+            tar -xzf "$package.tar.gz" -C bin --strip-components=1 "$package/$tool"
+          }
+          mkdir -p bin
+          install_tool EmbarkStudios/cargo-deny 0.22.1 \
+            13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
+          install_tool mozilla/sccache v0.21.0 \
+            178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          compiler=$(g++ -dumpfullversion -dumpversion)
+          echo "prefix=cpu-$RUNNER_OS-$RUNNER_ARCH-$compiler-" >> "$GITHUB_OUTPUT"
+
+      # Let sccache validate individual compiler inputs on a partial restore.
+      - name: Cache Rust and C++ compilation and crate downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.SCCACHE_DIR }}
+            ~/.cargo/registry/cache
+          key: ${{ steps.tools.outputs.prefix }}${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'engine/CMakeLists.txt', 'engine/csrc/**', '.github/workflows/cpu.yml') }}
+          restore-keys: ${{ steps.tools.outputs.prefix }}
+
+      - name: Run CPU checks
+        run: ./scripts/check-cpu
+
+      - name: Report cache hits
+        run: sccache --stop-server

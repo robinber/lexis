@@ -246,7 +246,6 @@ impl CorrectionWindow {
     }
 
     /// Return the lightweight cancellation gate without retaining the proofreading backend.
-    #[cfg(any(test, feature = "native-gpu"))]
     #[must_use]
     pub(crate) fn cancel_gate(&self) -> Arc<CancelGate> {
         Arc::clone(&self.cancelled)

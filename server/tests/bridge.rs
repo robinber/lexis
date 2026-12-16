@@ -1,5 +1,4 @@
 //! Check the native WebSocket server with real GPU inference.
-#![cfg(feature = "native-gpu")]
 
 use std::{net::SocketAddr, time::Duration};
 

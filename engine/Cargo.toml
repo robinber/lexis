@@ -9,7 +9,6 @@ links = "lexis_llama"
 
 [features]
 default = []
-native-gpu = []
 test-support = []
 
 # The workspace forbids unsafe code. Only this package can opt in, and only

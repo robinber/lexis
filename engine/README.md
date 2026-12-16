@@ -1,9 +1,12 @@
 # Native inference engine
 
-The optional `native-gpu` feature builds the inference library and session
-adapters. [Run the native server](../docs/usage.md#run-the-native-server)
-with explicit model paths. The [native Docker build](../docs/usage.md#set-up-docker-on-the-spark)
-uses this feature.
+Every build of `lexis-engine` compiles the C++ layer and links it with the
+pinned llama.cpp. Cargo configures a CPU build from the `engine/llama.cpp`
+submodule by default. Set `LEXIS_NATIVE_DIR` to a CMake tree configured with
+CUDA to link the GPU backend instead, as the
+[Docker build](../docs/usage.md#set-up-docker-on-the-spark) does.
+[Run the native server](../docs/usage.md#run-the-native-server) with explicit
+model paths.
 
 ## Ownership and cancellation
 
@@ -15,15 +18,15 @@ become status codes. The callback catches panics and latches cancellation.
 Checks happen between native operations. A kernel in flight can finish before
 the return to the caller.
 
-Only the private `ffi` module in `lexis-engine` can use unsafe Rust, under
-`native-gpu`. The client, server and search crates retain their workspace
-prohibition. Default builds do not compile C++. Test doubles require a test
-build or the explicit `test-support` feature. No new third-party Rust packages
+Only the private `ffi` module in `lexis-engine` can use unsafe Rust. The
+client, server and search crates retain their workspace prohibition. Test
+doubles require a test build or the explicit `test-support` feature. No new third-party Rust packages
 are resolved. Tests use the existing Serde packages for input and SHA-256
 for comparisons without printing transcripts. Native builds use the
 MIT-licensed llama.cpp revision [pinned below](#reproduce-the-checks). CMake builds static
-archives for the model code and links against the system CUDA runtime and
-drivers. Treat the native checkout, build directory and weights as trusted.
+archives for the model code. A CUDA tree also links against the system CUDA
+runtime and drivers. Treat the llama.cpp checkout, build directory and
+weights as trusted.
 
 ## Cohere
 
@@ -50,29 +53,28 @@ Scale zero uses the base model.
 
 ## Reproduce the checks
 
-Run the following commands at the repository root. The default CPU suite needs
-no models or native checkout.
+Run the following commands at the repository root with Rust 1.100, CMake 3.24
+or newer and a C++17 compiler. The CPU suite needs no GPU and no models. It
+builds the engine from the submodule, pinned at
+`6790357d4f99d81e3ead72b4e7f64e33467d6066`. Keep that checkout pristine,
+including untracked and ignored files. CMake checks the revision and the
+clean tree before every build.
 
 ```bash
+git submodule update --init engine/llama.cpp
 ./scripts/check-cpu
 cargo test --locked -p lexis-engine
 ```
 
-For the native build use Rust 1.100, CMake 3.24 or newer, a C++17 compiler and
-a dedicated checkout of the pinned upstream revision. Keep it immutable,
-including untracked and ignored files. Cargo repeats the revision and clean
-tree checks before invoking the native build. The Spark validation used
-CUDA 13.0 and architecture 121. Use a separate build directory per checkout.
-For CPU-only ABI checks, replace the architecture option with `-DGGML_CUDA=OFF`
-and skip the model replays.
+For the GPU build, configure a CMake tree with CUDA and point Cargo at it.
+The Spark validation used CUDA 13.0 and architecture 121. Use a separate
+build directory per checkout.
 
 ```bash
-git -C "$LLAMA_CPP_DIR" rev-parse HEAD
-# 6790357d4f99d81e3ead72b4e7f64e33467d6066
 export LEXIS_NATIVE_DIR="$PWD/target/native"
 cmake -S engine -B "$LEXIS_NATIVE_DIR" -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_CPP_DIR="$LLAMA_CPP_DIR" -DCMAKE_CUDA_ARCHITECTURES=121
-cargo test --locked -p lexis-engine -p lexis-server --features native-gpu
+  -DLLAMA_CPP_DIR="$PWD/engine/llama.cpp" -DCMAKE_CUDA_ARCHITECTURES=121
+cargo test --locked -p lexis-engine -p lexis-server
 ```
 
 The GPU replays below read a private research checkout and corpus, so only
@@ -88,7 +90,7 @@ serially with an idle worker.
 
 ```bash
 python3 -B "$LEXIS_RESEARCH/engine/tests/prepare.py" "$SPARK_BENCH_DIR" "$LEXIS_REPLAY"
-cargo test --locked -p lexis-engine --features native-gpu --test cohere \
+cargo test --locked -p lexis-engine --test cohere \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -134,7 +136,7 @@ The isolated regression uses the public terms and example profile. Set
 at their build-time locations.
 
 ```bash
-cargo test --locked -p lexis-server --features native-gpu --test native_qwen \
+cargo test --locked -p lexis-server --test native_qwen \
   -- --ignored --exact qwen_duration_block_14 --test-threads=1
 ```
 
@@ -150,9 +152,9 @@ Wait for that process to exit before running native tests on the same GPU.
 
 ```bash
 (cd "$LEXIS_RESEARCH" && python3 -B -m engine.tests.qwen_reference "$LEXIS_QWEN" "$LEXIS_REPLAY/qwen.json")
-cargo test --locked -p lexis-server --features native-gpu --test native_qwen \
+cargo test --locked -p lexis-server --test native_qwen \
   -- --ignored --nocapture --test-threads=1
-cargo test --locked -p lexis-server --features native-gpu --test native_dictation \
+cargo test --locked -p lexis-server --test native_dictation \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -205,10 +207,10 @@ all events across eight synthetic schedules. The producer waits for each expecte
 preview before supplying more audio. Only elapsed correction time is variable.
 
 After preparing the private Cohere replay and setting `LEXIS_QWEN`, run the
-opt-in CUDA socket test separately from other GPU workloads.
+ignored CUDA socket test separately from other GPU workloads.
 
 ```bash
-cargo test --locked -p lexis-server --features native-gpu --test bridge \
+cargo test --locked -p lexis-server --test bridge \
   native_websocket -- --ignored --nocapture --test-threads=1
 ```
 

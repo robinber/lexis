@@ -21,21 +21,6 @@ fn rejects_external_commands() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "native-gpu"))]
-#[test]
-fn cpu_build_reports_missing_feature_before_binding() -> std::io::Result<()> {
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let output = Command::new(env!("CARGO_BIN_EXE_lexis-server"))
-        .args(["--model", "m", "--mmproj", "p", "--listen"])
-        .arg(occupied.local_addr()?.to_string())
-        .output()?;
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--features native-gpu"));
-    Ok(())
-}
-
-#[cfg(feature = "native-gpu")]
 #[test]
 fn rejects_proofreading_without_a_matching_pack_before_loading_models() -> std::io::Result<()> {
     for code in ["de", "unklang"] {
@@ -63,7 +48,6 @@ fn rejects_proofreading_without_a_matching_pack_before_loading_models() -> std::
     Ok(())
 }
 
-#[cfg(feature = "native-gpu")]
 #[test]
 fn explicit_pack_must_be_readable_valid_and_match_before_model_loading() -> std::io::Result<()> {
     use std::path::Path;

@@ -5,7 +5,6 @@ use std::{net::SocketAddr, path::PathBuf};
 use anyhow::Result;
 use clap::Parser;
 
-#[cfg(feature = "native-gpu")]
 mod runtime;
 
 fn parse_language(value: &str) -> std::result::Result<String, &'static str> {
@@ -44,18 +43,10 @@ struct Args {
     language_pack: Option<PathBuf>,
 }
 
-#[cfg(not(feature = "native-gpu"))]
-fn main() -> Result<()> {
-    Args::parse();
-    anyhow::bail!("Native inference requires building lexis-server with --features native-gpu")
-}
-
-#[cfg(feature = "native-gpu")]
 fn main() -> Result<()> {
     runtime::run(serve(Args::parse()))
 }
 
-#[cfg(feature = "native-gpu")]
 async fn serve(args: Args) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let config = lexis_server::NativeConfig {
@@ -69,7 +60,7 @@ async fn serve(args: Args) -> Result<()> {
     lexis_server::serve_native_with_pack(listener, config, args.language_pack, shutdown()).await
 }
 
-#[cfg(all(feature = "native-gpu", unix))]
+#[cfg(unix)]
 async fn shutdown() -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
@@ -79,7 +70,7 @@ async fn shutdown() -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(feature = "native-gpu", not(unix)))]
+#[cfg(not(unix))]
 async fn shutdown() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }

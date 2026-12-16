@@ -1,5 +1,4 @@
 //! Compare complete native generations with the isolated Python reference.
-#![cfg(feature = "native-gpu")]
 #![forbid(unsafe_code)]
 
 use lexis_engine::{Control, EngineError, ProofreadEngine, ProofreadRequest, Qwen};

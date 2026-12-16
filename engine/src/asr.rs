@@ -330,14 +330,12 @@ impl Backend for MockAsr {
 
 /// Resident Cohere decoder, audio encoder, and optional GGUF LoRA adapter.
 /// The owner thread must also run inference and release the model.
-#[cfg(feature = "native-gpu")]
 #[derive(Debug)]
 pub struct Cohere {
     handle: crate::ffi::CohereHandle,
     has_adapter: bool,
 }
 
-#[cfg(feature = "native-gpu")]
 impl Cohere {
     /// Load the GGUF decoder, audio projector and an optional adapter at scale 1.
     ///
@@ -398,7 +396,6 @@ impl Cohere {
     }
 }
 
-#[cfg(feature = "native-gpu")]
 impl Backend for Cohere {
     fn reset(&mut self) -> Result<(), EngineError> {
         self.handle.reset()

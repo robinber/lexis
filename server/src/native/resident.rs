@@ -14,7 +14,6 @@ use crate::{
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
-#[cfg(feature = "native-gpu")]
 use {
     super::NativeConfig,
     crate::{
@@ -35,7 +34,6 @@ use {
 
 type Profiles = BTreeMap<WritingProfile, Vec<String>>;
 
-#[cfg(feature = "native-gpu")]
 pub(super) struct Resident {
     speech: SpeechModel,
     pack: Option<Arc<LanguagePack>>,
@@ -44,14 +42,12 @@ pub(super) struct Resident {
     ready: Value,
 }
 
-#[cfg(feature = "native-gpu")]
 fn check_startup(cancelled: &AtomicBool, deadline: Instant) -> Result<()> {
     anyhow::ensure!(!cancelled.load(Ordering::Acquire), "startup cancelled");
     anyhow::ensure!(Instant::now() < deadline, "startup timed out");
     Ok(())
 }
 
-#[cfg(feature = "native-gpu")]
 fn adapter_hash(path: &Path, cancelled: &AtomicBool, deadline: Instant) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
@@ -68,7 +64,6 @@ fn adapter_hash(path: &Path, cancelled: &AtomicBool, deadline: Instant) -> Resul
     Ok(format!("{:x}", hash.finalize()))
 }
 
-#[cfg(feature = "native-gpu")]
 impl Resident {
     pub(super) fn load(
         config: NativeConfig,

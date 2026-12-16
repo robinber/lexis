@@ -11,7 +11,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-#[cfg(feature = "native-gpu")]
 use {
     crate::{prompts::ContextTooLong, streaming::RetryDecoder},
     lexis_engine::Cohere,
@@ -183,14 +182,12 @@ impl SpeechBackend<'_> {
 }
 
 /// A resident speech model, created and used exclusively on its owner thread.
-#[cfg(feature = "native-gpu")]
 pub struct SpeechModel {
     engine: Cohere,
     language: String,
     pack: Option<Arc<LanguagePack>>,
 }
 
-#[cfg(feature = "native-gpu")]
 impl SpeechModel {
     /// Load both GGUF components, optionally apply the adapter and warm both modes.
     ///

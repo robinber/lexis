@@ -24,6 +24,7 @@ the intended live worker.
 Check Rust with `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`,
 `cargo test --locked --workspace` and `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`.
 Run `./scripts/check-cpu` for the full gate, including Cargo deny and the
-isolated launcher checks. Check the native feature separately when changing
-the server or inference integration. The frozen experiments, reference
-worker and training package have their own private repositories.
+isolated launcher checks. It builds the engine for the CPU from the
+`engine/llama.cpp` submodule; initialize it with `git submodule update --init
+engine/llama.cpp`. The frozen experiments, reference worker and training
+package have their own private repositories.

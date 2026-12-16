@@ -1,5 +1,4 @@
 //! Isolated paired replays for the native engine, with no production switches.
-#![cfg(feature = "native-gpu")]
 #![forbid(unsafe_code)]
 
 #[path = "bf16/asr.rs"]

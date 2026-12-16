@@ -14,6 +14,8 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+mod support;
+
 const CLI: &str = env!("CARGO_BIN_EXE_lexis-cli");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,16 +75,13 @@ fn wav(path: &Path, rate: u32) -> Result<()> {
 
 #[cfg(unix)]
 fn fake_mic(dir: &Path, command: &mut Command, bytes: usize) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let fake = dir.join("ffmpeg");
     // Captured bytes followed by a blocked capture. No real device is opened.
-    fs::write(
-        &fake,
-        format!(
+    support::write_executable(
+        &dir.join("ffmpeg"),
+        &format!(
             "#!/bin/sh\n/bin/dd if=/dev/zero bs={bytes} count=1 2>/dev/null\nexec /bin/sleep 15\n"
         ),
     )?;
-    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
     command.env("PATH", dir).args(["--mic", "--device", "2"]);
     Ok(())
 }
@@ -138,7 +137,7 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
     if correct {
         command.arg("--correction");
     }
-    let mut child = command.spawn()?;
+    let mut child = support::spawn(&mut command)?;
     if case == Case::BrokenStdout {
         drop(child.stdout.take());
     }
@@ -211,11 +210,9 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
             #[cfg(unix)]
             Case::Microphone | Case::MicOddByteCtrlC | Case::SecondCtrlCFinish => {
                 assert_eq!(first, Message::binary(vec![0; 640]));
-                let status = Command::new("/bin/kill")
-                    .arg("-INT")
-                    .arg(pid.to_string())
-                    .status()
-                    .await?;
+                let status =
+                    support::status(Command::new("/bin/kill").arg("-INT").arg(pid.to_string()))
+                        .await?;
                 assert!(status.success());
                 320
             }
@@ -239,11 +236,8 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
         }
         #[cfg(unix)]
         if case == Case::SecondCtrlCFinish {
-            let status = Command::new("/bin/kill")
-                .arg("-INT")
-                .arg(pid.to_string())
-                .status()
-                .await?;
+            let status =
+                support::status(Command::new("/bin/kill").arg("-INT").arg(pid.to_string())).await?;
             assert!(status.success());
             let _ = ws.next().await;
             return Ok(());
@@ -343,10 +337,9 @@ async fn preview_interval_changes_only_the_recurring_interval() -> Result<()> {
 #[tokio::test]
 async fn invalid_preview_intervals_fail_before_opening_audio() -> Result<()> {
     for ms in ["0", "19", "65536", "bad"] {
-        let output = Command::new(CLI)
-            .args(["--wav", "missing.wav", "--preview-ms", ms])
-            .output()
-            .await?;
+        let output =
+            support::output(Command::new(CLI).args(["--wav", "missing.wav", "--preview-ms", ms]))
+                .await?;
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8(output.stderr)?.contains("--preview-ms"));
@@ -379,10 +372,13 @@ async fn preview_display_keeps_open_payload_json_events_and_stdout_unchanged() -
 #[tokio::test]
 async fn invalid_preview_display_fails_before_opening_audio() -> Result<()> {
     for value in ["bad", "defer_one", "hold", ""] {
-        let output = Command::new(CLI)
-            .args(["--wav", "missing.wav", "--preview-display", value])
-            .output()
-            .await?;
+        let output = support::output(Command::new(CLI).args([
+            "--wav",
+            "missing.wav",
+            "--preview-display",
+            value,
+        ]))
+        .await?;
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8(output.stderr)?.contains("--preview-display"));
@@ -573,7 +569,7 @@ async fn unsupported_status_fails_closed_in_text_and_json_modes() -> Result<()> 
 
 #[tokio::test]
 async fn help_describes_dictation_and_replay_in_english() -> Result<()> {
-    let output = Command::new(CLI).arg("--help").output().await?;
+    let output = support::output(Command::new(CLI).arg("--help")).await?;
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let help = String::from_utf8(output.stdout)?;
@@ -590,16 +586,13 @@ async fn invalid_input_fails_before_network_or_capture() -> Result<()> {
     fs::create_dir(&path)?;
     let input = path.join("speech");
     wav(&input, 44_100)?;
-    let invalid = Command::new(CLI).arg("--wav").arg(&input).output().await?;
+    let invalid = support::output(Command::new(CLI).arg("--wav").arg(&input)).await?;
     fs::remove_dir_all(path)?;
     assert_eq!(invalid.status.code(), Some(1));
     let stderr = String::from_utf8(invalid.stderr)?;
     assert!(stderr.contains("Lexis —"));
     assert!(stderr.contains("PCM16"));
-    let conflict = Command::new(CLI)
-        .args(["--wav", "x", "--mic"])
-        .output()
-        .await?;
+    let conflict = support::output(Command::new(CLI).args(["--wav", "x", "--mic"])).await?;
     assert_eq!(conflict.status.code(), Some(2));
     Ok(())
 }
@@ -624,7 +617,7 @@ async fn backpressured_json_stdout_pipe_stays_interruptible() -> Result<()> {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         fake_mic(&dir, &mut command, 640)?;
-        let mut child = command.spawn()?;
+        let mut child = support::spawn(&mut command)?;
         let pid = child.id().context("no pid")?;
         let stdout = child.stdout.take().context("missing stdout")?;
         let mut stderr_pipe = child.stderr.take().context("missing stderr")?;
@@ -674,11 +667,8 @@ async fn backpressured_json_stdout_pipe_stays_interruptible() -> Result<()> {
             assert_eq!(first_byte, [b'{']);
 
             let started = std::time::Instant::now();
-            let signal = Command::new("/bin/kill")
-                .arg("-INT")
-                .arg(pid.to_string())
-                .status()
-                .await?;
+            let signal =
+                support::status(Command::new("/bin/kill").arg("-INT").arg(pid.to_string())).await?;
             assert!(signal.success());
 
             let status = child.wait().await?;
@@ -727,7 +717,7 @@ async fn mic_json_broken_stdout_pipe_during_capture_exits_with_success() -> Resu
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         fake_mic(&dir, &mut command, 640)?;
-        let mut child = command.spawn()?;
+        let mut child = support::spawn(&mut command)?;
         let stdout = child.stdout.take().context("missing stdout")?;
         let mut stderr_pipe = child.stderr.take().context("missing stderr")?;
         let (closed_tx, mut closed_rx) = tokio::io::duplex(1);
@@ -797,11 +787,8 @@ async fn oversized_utf8_split_dictionary_reports_size_limit() -> Result<()> {
     let mut content = vec![b'\n'; 64 * 1024];
     content.extend_from_slice("é".as_bytes());
     fs::write(&dict, &content)?;
-    let output = Command::new(CLI)
-        .args(["--mic", "--dictionary"])
-        .arg(&dict)
-        .output()
-        .await?;
+    let output =
+        support::output(Command::new(CLI).args(["--mic", "--dictionary"]).arg(&dict)).await?;
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr)?;

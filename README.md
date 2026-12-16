@@ -30,7 +30,7 @@ lexis-cli / Bloop ── PCM16 + terms ──► lexis-server (one active sessio
 |---|---|
 | [`client/`](client/) (`lexis-cli`) | macOS Rust CLI for AVFoundation microphone capture (via FFmpeg) or real-time WAV replay, dictionary flags, and terminal previews. |
 | [`server/`](server/) (`lexis-server`) | Rust WebSocket server enforcing single-session isolation, origin rejection, idle/drain timeouts, and cancellation cleanup. |
-| [`engine/`](engine/README.md) (`lexis-engine`) | Opt-in native inference library used directly by `lexis-server --model` with the `native-gpu` feature. |
+| [`engine/`](engine/README.md) (`lexis-engine`) | Inference library used directly by `lexis-server`: Rust owners over a C++ layer on the pinned llama.cpp submodule. |
 | [`search/`](search/) (`lexis-search`) | Exact shared-prefix Rust CTC trie scorer for standalone acoustic dictionary experiments. |
 | [`docker/`](docker/) | Multi-stage [`Dockerfile`](docker/Dockerfile) and [host launcher](docker/start.sh). |
 | [`examples/`](examples/) | Sample [dictionary](examples/terminal.txt) and [profile](examples/profiles.json), and optional macOS [launchers](examples/bloop/README.md) for the `feat/core-dictation` test build of [Bloop](https://github.com/robinber/bloop). |
@@ -79,7 +79,7 @@ replay and [Bloop](examples/bloop/README.md) for the menu bar integration.
 
 ## CPU checks
 
-Run `./scripts/check-cpu` with the pinned Rust toolchain, cargo-deny and Bash.
+Run `git submodule update --init engine/llama.cpp` once, then `./scripts/check-cpu` with the pinned Rust toolchain, CMake 3.24 or newer, a C++17 compiler, cargo-deny and Bash. The suite builds the engine for the CPU and needs neither a GPU nor model weights.
 
 ## Security and limitations
 

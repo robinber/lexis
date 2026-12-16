@@ -369,7 +369,6 @@ pub fn builtin(code: &str) -> Result<Option<Arc<LanguagePack>>, LanguagePackErro
 
 /// Select exactly one writing pack before the worker opens either model.
 /// A requested override must exist and match the configured speech language.
-#[cfg(any(test, feature = "native-gpu"))]
 pub(crate) fn resolve(
     code: &str,
     external: Option<&std::path::Path>,

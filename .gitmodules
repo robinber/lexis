@@ -1,3 +1,7 @@
 [submodule ".agents/skills/rust-strict"]
 	path = .agents/skills/rust-strict
 	url = https://github.com/robinber/agent-skills-rust.git
+[submodule "engine/llama.cpp"]
+	path = engine/llama.cpp
+	url = https://github.com/ggml-org/llama.cpp.git
+	shallow = true

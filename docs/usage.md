@@ -240,13 +240,14 @@ To select another pre-created container after stopping the launcher, write its n
 
 ## Run the native server
 
-Configure the [pinned native build](../engine/README.md#reproduce-the-checks)
-on the GPU host first. Keep `LEXIS_NATIVE_DIR` exported. Set `LEXIS_MODEL_DIR`
+Configure the [CUDA build](../engine/README.md#reproduce-the-checks)
+on the GPU host first and keep `LEXIS_NATIVE_DIR` exported. Without that
+variable Cargo links a CPU build of the engine. Set `LEXIS_MODEL_DIR`
 to the directory containing the converted Cohere GGUFs and `LEXIS_QWEN` to
 the Qwen GGUF file. Choose an unused loopback port on the trusted host.
 
 ```bash
-cargo build --locked -p lexis-server --features native-gpu
+cargo build --locked -p lexis-server
 target/debug/lexis-server --listen 127.0.0.1:8766 \
     --model "$LEXIS_MODEL_DIR/cohere-decoder-bf16.gguf" \
     --mmproj "$LEXIS_MODEL_DIR/cohere-mmproj-bf16.gguf" \

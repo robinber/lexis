@@ -211,7 +211,6 @@ impl NativeProofreader {
     ///
     /// Returns an error if thread creation, prompt preparation, model loading
     /// or warmup fails.
-    #[cfg(feature = "native-gpu")]
     pub fn load(model: &std::path::Path) -> Result<Self, ProofreadError> {
         Self::load_with_pack(
             model,
@@ -221,7 +220,6 @@ impl NativeProofreader {
         )
     }
 
-    #[cfg(feature = "native-gpu")]
     pub(crate) fn load_with_pack(
         model: &std::path::Path,
         pack: Arc<LanguagePack>,

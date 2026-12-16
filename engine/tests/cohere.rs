@@ -1,5 +1,4 @@
 //! Replay captured GPU reference outputs through the public Rust API.
-#![cfg(feature = "native-gpu")]
 #![forbid(unsafe_code)]
 
 use lexis_engine::{AsrEngine, AsrRequest, Cohere, Control, EngineError, Mode};

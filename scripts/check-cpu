@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
-# Exercise the product without a GPU, weights, or the research archive.
+# Exercise the product, including a CPU build of the engine, without a GPU,
+# weights, or the research archive.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Clippy, tests and rustdoc each run the engine build script. Share one CPU
+# tree so the C++ layer is compiled once.
+if [[ -z ${LEXIS_NATIVE_DIR:-} ]]; then
+    export LEXIS_NATIVE_DIR="$PWD/target/native-cpu"
+    cmake -S engine -B "$LEXIS_NATIVE_DIR" -DCMAKE_BUILD_TYPE=Release \
+        -DLLAMA_CPP_DIR="$PWD/engine/llama.cpp" -DGGML_CUDA=OFF > /dev/null
+fi
 export CARGO_BUILD_WARNINGS=deny
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings

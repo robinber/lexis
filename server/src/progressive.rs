@@ -17,10 +17,8 @@ use crate::{
 };
 
 pub use proofreader::{ProofreadCounters, Proofreader};
-#[cfg(any(test, feature = "native-gpu"))]
 pub(crate) use session::SessionResources;
 pub use session::{DictationSession, SessionConfig, SessionError, SessionEvent};
-#[cfg(any(test, feature = "native-gpu"))]
 pub(crate) use window::CancelGate;
 pub use window::{
     Clock, CorrectionContext, CorrectionWindow, GenerationStats, ProofreadBackend, ProofreadError,

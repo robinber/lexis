@@ -49,7 +49,7 @@ COPY --from=workspace /work/ /work/
 RUN --mount=from=rust,source=/usr/local/rustup,target=/usr/local/rustup \
     --mount=from=rust,source=/usr/local/cargo/bin,target=/usr/local/cargo/bin \
     --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    cargo build --release --locked --features native-gpu -p lexis-server -j "$BUILD_JOBS" && \
+    cargo build --release --locked -p lexis-server -j "$BUILD_JOBS" && \
     install -s target/release/lexis-server /usr/local/bin/lexis-server
 
 # Resolve the version and architecture symlinks in the source stage.
