@@ -24,6 +24,8 @@ Use a UTF-8 dictionary file with one written form per line. Each `--term` adds o
 
 Dictionary entries are spelling hints. The proofreader may change them, including words such as `high`. Lexis checks the spelling and order of numeric literals and slash commands in each proofread block. Numeric literals include attached signs and exponents, as in `−12,5` and `1e-3`. A hyphen in `tool-2` or `1-3` is a separator. The check also protects compound commands such as `/agent:explain` and version tags such as `v1.2.3-beta.1`. A space-delimited slash command inside a sentence allows early proofreading. A path or quoted command keeps the split provisional.
 
+Replacement pairs rewrite recognized text. Pass a UTF-8 file with one `HEARD=WRITTEN` pair per line to `--replacements`, or add single pairs with `--replacement`. Lexis writes the written form wherever the recognizer produces the heard form as a whole word, ignoring case and extra spaces. The longest heard form wins. Each preview and committed segment is rewritten once before proofreading, so a heard form split by a segment cut stays unchanged. If the proofreader then changes how often a written form appears, Lexis keeps the whole raw transcript and reports `protected_value`. A pair fires on every match, including an ordinary phrase that reads the same, so keep heard forms specific.
+
 Include the full spelling of each command, such as `/doc` or `/inspect`. Test both the command and an ordinary phrase to catch accidental slashes. For example, when the speaker asks someone to send the documentation, Lexis should leave out the slash.
 
 | Option | Effect |
@@ -381,8 +383,10 @@ The `final.status` field describes proofreading. The transcript stays in the lan
 | `silence` | There was no text to proofread. |
 | `needs_review` | A segment could not be decoded. Do not insert this result. |
 | `incomplete` | Proofreading ran out of time or stopped before completing the output. Lexis kept the raw transcript. |
-| `unavailable`, `context_too_long`, `invalid`, `protected_value` | Lexis kept the raw transcript because proofreading failed, exceeded the context limit, or changed a protected value. |
+| `unavailable`, `context_too_long`, `invalid`, `protected_value` | Lexis kept the raw transcript because proofreading failed, exceeded the context limit, or changed a protected value or a written replacement form. |
 
 The opening message may contain up to 64 KiB, with up to 512 dictionary entries of 256 UTF-8 bytes each. The full dictionary must fit the decoder's token budget, so a shorter list may be necessary.
+
+The optional `replacements` array holds up to 512 objects such as `{"heard":"Zorka","written":"Zorca"}`, with up to 256 UTF-8 bytes per form. A heard form needs a letter or digit and must be unique once case and spacing are ignored. With at least one pair, `opened.replacement_count` returns the number accepted. Servers older than this field reject it, so the CLI omits it when no pair is given.
 
 After `opened`, the server cancels capture if it receives no valid audio for `timeouts.idle_ms` (60 seconds by default). Each accepted PCM packet resets the timer, including recorded silence. WebSocket pings, pongs and previews leave the timer unchanged. The server also rejects audio beyond 30 minutes. This transport limit says nothing about accuracy on long recordings.

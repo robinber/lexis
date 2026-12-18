@@ -118,12 +118,20 @@ fn event_json(event: SessionEvent) -> Option<Value> {
             id,
             dictionary_size,
             profile_terms_added,
+            replacement_count,
             mode,
             correction,
             correction_ready,
-        } => json!({"kind":"opened","id":id,"dictionary_size":dictionary_size,
+        } => {
+            let mut value = json!({"kind":"opened","id":id,"dictionary_size":dictionary_size,
                 "profile_terms_added":profile_terms_added,"mode":mode,
-                "correction":correction,"correction_ready":correction_ready}),
+                "correction":correction,"correction_ready":correction_ready});
+            // The count answers a request that carried pairs.
+            if replacement_count > 0 {
+                value["replacement_count"] = replacement_count.into();
+            }
+            value
+        }
         SessionEvent::Update { id, update } => {
             json!({"kind":update.kind,"id":id,"start":update.start,"end":update.end,
                    "text":update.text,"reason":update.reason.map_or("", |r| r.as_str()),

@@ -63,7 +63,8 @@ pub enum CorrectionStatus {
     Invalid,
     /// Input exceeded the proofreading model context window.
     ContextTooLong,
-    /// Proofreading altered a protected number, version, or slash command.
+    /// Proofreading altered a protected number, version, slash command, or
+    /// the written form of a session replacement.
     ProtectedValue,
     /// Proofreading backend was unavailable or failed.
     Unavailable,
