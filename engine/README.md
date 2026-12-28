@@ -15,9 +15,12 @@ compiles the C++ layer in [`csrc/`](csrc/) and links it statically.
 
 Two models implement them today:
 
-- `Cohere` loads a Cohere Transcribe decoder, its audio encoder and an optional
-  LoRA adapter. Its prompt layout, language identifiers and draft
-  verification are in [`csrc/cohere.cpp`](csrc/cohere.cpp).
+- `Cohere` loads a Cohere Transcribe decoder and its audio encoder. Its prompt layout, language identifiers and draft
+  verification are in [`csrc/cohere.cpp`](csrc/cohere.cpp). A request can also
+  carry a `TermBias`, which raises the scores of the tokens that spell a term.
+  The prefix tree is in [`csrc/context_biasing.h`](csrc/context_biasing.h),
+  adapted from NeMo-Speech.cpp. A zero strength builds no tree, so the output
+  is the one of the unbiased decoder.
 - `ChatModel` loads any GGUF chat model that embeds a chat template and has
   the architecture named in `ChatOptions`. It decodes greedily, optionally
   drafting repeated n-grams for the same result. Drafting rolls back

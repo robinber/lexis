@@ -47,8 +47,6 @@ pub struct ServerConfig {
     pub model: PathBuf,
     /// Matching audio encoder GGUF.
     pub mmproj: PathBuf,
-    /// Optional LoRA GGUF applied to the decoder.
-    pub adapter: Option<PathBuf>,
     /// Optional chat GGUF for sessions requesting correction.
     pub proofreader: Option<PathBuf>,
     /// Optional shared writing profile JSON.

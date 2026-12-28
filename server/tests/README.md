@@ -31,7 +31,7 @@ ignored by default and never run in the CPU gate.
 | Variable | Content |
 |---|---|
 | `LEXIS_NATIVE_DIR` | CMake tree of the engine [configured with CUDA](../../engine/README.md#build) |
-| `LEXIS_MODEL_DIR` | Directory with `cohere-decoder-bf16.gguf`, `cohere-mmproj-bf16.gguf` and `prior-adapter.gguf` |
+| `LEXIS_MODEL_DIR` | Directory with `cohere-decoder-bf16.gguf` and `cohere-mmproj-bf16.gguf` |
 | `LEXIS_PROOFREADER` | Chat GGUF used for proofreading |
 | `LEXIS_REPLAY` | Prepared recordings and expected digests (`0.pcm`, `7.pcm`, `cohere.json`, `qwen.json`) |
 

@@ -48,10 +48,15 @@ set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LLAMA_CPP_DIR}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
 
-add_library(lexis_llama STATIC csrc/backend.cpp csrc/cohere.cpp csrc/chat.cpp)
+add_library(lexis_llama STATIC csrc/backend.cpp csrc/cohere.cpp csrc/context_biasing.cpp
+    csrc/chat.cpp)
 target_include_directories(lexis_llama PUBLIC csrc)
 target_compile_options(lexis_llama PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(lexis_llama PRIVATE mtmd llama-common)
+
+add_executable(lexis_bias_test EXCLUDE_FROM_ALL csrc/context_biasing_test.cpp csrc/context_biasing.cpp)
+target_include_directories(lexis_bias_test PRIVATE csrc)
+target_compile_options(lexis_bias_test PRIVATE -Wall -Wextra -Wpedantic)
 
 # Cargo consumes these archives in linker order. Keep the CPU-only ABI build
 # available for host diagnostics without requiring an installed CUDA toolkit.

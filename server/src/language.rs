@@ -261,7 +261,7 @@ impl LanguagePack {
         &self.code
     }
 
-    /// Transcription adapter template with exactly one `{profile}` placeholder.
+    /// Context template of the speech model, with exactly one `{profile}` placeholder.
     #[must_use]
     pub fn profile_prefix(&self) -> &str {
         &self.profile_prefix

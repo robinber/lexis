@@ -10,7 +10,6 @@ publish = false
 workspace = true
 
 [dependencies]
-sha2 = "0.10"
 lexis-engine = { version = "0.1.0", path = "../engine" }
 anyhow.workspace = true
 lexis-protocol.workspace = true
@@ -28,3 +27,4 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync",
 lexis-engine = { version = "0.1.0", path = "../engine", features = ["test-support"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 tokio-tungstenite.workspace = true
+sha2 = "0.10"

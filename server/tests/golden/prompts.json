@@ -1,28 +1,9 @@
 {
   "context_text": [
-    {
-      "ok": true,
-      "value": "Profil : codex.\n/trace, /open."
-    },
-    {
-      "ok": true,
-      "value": "Profil : terminal.\n/doc, API REST."
-    },
-    {
-      "ok": true,
-      "value": "Profil : conversation.\n"
-    },
-    {
-      "ok": true,
-      "value": "/doc."
-    },
-    {
-      "ok": true,
-      "value": ""
-    },
-    {
-      "ok": false
-    }
+    "Profil : codex.\n",
+    "Profil : terminal.\n",
+    "Profil : conversation.\n",
+    ""
   ],
   "correction_input": [
     "{\"profil\": \"terminal\", \"dictionnaire\": [\"/doc\"], \"transcription\": \"API REST\"}",

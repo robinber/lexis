@@ -1245,11 +1245,11 @@ fn session_error_reports_each_cause_once() {
         "budget exceeded"
     );
 
-    let prompt_err = SessionError::Prompt(PromptError::EmptyTerm);
+    let prompt_err = SessionError::Prompt(PromptError::InvalidSessionVocabulary);
     assert!(prompt_err.source().is_none());
     assert_eq!(
         format!("{:#}", anyhow::Error::from(prompt_err)),
-        "expected a sequence of nonempty written forms"
+        "invalid session vocabulary"
     );
 
     let io_prompt_err = SessionError::Prompt(PromptError::Io {

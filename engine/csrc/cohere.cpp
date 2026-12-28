@@ -2,18 +2,21 @@
 // The prompt layout and draft verification follow the exported model.
 #include "lexis_cohere.h"
 #include "backend.hpp"
+#include "context_biasing.h"
 
 #include "llama-cpp.h"
 #include "mtmd.h"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -107,6 +110,38 @@ Tokens make_prefix(const llama_model * model, const char * context_text, const c
     return result;
 }
 
+bool has_letter_or_digit(const llama_vocab * vocab, llama_token token) {
+    const std::string_view piece = llama_vocab_get_text(vocab, token);
+    // Multibyte letters count. The SentencePiece separator (U+2581) does not.
+    for (size_t i = 0; i < piece.size(); ++i) {
+        const auto c = static_cast<unsigned char>(piece[i]);
+        if (piece.substr(i, 3) == "\u2581") {
+            i += 2;
+        } else if (c >= 0x80 || std::isalnum(c)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Token paths of one written form: as a separate word, and right after an
+// apostrophe, where it is split otherwise. Leading separators and punctuation
+// stay unscored, so a list of commands does not favour every slash.
+void add_term(const llama_vocab * vocab, const std::string & term,
+              std::vector<lexis::ContextBiasingTree::Phrase> & paths) {
+    lexis::ContextBiasingTree::Phrase word{tokenize(vocab, term, false)};
+    while (word.unscored < word.tokens.size() && !has_letter_or_digit(vocab, word.tokens[word.unscored])) {
+        ++word.unscored;
+    }
+    paths.push_back(std::move(word));
+    auto elided = tokenize(vocab, "x'" + term, false);
+    const auto quote = tokenize(vocab, "x'", false).size();
+    if (quote && elided.size() > quote) {
+        elided.erase(elided.begin(), elided.begin() + static_cast<std::ptrdiff_t>(quote - 1));
+        paths.push_back({std::move(elided), 1});
+    }
+}
+
 std::string render(const llama_vocab * vocab, const Tokens & tokens) {
     std::string text(1024, '\0');
     auto write = [&] {
@@ -128,18 +163,20 @@ std::string render(const llama_vocab * vocab, const Tokens & tokens) {
 } // namespace
 
 struct lexis_cohere {
-    // Reverse destruction releases batches and contexts before their model and adapter.
+    // Reverse destruction releases batches and contexts before their model.
     llama_model_ptr model;
-    llama_adapter_lora_ptr adapter;
     llama_context_ptr ctx;
     mtmd::context_ptr audio;
     llama_batch_ext_ptr batch;
+    lexis::TermBias bias;
+    std::vector<std::string> bias_terms;
+    std::array<float, 3> bias_scores{};
     std::vector<float> cached_pcm;
     Tokens prefix;
     Tokens tokens;
     std::string text;
 
-    lexis_cohere(const char * decoder, const char * projector, const char * lora) {
+    lexis_cohere(const char * decoder, const char * projector) {
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = -1;
         mp.progress_callback = [](float, void *) { return true; };
@@ -176,14 +213,10 @@ struct lexis_cohere {
         if (!audio || mtmd_get_audio_sample_rate(audio.get()) != sample_rate) {
             lexis::fail(LEXIS_ERROR, "Cannot load 16 kHz Cohere audio encoder");
         }
-        if (lora) {
-            adapter.reset(llama_adapter_lora_init(model.get(), lora));
-            if (!adapter) lexis::fail(LEXIS_ERROR, "Cannot load Cohere adapter");
-            scale(1.0f);
-        }
     }
 
     void reset() {
+        clear_bias();
         cached_pcm.clear();
         prefix.clear();
         tokens.clear();
@@ -193,15 +226,43 @@ struct lexis_cohere {
         llama_memory_clear(llama_get_memory(ctx.get()), true);
     }
 
-    void scale(float value) {
-        if (!std::isfinite(value) || (!adapter && value != 0.0f)) {
-            lexis::fail(LEXIS_INVALID, "Invalid adapter scale or missing adapter");
+    void clear_bias() {
+        bias.clear();
+        bias_terms.clear();
+        bias_scores = {};
+    }
+
+    // Consecutive previews carry the same terms, so keep their automaton.
+    void prepare_bias(const lexis_asr_request & req) {
+        const std::array<float, 3> scores{req.strength, req.start_score, req.depth_scaling};
+        if (!std::all_of(scores.begin(), scores.end(),
+                         [](float x) { return std::isfinite(x) && x >= 0.0f; }) ||
+            (!req.terms && req.term_count)) {
+            lexis::fail(LEXIS_INVALID, "Invalid Cohere term bias");
         }
-        reset();
-        auto * active = adapter.get();
-        const int rc = value == 0.0f ? llama_set_adapters_lora(ctx.get(), nullptr, 0, nullptr)
-                                     : llama_set_adapters_lora(ctx.get(), &active, 1, &value);
-        if (rc != 0) lexis::fail(LEXIS_ERROR, "Cannot change Cohere adapter scale");
+        if (req.strength == 0.0f || !req.term_count) {
+            clear_bias();
+            return;
+        }
+        std::vector<std::string> terms;
+        terms.reserve(req.term_count);
+        for (size_t i = 0; i < req.term_count; ++i) {
+            const char * term = req.terms[i];
+            if (!term || !*term || bounded_len(term, max_context_bytes) > max_context_bytes) {
+                lexis::fail(LEXIS_INVALID, "Invalid Cohere bias term");
+            }
+            terms.emplace_back(term);
+        }
+        if (terms == bias_terms && scores == bias_scores) {
+            bias.restart();
+            return;
+        }
+        clear_bias();
+        std::vector<lexis::ContextBiasingTree::Phrase> paths;
+        for (const auto & term : terms) add_term(llama_model_get_vocab(model.get()), term, paths);
+        bias.build(paths, req.strength, req.start_score, req.depth_scaling);
+        bias_terms = std::move(terms);
+        bias_scores = scores;
     }
 
     void encode(const lexis_asr_request & req, lexis_control control) {
@@ -318,6 +379,14 @@ struct lexis_cohere {
             }
         }
         tokens.clear();
+        prepare_bias(req);
+        const auto select = [&](const float * scores) {
+            const auto best = greedy(scores, vocab_size);
+            // Cohere opens a silent segment with an empty word piece, then ends it.
+            const bool silent = tokens.empty() && !has_letter_or_digit(vocab, best);
+            return bias.select(scores, best, silent || llama_vocab_is_eog(vocab, best) ||
+                                                 best == llama_vocab_eos(vocab));
+        };
 
         // The pinned llama.cpp keeps encoder cross-attention state separately
         // from the decoder KV cache. Always discard the latter before prefill.
@@ -346,7 +415,7 @@ struct lexis_cohere {
         };
         size_t verified = 0;
         for (size_t i = 0; i < predictions; ++i) {
-            tokens.push_back(greedy(logits + i * vocab_size, vocab_size));
+            tokens.push_back(select(logits + i * vocab_size));
             if (i == draft_len || tokens.back() != draft[i]) break;
             ++verified;
             if (ended()) break;
@@ -370,7 +439,7 @@ struct lexis_cohere {
         }
         while (!ended() && tokens.size() < req.max_tokens) {
             add(tokens.back(), next_pos(), true);
-            tokens.push_back(greedy(evaluate(control), vocab_size));
+            tokens.push_back(select(evaluate(control)));
             llama_batch_ext_clear(batch.get());
         }
         text = render(vocab, tokens);
@@ -384,15 +453,14 @@ void lexis_cohere_get_limits(lexis_cohere_limits * out) noexcept {
     if (out) *out = {max_samples, max_tokens, static_cast<size_t>(context_size), max_context_bytes};
 }
 
-int lexis_cohere_open(const char * model, const char * mmproj, const char * adapter,
-                      lexis_cohere ** out, lexis_error * error) noexcept {
+int lexis_cohere_open(const char * model, const char * mmproj, lexis_cohere ** out, lexis_error * error) noexcept {
     if (out) *out = nullptr;
     return lexis::guard(error, [&] {
-        if (!out || !model || !*model || !mmproj || !*mmproj || (adapter && !*adapter)) {
+        if (!out || !model || !*model || !mmproj || !*mmproj) {
             lexis::fail(LEXIS_INVALID, "Invalid Cohere model paths or output handle");
         }
         lexis::ensure_backend();
-        *out = new lexis_cohere(model, mmproj, adapter);
+        *out = new lexis_cohere(model, mmproj);
     });
 }
 

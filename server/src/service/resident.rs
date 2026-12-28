@@ -2,9 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{self, Read as _},
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,7 +13,6 @@ use anyhow::{Context, Result};
 use lexis_engine::Cohere;
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{Command, Job, ServerConfig, event_json};
 use crate::{
@@ -57,7 +53,6 @@ struct Status {
     proofreader: bool,
     progressive: bool,
     profile_count: usize,
-    adapter_sha256: Option<String>,
     load_ms: u64,
 }
 
@@ -83,22 +78,6 @@ fn check_startup(cancelled: &AtomicBool, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-fn adapter_hash(path: &Path, cancelled: &AtomicBool, deadline: Instant) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        check_startup(cancelled, deadline)?;
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => hash.update(&buffer[..read]),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
 impl Resident {
     pub(super) fn load(
         server: ServerConfig,
@@ -108,7 +87,6 @@ impl Resident {
         let ServerConfig {
             model,
             mmproj,
-            adapter,
             proofreader,
             profiles,
             language,
@@ -150,7 +128,6 @@ impl Resident {
         let speech = SpeechModel::load(
             &model,
             &mmproj,
-            adapter.as_deref(),
             &language,
             pack.clone(),
             &config,
@@ -161,11 +138,6 @@ impl Resident {
         )
         .context("load and warm up the speech model")?;
         check_startup(cancelled, deadline)?;
-        let adapter_sha256 = adapter
-            .as_deref()
-            .map(|path| adapter_hash(path, cancelled, deadline))
-            .transpose()
-            .context("hash the speech adapter")?;
         let status = Status {
             language,
             language_pack: pack.as_deref().map(|resources| PackStatus {
@@ -180,7 +152,6 @@ impl Resident {
             proofreader: corrector.is_some(),
             progressive: progressive_available(corrector.is_some(), pack.as_deref(), &config),
             profile_count: profiles.len(),
-            adapter_sha256,
             load_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
         Ok(Self {
@@ -364,7 +335,6 @@ mod tests {
             proofreader: true,
             progressive: false,
             profile_count: 2,
-            adapter_sha256: None,
             load_ms: 1500,
         };
         assert_eq!(
@@ -375,7 +345,6 @@ mod tests {
                 "proofreader": true,
                 "progressive": false,
                 "profile_count": 2,
-                "adapter_sha256": null,
                 "load_ms": 1500,
             })
         );

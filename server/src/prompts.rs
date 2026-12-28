@@ -77,8 +77,6 @@ pub enum PromptError {
     InvalidProfileVocabulary,
     /// A session dictionary contains an empty or whitespace-only entry.
     InvalidSessionVocabulary,
-    /// A context dictionary contains an empty or whitespace-only written form.
-    EmptyTerm,
     /// Writing context exceeds available decoder positions.
     ContextTooLong(ContextTooLong),
 }
@@ -97,7 +95,6 @@ impl fmt::Display for PromptError {
             Self::InvalidProfiles => f.write_str("invalid vocabulary profiles"),
             Self::InvalidProfileVocabulary => f.write_str("invalid profile vocabulary"),
             Self::InvalidSessionVocabulary => f.write_str("invalid session vocabulary"),
-            Self::EmptyTerm => f.write_str("expected a sequence of nonempty written forms"),
             Self::ContextTooLong(err) => write!(f, "{err}"),
         }
     }
@@ -112,8 +109,7 @@ impl Error for PromptError {
             Self::InvalidResources(_)
             | Self::InvalidProfiles
             | Self::InvalidProfileVocabulary
-            | Self::InvalidSessionVocabulary
-            | Self::EmptyTerm => None,
+            | Self::InvalidSessionVocabulary => None,
         }
     }
 }
@@ -286,44 +282,14 @@ pub fn with_profile(terms: &[String], additions: &[String]) -> Result<Vec<String
 
 /// Format the writing context given to the speech model.
 ///
-/// With a pack, the dictionary follows the pack's profile prefix, which is the
-/// exact format an adapter was trained on. Without one, the context is the
-/// dictionary alone. The proofreading instructions never enter this context.
-///
-/// # Errors
-///
-/// Returns [`PromptError::EmptyTerm`] if any term is empty or whitespace-only.
-pub fn context_text(
-    pack: Option<&LanguagePack>,
-    profile: WritingProfile,
-    terms: &[String],
-) -> Result<String, PromptError> {
-    let glossary = glossary(terms)?;
-    let Some(pack) = pack else {
-        return Ok(glossary);
-    };
-    let prefix = pack.profile_prefix().replace("{profile}", profile.as_str());
-    Ok(format!("{prefix}{glossary}"))
-}
-
-fn glossary(terms: &[String]) -> Result<String, PromptError> {
-    if terms.iter().any(|t| t.trim().is_empty()) {
-        return Err(PromptError::EmptyTerm);
-    }
-    let glossary = if terms.is_empty() {
-        String::new()
-    } else {
-        let mut joined = String::new();
-        for (idx, term) in terms.iter().enumerate() {
-            if idx > 0 {
-                joined.push_str(", ");
-            }
-            joined.push_str(term.trim());
-        }
-        joined.push('.');
-        joined
-    };
-    Ok(glossary)
+/// It is the profile prefix of the pack, empty without one. The dictionary
+/// biases the decoder instead, and the proofreading instructions never enter
+/// this context.
+#[must_use]
+pub fn context_text(pack: Option<&LanguagePack>, profile: WritingProfile) -> String {
+    pack.map_or_else(String::new, |pack| {
+        pack.profile_prefix().replace("{profile}", profile.as_str())
+    })
 }
 
 /// Serialize the user message of one proofreading request.
@@ -399,22 +365,12 @@ mod tests {
     }
 
     #[test]
-    fn the_speech_context_is_the_pack_prefix_followed_by_the_dictionary()
-    -> Result<(), Box<dyn Error>> {
+    fn the_speech_context_is_the_pack_prefix() -> Result<(), Box<dyn Error>> {
         let pack = pack(serde_json::json!({"profile":"x","dictionary":"y","transcript":"z"}))?;
         let terms = vec!["  /doc  ".to_owned(), "b".to_owned()];
         let profile = WritingProfile::Terminal;
-        assert_eq!(
-            context_text(Some(&pack), profile, &terms)?,
-            "P=terminal;\n/doc, b."
-        );
-        assert_eq!(context_text(Some(&pack), profile, &[])?, "P=terminal;\n");
-        assert_eq!(context_text(None, profile, &terms)?, "/doc, b.");
-        assert_eq!(context_text(None, profile, &[])?, "");
-        assert!(matches!(
-            context_text(None, profile, &["  ".to_owned()]),
-            Err(PromptError::EmptyTerm)
-        ));
+        assert_eq!(context_text(Some(&pack), profile), "P=terminal;\n");
+        assert_eq!(context_text(None, profile), "");
         assert_eq!(
             correction_input(&pack, profile, &terms, "x")?,
             r#"{"x": "terminal", "y": ["  /doc  ", "b"], "z": "x"}"#

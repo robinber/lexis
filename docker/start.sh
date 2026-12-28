@@ -38,11 +38,6 @@ fi
 
 mounts=(-v "$LEXIS_MODEL:/model.gguf:ro" -v "$LEXIS_MMPROJ:/mmproj.gguf:ro")
 args=(--model /model.gguf --mmproj /mmproj.gguf --language "$LEXIS_LANGUAGE")
-if [[ -n ${LEXIS_ADAPTER:-} ]]; then
-    check_gguf "$LEXIS_ADAPTER" LEXIS_ADAPTER
-    mounts+=(-v "$LEXIS_ADAPTER:/adapter.gguf:ro")
-    args+=(--adapter /adapter.gguf)
-fi
 if [[ -n ${LEXIS_LANGUAGE_PACK:-} ]]; then
     check_mount "$LEXIS_LANGUAGE_PACK"
     [[ -f $LEXIS_LANGUAGE_PACK && $LEXIS_LANGUAGE_PACK == *.[jJ][sS][oO][nN] ]] ||

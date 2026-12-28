@@ -79,7 +79,6 @@ async fn websocket_reuse_after_interrupted_corrections() -> Result<()> {
     let config = ServerConfig {
         model: directory.join("cohere-decoder-bf16.gguf"),
         mmproj: directory.join("cohere-mmproj-bf16.gguf"),
-        adapter: Some(directory.join("prior-adapter.gguf")),
         proofreader: Some(env::var("LEXIS_PROOFREADER")?.into()),
         profiles: None,
         language: "fr".into(),
