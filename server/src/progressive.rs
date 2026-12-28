@@ -61,14 +61,6 @@ fn validate_completed_text(raw: &str, raw_output: &str) -> (String, CorrectionSt
     {
         return (raw.to_owned(), CorrectionStatus::Invalid);
     }
-    let raw_chars = raw.trim().chars().count();
-    let out_chars = trimmed.chars().count();
-    if raw_chars >= 20
-        && (out_chars.saturating_mul(2) < raw_chars
-            || out_chars > raw_chars.saturating_mul(2).saturating_add(40))
-    {
-        return (raw.to_owned(), CorrectionStatus::Invalid);
-    }
     if !preserves_literals(raw, trimmed) {
         return (raw.to_owned(), CorrectionStatus::ProtectedValue);
     }

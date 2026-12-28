@@ -62,8 +62,9 @@ byte_len() {
     printf '%s' "${#1}"
 }
 sock="$state/lexis-ssh"
-# Keep Unix socket paths under macOS's 104-byte sun_path limit.
-if (( $(byte_len "$sock") > 100 )); then
+# Keep Unix socket paths within macOS OpenSSH's 86-byte limit:
+# macOS sun_path holds 103 non-NUL bytes and OpenSSH appends a 17-byte suffix.
+if (( $(byte_len "$sock") > 86 )); then
     if command -v shasum >/dev/null 2>&1; then
         sock_hash="$(printf '%s' "$root" | shasum -a 256)"
         sock_hash="${sock_hash%% *}"
@@ -79,7 +80,7 @@ if (( $(byte_len "$sock") > 100 )); then
     uid="$(id -u)"
     sock_dir="$tmp_base/lexis-$uid"
     sock="$sock_dir/s-${sock_hash:0:16}"
-    if (( $(byte_len "$sock") > 100 )); then
+    if (( $(byte_len "$sock") > 86 )); then
         sock_dir="/tmp/lexis-$uid"
         sock="$sock_dir/s-${sock_hash:0:16}"
     fi

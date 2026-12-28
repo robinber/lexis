@@ -1,7 +1,5 @@
 //! One synchronous model owner serves dictation outside the HTTP runtime.
 
-#[cfg(test)]
-mod cli_integration;
 mod resident;
 #[cfg(test)]
 mod tests;

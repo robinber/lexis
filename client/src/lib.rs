@@ -15,10 +15,11 @@ use anyhow::{Context, Result, ensure};
 use clap::{ArgGroup, Parser};
 use lexis_protocol::{
     DEFAULT_PORT, DICTATION_PATH, MAX_AUDIO_MINUTES, MAX_AUDIO_SAMPLES, MAX_DICTIONARY_TERMS,
-    MAX_REPLACEMENTS, MAX_TERM_BYTES, MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, OpenOp, OpenRequest,
-    ReplacementPair, SAMPLE_RATE, ServerEvent, TranscriptionMode, WritingProfile, is_valid_term,
+    MAX_REPLACEMENTS, MAX_TERM_BYTES, MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, SAMPLE_RATE,
+    TranscriptionMode, WritingProfile, is_valid_term,
 };
 use preview::PreviewDisplay;
+use serde_json::{Value, json};
 
 const MAX_SAMPLES: u32 = MAX_AUDIO_SAMPLES as u32;
 /// Bound of the `open` request and of the dictionary file that feeds it.
@@ -97,7 +98,7 @@ fn entries<'a>(file: &'a str, flags: &'a [String]) -> impl Iterator<Item = &'a s
 }
 
 impl Args {
-    fn request(&self) -> Result<OpenRequest> {
+    fn request(&self) -> Result<Value> {
         let file_terms = read_list(self.dictionary.as_ref(), "dictionary")?;
         let terms: Vec<String> = entries(&file_terms, &self.term)
             .map(str::to_owned)
@@ -121,10 +122,7 @@ impl Args {
                     is_valid_term(heard) && is_valid_term(written),
                     "each replacement must be HEARD=WRITTEN with 1 to {MAX_TERM_BYTES} bytes per form and no control characters"
                 );
-                Ok(ReplacementPair {
-                    heard: heard.to_owned(),
-                    written: written.to_owned(),
-                })
+                Ok(json!({ "heard": heard, "written": written }))
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(
@@ -140,20 +138,22 @@ impl Args {
             "verbatim" => TranscriptionMode::Verbatim,
             other => anyhow::bail!("invalid mode {other:?}"),
         };
-        let request = OpenRequest {
-            op: OpenOp::Open,
-            id: format!("cli-{}", std::process::id()),
-            profile,
-            mode,
-            correction: self.correction,
-            dictionary: terms,
-            replacements: pairs,
-            first_preview_ms: None,
-            preview_ms: self.preview_ms,
-        };
-        let serialized = serde_json::to_string(&request)?;
+        let mut request = json!({
+            "op": "open",
+            "id": format!("cli-{}", std::process::id()),
+            "profile": profile,
+            "mode": mode,
+            "correction": self.correction,
+            "dictionary": terms,
+        });
+        if !pairs.is_empty() {
+            request["replacements"] = json!(pairs);
+        }
+        if let Some(interval) = self.preview_ms {
+            request["preview_ms"] = json!(interval);
+        }
         ensure!(
-            serialized.len() <= MAX_OPEN,
+            request.to_string().len() <= MAX_OPEN,
             "session request exceeds {MAX_OPEN_KIB} KiB"
         );
         Ok(request)
@@ -191,36 +191,8 @@ fn read_wav(path: &Path) -> Result<Vec<u8>> {
     Ok(pcm)
 }
 
-/// Parse CLI arguments using the same validation path as the binary and build
-/// the typed [`OpenRequest`] it would send.
-///
-/// # Errors
-///
-/// Returns an error if arguments, dictionary entries, replacements, or size
-/// limits are invalid.
-pub fn parse_open_request(args: &[&str]) -> Result<OpenRequest> {
-    Args::try_parse_from(args)?.request()
-}
-
-/// Replay a mono 16 kHz PCM16 WAV file against `url` using the client's real
-/// WebSocket framing, validation, and pacing, returning every typed wire event.
-///
-/// # Errors
-///
-/// Returns an error if reading the WAV, connecting, protocol validation, or
-/// server handling fails.
-pub async fn replay_wav_events(
-    url: &str,
-    request: &OpenRequest,
-    wav_path: &Path,
-) -> Result<Vec<ServerEvent>> {
-    let pcm =
-        read_wav(wav_path).with_context(|| format!("could not read WAV file {wav_path:?}"))?;
-    session::replay_events(url, request, &pcm).await
-}
-
 fn start(args: Args) -> Result<()> {
-    let request = serde_json::to_value(args.request()?)?;
+    let request = args.request()?;
     let wav = args
         .wav
         .as_deref()

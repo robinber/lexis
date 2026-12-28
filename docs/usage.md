@@ -343,7 +343,7 @@ processor through `DictationSession` without a separate capture thread.
 
 ## WebSocket protocol
 
-Each connection to `ws://127.0.0.1:8765/v1/dictation` carries one dictation session. The server rejects a second client while busy. It also rejects requests with a browser `Origin` header.
+Each connection to `ws://127.0.0.1:8765/v1/dictation` carries one dictation session. The server rejects a second client while busy. Both `/health` and `/v1/dictation` require a loopback `Host` header (`localhost`, `127.0.0.1`, or `[::1]`), and the server rejects requests with a browser `Origin` header.
 
 1. Open a session with a JSON text message like the example below.
 2. Wait for `opened` and check its session ID. Send binary messages containing 16 kHz mono PCM16 little-endian samples. A 20 ms packet contains 640 bytes. Each message must have an even length between 2 and 32,768 bytes.

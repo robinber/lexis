@@ -57,6 +57,7 @@ pub struct StreamProcessor<R: SegmentRecognizer> {
     recognizer: R,
     step: usize,
     next_interval: usize,
+    quiet_tail: usize,
     pending: Vec<u8>,
     last_end: Option<usize>,
     last_text: String,
@@ -84,6 +85,7 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             recognizer,
             step,
             next_interval,
+            quiet_tail: ms_to_samples(config.quiet_tail_ms),
             pending: Vec::with_capacity(FRAME_BYTES * 2),
             last_end: None,
             last_text: String::new(),
@@ -155,7 +157,11 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
                 SegmentStatus::Normal,
             ));
         }
-        if self.segmenter.quiet() == length {
+        if reason == BoundaryReason::Release
+            && self.previous_boundary == Some(BoundaryReason::Pause)
+            && length <= self.quiet_tail
+            && self.segmenter.quiet() == length
+        {
             return Ok(Update::commit(
                 start,
                 end,

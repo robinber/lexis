@@ -1,9 +1,14 @@
 #include "backend.hpp"
+#include <cstdio>
 #include <llama.h>
 
 namespace lexis {
 namespace {
-void silent_log(ggml_log_level, const char *, void *) {}
+void error_only_log(ggml_log_level level, const char * text, void *) {
+    if (level == GGML_LOG_LEVEL_ERROR && text) {
+        std::fputs(text, stderr);
+    }
+}
 } // namespace
 
 void ensure_backend() {
@@ -11,7 +16,7 @@ void ensure_backend() {
     // Skipping atexit teardown ensures a leaked handle or a detached thread
     // running inference during process exit cannot race with llama_backend_free().
     static const bool initialized = [] {
-        llama_log_set(silent_log, nullptr);
+        llama_log_set(error_only_log, nullptr);
         llama_backend_init();
         return true;
     }();

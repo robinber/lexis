@@ -66,8 +66,6 @@ struct CoordinatorState {
     availability: State,
     pending: Option<Job>,
     busy: bool,
-    ready: bool,
-    closed: bool,
     #[cfg(test)]
     waiters: usize,
     #[cfg(test)]
@@ -90,8 +88,6 @@ impl Coordinator {
                 availability: State::Recovering,
                 pending: None,
                 busy: false,
-                ready: false,
-                closed: false,
                 #[cfg(test)]
                 waiters: 0,
                 #[cfg(test)]
@@ -134,18 +130,9 @@ impl Coordinator {
         }
         state.availability = next;
         match next {
-            State::Ready => {
-                state.ready = true;
-                state.busy = false;
-            }
-            State::Recovering | State::Failed(_) => {
-                state.ready = false;
-            }
-            State::Closed => {
-                state.ready = false;
-                state.closed = true;
-                state.pending = None;
-            }
+            State::Ready => state.busy = false,
+            State::Recovering | State::Failed(_) => {}
+            State::Closed => state.pending = None,
         }
         self.changed.notify_all();
     }
@@ -164,9 +151,11 @@ impl Coordinator {
     fn take(&self) -> Option<Job> {
         let mut state = self
             .changed
-            .wait_while(self.lock(), |s| !s.closed && s.pending.is_none())
+            .wait_while(self.lock(), |s| {
+                s.availability != State::Closed && s.pending.is_none()
+            })
             .unwrap_or_else(|err| err.into_inner());
-        if state.closed {
+        if state.availability == State::Closed {
             state.pending = None;
             return None;
         }
@@ -454,13 +443,10 @@ impl ProofreadBackend for ProofreadModel {
                 return incomplete();
             }
             let mut guard = self.coordinator.lock();
-            if guard.closed {
+            if guard.availability == State::Closed {
                 return Err(unavailable("owner stopped"));
             }
             check_state(guard.availability)?;
-            if !guard.ready {
-                return Err(unavailable("model recovering"));
-            }
             if !guard.busy && guard.pending.is_none() {
                 guard.pending = job.take();
                 self.coordinator.changed.notify_all();
@@ -483,7 +469,7 @@ impl ProofreadBackend for ProofreadModel {
                 .coordinator
                 .changed
                 .wait_timeout_while(guard, remaining.min(poll), |s| {
-                    !s.closed && s.ready && (s.busy || s.pending.is_some())
+                    s.availability == State::Ready && (s.busy || s.pending.is_some())
                 })
                 .unwrap_or_else(|err| err.into_inner());
             #[cfg(test)]

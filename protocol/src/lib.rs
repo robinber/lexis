@@ -232,16 +232,6 @@ impl CorrectionStatus {
     }
 }
 
-/// One client-supplied replacement pair on the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReplacementPair {
-    /// Text the recognizer writes.
-    pub heard: String,
-    /// Text the speaker wants in its place.
-    pub written: String,
-}
-
 /// Origin of the active language pack reported by `/health`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -261,67 +251,6 @@ pub struct LanguagePackInfo {
     pub version: u8,
     /// Whether the pack is built-in or external.
     pub source: PackSource,
-}
-
-/// Ready `/health` response payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthResponse {
-    /// Whether the server has finished loading models and accepts sessions.
-    pub ready: bool,
-    /// Whether a dictation session currently holds the exclusive slot.
-    pub busy: bool,
-    /// Active language identifier.
-    pub language: String,
-    /// Loaded language pack metadata, when one is configured.
-    pub language_pack: Option<LanguagePackInfo>,
-    /// Whether a proofreader model is loaded.
-    pub proofreader: bool,
-    /// Whether progressive proofreading is active for at least one mode.
-    pub progressive: bool,
-    /// Number of loaded writing profiles.
-    pub profile_count: usize,
-    /// Model load duration in milliseconds.
-    pub load_ms: u64,
-}
-
-/// Operation tag for [`OpenRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OpenOp {
-    /// Open a dictation session.
-    #[default]
-    Open,
-}
-
-/// Client `open` request sent as the first WebSocket text message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenRequest {
-    /// Operation tag (`"open"`).
-    pub op: OpenOp,
-    /// Client-assigned session identifier.
-    pub id: String,
-    /// Writing profile for this session.
-    #[serde(default)]
-    pub profile: WritingProfile,
-    /// Transcription mode for this session.
-    #[serde(default)]
-    pub mode: TranscriptionMode,
-    /// Whether proofreading is requested.
-    #[serde(default)]
-    pub correction: bool,
-    /// Session dictionary terms.
-    #[serde(default)]
-    pub dictionary: Vec<String>,
-    /// Session replacement pairs; omitted when empty for backward compatibility.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub replacements: Vec<ReplacementPair>,
-    /// Optional delay before the first preview, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_preview_ms: Option<u16>,
-    /// Optional recurring preview interval, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview_ms: Option<u16>,
 }
 
 /// Server-to-client WebSocket event payload.
@@ -579,36 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn open_request_omits_absent_optional_fields() -> Result<(), Box<dyn Error>> {
-        let req = OpenRequest {
-            op: OpenOp::Open,
-            id: "s1".to_owned(),
-            profile: WritingProfile::Codex,
-            mode: TranscriptionMode::Clean,
-            correction: false,
-            dictionary: vec!["Lexis".to_owned()],
-            replacements: Vec::new(),
-            first_preview_ms: None,
-            preview_ms: None,
-        };
-        let value = serde_json::to_value(&req)?;
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "op": "open",
-                "id": "s1",
-                "profile": "codex",
-                "mode": "clean",
-                "correction": false,
-                "dictionary": ["Lexis"],
-            })
-        );
-        let round_trip: OpenRequest = serde_json::from_value(value)?;
-        assert_eq!(round_trip, req);
-        Ok(())
-    }
-
-    #[test]
     fn server_event_wire_shapes_match_existing_contract() -> Result<(), Box<dyn Error>> {
         let cancelled = ServerEvent::cancelled_end("s1".to_owned());
         assert_eq!(
@@ -655,25 +554,6 @@ mod tests {
         assert_eq!(value["status"], "ok");
         assert_eq!(value["prefix_attempts"], 2);
         assert_eq!(serde_json::from_value::<ServerEvent>(value)?, final_ev);
-
-        let health = HealthResponse {
-            ready: true,
-            busy: false,
-            language: "fr".to_owned(),
-            language_pack: Some(LanguagePackInfo {
-                code: "fr".to_owned(),
-                version: 1,
-                source: PackSource::Builtin,
-            }),
-            proofreader: true,
-            progressive: true,
-            profile_count: 1,
-            load_ms: 42,
-        };
-        assert_eq!(
-            serde_json::from_value::<HealthResponse>(serde_json::to_value(&health)?)?,
-            health
-        );
         Ok(())
     }
 }

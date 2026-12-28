@@ -61,8 +61,6 @@ impl Error for ReplacementError {}
 struct Rule {
     pattern: Vec<char>,
     written: String,
-    starts_word: bool,
-    ends_word: bool,
 }
 
 /// One case-folded character of the searched text with its source byte range.
@@ -131,16 +129,23 @@ fn is_word_part(ch: char) -> bool {
     is_word(ch) || is_mark(ch)
 }
 
-fn word_before(text: &str, offset: usize) -> bool {
-    text.get(..offset)
-        .and_then(|head| head.chars().next_back())
-        .is_some_and(is_word_part)
+fn is_compound_edge(ch: char) -> bool {
+    matches!(
+        ch,
+        '+' | '-' | '/' | '@' | '#' | '$' | '*' | '=' | '~' | '_' | ':'
+    )
 }
 
-fn word_after(text: &str, offset: usize) -> bool {
+fn blocked_left(text: &str, offset: usize, first: char) -> bool {
+    text.get(..offset)
+        .and_then(|head| head.chars().next_back())
+        .is_some_and(|ch| is_word_part(ch) || (is_compound_edge(first) && ch == first))
+}
+
+fn blocked_right(text: &str, offset: usize, last: char) -> bool {
     text.get(offset..)
         .and_then(|tail| tail.chars().next())
-        .is_some_and(is_word_part)
+        .is_some_and(|ch| is_word_part(ch) || (is_compound_edge(last) && ch == last))
 }
 
 fn occurrences(text: &str, written: &str) -> usize {
@@ -155,15 +160,8 @@ fn occurrences(text: &str, written: &str) -> usize {
     haystack
         .match_indices(written)
         .filter(|(start, found)| {
-            let left_blocked = haystack
-                .get(..*start)
-                .and_then(|head| head.chars().next_back())
-                .is_some_and(|ch| is_word_part(ch) || ch == first);
-            let right_blocked = haystack
-                .get(start + found.len()..)
-                .and_then(|tail| tail.chars().next())
-                .is_some_and(|ch| is_word_part(ch) || ch == last);
-            !left_blocked && !right_blocked
+            !blocked_left(haystack, *start, first)
+                && !blocked_right(haystack, start + found.len(), last)
         })
         .count()
 }
@@ -204,8 +202,6 @@ impl Replacements {
             }
             let index = rules.len();
             rules.push(Rule {
-                starts_word: is_word_part(first),
-                ends_word: pattern.last().copied().is_some_and(is_word_part),
                 pattern,
                 written: written.into_owned(),
             });
@@ -255,13 +251,16 @@ impl Replacements {
             let Some(last) = window.last() else {
                 continue;
             };
+            let Some(last_ch) = rule.pattern.last().copied() else {
+                continue;
+            };
             if units.get(next).is_some_and(|unit| !unit.head)
                 || !window
                     .iter()
                     .zip(&rule.pattern)
                     .all(|(unit, ch)| unit.ch == *ch)
-                || (rule.starts_word && word_before(text, first.start))
-                || (rule.ends_word && word_after(text, last.end))
+                || blocked_left(text, first.start, first.ch)
+                || blocked_right(text, last.end, last_ch)
             {
                 continue;
             }
@@ -477,13 +476,27 @@ mod tests {
 
     #[test]
     fn punctuation_edged_written_forms_require_clean_boundaries() {
-        let rules = rules(&[("see plus plus", "C++"), ("at user", "@user")]);
-        assert!(rules.preserved("Use C++.", "Use C++, please."));
-        assert!(!rules.preserved("Use C++.", "Use C++x."));
-        assert!(!rules.preserved("Use C++.", "Use C+++."));
-        assert!(rules.preserved("Ping @user.", "Ping (@user)."));
-        assert!(!rules.preserved("Ping @user.", "Ping foo@user."));
-        assert!(!rules.preserved("Ping @user.", "Ping @@user."));
+        let written_rules = rules(&[
+            ("see plus plus", "C++"),
+            ("at user", "@user"),
+            ("c.-à-d.", "c.-à-d."),
+            ("foo()", "foo()"),
+        ]);
+        assert!(written_rules.preserved("Use C++.", "Use C++, please."));
+        assert!(!written_rules.preserved("Use C++.", "Use C++x."));
+        assert!(!written_rules.preserved("Use C++.", "Use C+++."));
+        assert!(written_rules.preserved("Ping @user.", "Ping (@user)."));
+        assert!(!written_rules.preserved("Ping @user.", "Ping foo@user."));
+        assert!(!written_rules.preserved("Ping @user.", "Ping @@user."));
+        assert!(written_rules.preserved("Il part c.-à-d..", "Il part c.-à-d."));
+        assert!(written_rules.preserved("(voir foo())", "(voir foo())"));
+
+        let sym_rules = rules(&[("@user", "USER"), ("/help", "HELP"), ("C++", "Cpp")]);
+        assert_eq!(sym_rules.apply("foo@user"), "foo@user");
+        assert_eq!(sym_rules.apply("a/help"), "a/help");
+        assert_eq!(sym_rules.apply("C++x"), "C++x");
+        assert_eq!(sym_rules.apply("C+++"), "C+++");
+        assert_eq!(sym_rules.apply("type /help."), "type HELP.");
     }
 
     #[test]

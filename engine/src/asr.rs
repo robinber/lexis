@@ -39,7 +39,14 @@ const MAX_BIAS_PARAM: f32 = 100.0;
 const MAX_TERM_PREFIX_BYTES: usize = 8;
 
 impl TermBias<'_> {
-    fn validate(&self, limits: AsrLimits) -> Result<(), EngineError> {
+    /// Validate term bias entries and weights against `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if any weight is non-finite or out
+    /// of range, or if any term is empty, has surrounding whitespace, contains a
+    /// NUL byte, or exceeds the allowed byte length for `limits`.
+    pub fn validate(&self, limits: AsrLimits) -> Result<(), EngineError> {
         let bonus = |value: f32| (0.0..=MAX_BIAS_PARAM).contains(&value);
         let max_term_bytes = limits
             .max_context_bytes

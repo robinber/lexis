@@ -3,7 +3,7 @@
 # Keep .local/bloop-core, .local/bloop-proofread and BLOOP_CORE_* unchanged;
 # the external Bloop feat/core-dictation build reads those exact names.
 set -euo pipefail
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 binary="$root/.local/bloop-core"

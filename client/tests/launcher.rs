@@ -43,7 +43,9 @@ struct Launcher {
 
 fn sandbox() -> Result<impl std::ops::Deref<Target = Launcher>> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let root = std::env::temp_dir().canonicalize()?.join(format!(
+    // Keep the sandbox path short enough that `.local/lexis-ssh` stays within
+    // OpenSSH's 86-byte macOS sun_path limit (macOS temp_dir is ~56 bytes).
+    let root = PathBuf::from("/tmp").canonicalize()?.join(format!(
         "lexis launcher {}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -101,6 +103,8 @@ fn sandbox() -> Result<impl std::ops::Deref<Target = Launcher>> {
 const SSH: &str = r#"
 while test "$1" != -S; do shift; done
 socket=$2
+len=$(LC_ALL=C; printf '%s' "${#socket}")
+test "$len" -le 86 || exit 1
 case "$socket" in
     "$PWD/.local/lexis-ssh") ;;
     *) exit 1 ;;
@@ -619,8 +623,13 @@ async fn long_root_uses_short_socket_path_under_macos_sun_path_limit() -> Result
         let _ = fs::remove_dir_all(dir);
     });
 
-    let root = tmp_base.join("a".repeat(95));
-    assert!(root.as_os_str().len() > 95);
+    // Build a root whose `.local/lexis-ssh` path is exactly 88 bytes (above OpenSSH's 86-byte
+    // macOS limit but below the old 100-byte threshold).
+    let suffix = "/.local/lexis-ssh";
+    let pad_len = 88_usize.saturating_sub(tmp_base.as_os_str().len() + 1 + suffix.len());
+    let root = tmp_base.join("a".repeat(pad_len));
+    let expected_raw_sock = format!("{}{suffix}", root.display());
+    assert_eq!(expected_raw_sock.len(), 88);
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let state = root.join(".local");
     fs::create_dir(&state)?;
@@ -654,7 +663,7 @@ async fn long_root_uses_short_socket_path_under_macos_sun_path_limit() -> Result
 
     let sock_record = root.join("sock_path");
     let ssh_mock = format!(
-        "#!/bin/bash\nset -eu\nwhile test \"$1\" != -S; do shift; done\nsocket=$2\nprintf '%s' \"$socket\" > \"{}\"\ncase \" $* \" in\n  *\" -O check \"*) test -f \"$socket\" ;;\n  *\" -O exit \"*) rm -f \"$socket\" ;;\n  *\" -fNM \"*) touch \"$socket\" ;;\n  *) while test \"$1\" != gpuhost; do shift; done; shift; exec bash -c \"$*\" ;;\nesac\n",
+        "#!/bin/bash\nset -eu\nwhile test \"$1\" != -S; do shift; done\nsocket=$2\nlen=$(LC_ALL=C; printf '%s' \"${{#socket}}\")\ntest \"$len\" -le 86 || exit 1\nprintf '%s' \"$socket\" > \"{}\"\ncase \" $* \" in\n  *\" -O check \"*) test -f \"$socket\" ;;\n  *\" -O exit \"*) rm -f \"$socket\" ;;\n  *\" -fNM \"*) touch \"$socket\" ;;\n  *) while test \"$1\" != gpuhost; do shift; done; shift; exec bash -c \"$*\" ;;\nesac\n",
         sock_record.display()
     );
     support::write_executable(&root.join("ssh"), &ssh_mock)?;
@@ -667,6 +676,7 @@ async fn long_root_uses_short_socket_path_under_macos_sun_path_limit() -> Result
         &format!("#!/bin/bash\necho '{READY}'\n"),
     )?;
 
+    // Case 1: 88-byte `.local/lexis-ssh` falls back to short TMPDIR socket <= 86 bytes.
     let mut command = Command::new(root.join("scripts/lexis"));
     command
         .current_dir(&root)
@@ -680,8 +690,8 @@ async fn long_root_uses_short_socket_path_under_macos_sun_path_limit() -> Result
 
     let sock_path = fs::read_to_string(&sock_record)?;
     assert!(
-        sock_path.len() < 104,
-        "socket path exceeds macOS sun_path limit ({} bytes): {sock_path}",
+        sock_path.len() <= 86,
+        "socket path exceeds macOS OpenSSH 86-byte limit ({} bytes): {sock_path}",
         sock_path.len()
     );
     assert!(!sock_path.starts_with(root.to_str().context("utf8 root")?));
@@ -691,6 +701,40 @@ async fn long_root_uses_short_socket_path_under_macos_sun_path_limit() -> Result
     assert_eq!(
         mode, 0o700,
         "socket directory must be mode 0700: {sock_parent:?}"
+    );
+
+    // Case 2: Long TMPDIR also falls back to `/tmp/lexis-<uid>` with socket <= 86 bytes.
+    let long_tmp = tmp_base.join("t".repeat(80));
+    fs::DirBuilder::new().mode(0o700).create(&long_tmp)?;
+    fs::remove_file(&sock_record)?;
+    let mut long_tmp_cmd = Command::new(root.join("scripts/lexis"));
+    long_tmp_cmd
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::join_paths([&root])?)
+        .env("TMPDIR", &long_tmp)
+        .env("LEXIS_HOST", "gpuhost")
+        .arg("start");
+    let long_tmp_output = finish(&mut long_tmp_cmd).await?;
+    assert!(long_tmp_output.status.success(), "{long_tmp_output:?}");
+
+    let fallback_sock = fs::read_to_string(&sock_record)?;
+    assert!(
+        fallback_sock.len() <= 86,
+        "fallback socket path exceeds 86 bytes ({} bytes): {fallback_sock}",
+        fallback_sock.len()
+    );
+    assert!(
+        fallback_sock.starts_with("/tmp/lexis-"),
+        "expected /tmp/lexis-<uid> fallback, got: {fallback_sock}"
+    );
+    let fallback_parent = Path::new(&fallback_sock)
+        .parent()
+        .context("fallback parent")?;
+    let fallback_mode = fs::metadata(fallback_parent)?.permissions().mode() & 0o777;
+    assert_eq!(
+        fallback_mode, 0o700,
+        "fallback socket directory must be mode 0700: {fallback_parent:?}"
     );
     Ok(())
 }

@@ -11,14 +11,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <limits>
 #include <memory>
-#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace {
 
@@ -86,10 +83,8 @@ common_chat_session render(const common_chat_templates * templates, const llama_
     return common_chat_session(templates, vocab, inputs);
 }
 
-// Only the static language-pack system prompt prefix (history[0..user_start])
-// may be cached across requests. RequestMemory still synchronizes and clears
-// both the attention KV cache and any recurrent state on every exit, including
-// early exits, so zero user, dictionary, or transcript state ever persists.
+// No prefix reuse between requests. Synchronize before clearing both the
+// attention KV cache and any recurrent state, including on early exits.
 struct RequestMemory {
     llama_context * context;
 
@@ -193,12 +188,7 @@ struct lexis_chat {
         lexis::check(control);
         // Match llama.cpp tools/server/server-common.cpp: BOS and EOS wrap the
         // whole sequence, and special tokens are parsed only in template parts.
-        // Track input part token boundaries so we only ever cache a prefix
-        // that ends after the system prompt and strictly before any user text.
         llama_tokens history;
-        bool saw_first_input = false;
-        size_t first_input_end = 0;
-        size_t second_input_start = std::numeric_limits<size_t>::max();
         if (llama_vocab_get_add_bos(vocab)) {
             history.push_back(llama_vocab_bos(vocab));
         }
@@ -206,19 +196,9 @@ struct lexis_chat {
             if (part.text.empty()) {
                 continue;
             }
-            const bool is_input = part.is_input();
-            const size_t part_start = history.size();
             auto tmp = common_tokenize(vocab, part.text, /* add_special */ false,
-                                       /* parse_special */ !is_input);
+                                       /* parse_special */ !part.is_input());
             history.insert(history.end(), tmp.begin(), tmp.end());
-            if (is_input && !tmp.empty()) {
-                if (!saw_first_input) {
-                    saw_first_input = true;
-                    first_input_end = history.size();
-                } else if (second_input_start == std::numeric_limits<size_t>::max()) {
-                    second_input_start = part_start;
-                }
-            }
         }
         if (llama_vocab_get_add_eos(vocab)) {
             history.push_back(llama_vocab_eos(vocab));
@@ -228,8 +208,10 @@ struct lexis_chat {
         }
         result.prompt_tokens = history.size();
         history.reserve(capacity);
-        RequestMemory memory{ctx};
+        // Declare AbortGuard before RequestMemory so ~RequestMemory synchronizes
+        // and clears memory while the abort callback is still installed.
         lexis::AbortGuard abort_guard(ctx, control);
+        RequestMemory memory{ctx};
         common_batch batch(ctx);
         if (!batch.batch) {
             lexis::fail(LEXIS_ERROR, "Cannot initialize chat generation");
@@ -237,95 +219,35 @@ struct lexis_chat {
 
         auto evaluate = [&] {
             lexis::check(control);
-            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 0) {
+                // llama_process returns 2 when aborted via the abort callback.
+                if (rc == 2) {
+                    lexis::check(control);
+                    lexis::fail(LEXIS_CANCELLED, "Request cancelled");
+                }
                 lexis::fail(LEXIS_ERROR, "Chat decode failed");
             }
             lexis::check(control);
         };
         // Match the recurrent-model prefill boundaries in llama-server
         // (6790357d4, server-context.cpp, checkpoint_offsets). Changing the
-        // batch shape can change greedy tokens. The template supplies the user
-        // boundary; ONLY the static system prefix (history[0..user_start]) is
-        // ever saved in cached_system_state, never any user, dictionary, or
-        // transcript tokens.
-        const std::string_view system_view(system, system_len);
+        // batch shape can change greedy tokens. Keep no checkpoints or KV
+        // between requests. The template supplies the user boundary.
         const auto user_start = session.message_delimiters().split(history).last_user_message_pos();
-        const size_t system_prefix_len =
-            (user_start > 0 && static_cast<size_t>(user_start) < history.size())
-                ? static_cast<size_t>(user_start)
-                : 0;
-        const bool can_cache_system =
-            !system_view.empty() && system_prefix_len > 0 && saw_first_input &&
-            first_input_end <= system_prefix_len && system_prefix_len <= second_input_start;
-
-        size_t prefill_start = 0;
-        bool save_system_state = false;
-        if (!can_cache_system) {
-            clear_system_cache();
-        } else {
-            const bool tokens_match =
-                cached_system_tokens.size() == system_prefix_len &&
-                std::equal(cached_system_tokens.begin(), cached_system_tokens.end(),
-                           history.begin());
-            if (system_view == cached_system_text && tokens_match &&
-                !cached_system_state.empty()) {
-                // llama_state_seq_set_data synchronizes internally and restores
-                // both attention KV and recurrent state for sequence 0.
-                const size_t restored = llama_state_seq_set_data(
-                    ctx, cached_system_state.data(), cached_system_state.size(), 0);
-                if (restored == cached_system_state.size()) {
-                    prefill_start = system_prefix_len;
-                } else {
-                    clear_system_cache();
-                    llama_memory_clear(llama_get_memory(ctx), true);
-                    save_system_state = true;
-                }
-            } else {
-                save_system_state = true;
-            }
-        }
-
         constexpr size_t tail = 4;
         const size_t n_batch = llama_n_batch(ctx);
         const size_t ubatch = llama_n_ubatch(ctx);
         const size_t split_offset = tail + std::min<size_t>(n_batch, ubatch);
-        for (size_t i = prefill_start; i < history.size(); ++i) {
+        for (size_t i = 0; i < history.size(); ++i) {
             const size_t remaining = history.size() - (i + 1);
             const bool last = remaining == 0;
-            const bool at_user_start = system_prefix_len > 0 && i + 1 == system_prefix_len;
             batch.add(history[i], static_cast<llama_pos>(i), 0, last);
-            if (last || at_user_start ||
+            if (last || static_cast<llama_pos>(i + 1) == user_start ||
                 remaining == tail || remaining == split_offset ||
                 static_cast<uint32_t>(batch.size()) == n_batch) {
                 evaluate();
                 batch.clear();
-                if (save_system_state && at_user_start) {
-                    save_system_state = false;
-                    // Caching is an optimization only; never fail a completion
-                    // if snapshot allocation or capture does not succeed.
-                    try {
-                        const size_t sz = llama_state_seq_get_size(ctx, 0);
-                        if (sz > 0 && sz <= max_system_state_bytes) {
-                            std::vector<uint8_t> buf(sz);
-                            // llama_state_seq_get_data synchronizes internally.
-                            const size_t written = llama_state_seq_get_data(ctx, buf.data(), sz, 0);
-                            if (written == sz) {
-                                cached_system_text.assign(system_view);
-                                cached_system_tokens.assign(
-                                    history.begin(),
-                                    history.begin() +
-                                        static_cast<std::ptrdiff_t>(system_prefix_len));
-                                cached_system_state = std::move(buf);
-                            } else {
-                                clear_system_cache();
-                            }
-                        } else {
-                            clear_system_cache();
-                        }
-                    } catch (const std::bad_alloc &) {
-                        clear_system_cache();
-                    }
-                }
             }
         }
 
@@ -387,21 +309,6 @@ struct lexis_chat {
             evaluate();
             row = 0;
         }
-    }
-
-  private:
-    // ONLY the static language-pack system prompt prefix (history[0..user_start])
-    // is ever stored here. ZERO user, dictionary, or transcript bytes enter the
-    // cache, and RequestMemory still clears the live context on every exit.
-    static constexpr size_t max_system_state_bytes = 256 * 1024 * 1024;
-    std::string cached_system_text;
-    llama_tokens cached_system_tokens;
-    std::vector<uint8_t> cached_system_state;
-
-    void clear_system_cache() noexcept {
-        cached_system_text.clear();
-        cached_system_tokens.clear();
-        cached_system_state.clear();
     }
 };
 

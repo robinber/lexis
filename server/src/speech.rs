@@ -10,8 +10,8 @@ use std::{
 };
 
 use lexis_engine::{
-    AsrEngine, AsrLimits, AsrModel, AsrOutput, AsrRequest, AsrSession, Cohere, Control,
-    EngineError, Mode, TermBias,
+    AsrEngine, AsrModel, AsrOutput, AsrRequest, AsrSession, Cohere, Control, EngineError, Mode,
+    TermBias,
 };
 
 use crate::{
@@ -106,27 +106,6 @@ fn warmup_context(language: &str, pack: Option<&LanguagePack>) -> Result<String,
         ));
     }
     Ok(context_text(pack, WritingProfile::default()))
-}
-
-fn validate_bias(
-    terms: &[String],
-    bias: crate::config::TermBias,
-    limits: AsrLimits,
-) -> Result<(), SessionError> {
-    let bonus = |value: f32| value.is_finite() && value >= 0.0;
-    let valid_term = |term: &String| {
-        let trimmed = term.trim();
-        !trimmed.is_empty() && trimmed.len() < limits.max_context_bytes && !trimmed.contains('\0')
-    };
-    if [bias.strength, bias.start_score, bias.depth_scaling]
-        .into_iter()
-        .all(bonus)
-        && terms.iter().all(valid_term)
-    {
-        Ok(())
-    } else {
-        Err(decode_error(EngineError::InvalidInput("term bias")).into())
-    }
 }
 
 /// One session borrows its model and cancellation flag from the owner thread.
@@ -366,7 +345,15 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
             let speech = config.speech;
             let context = context_text(pack, profile);
             let engine = available.as_deref_mut().ok_or(SessionError::Terminated)?;
-            validate_bias(terms, speech.bias, engine.limits())?;
+            let favoured: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
+            TermBias {
+                terms: &favoured,
+                strength: speech.bias.strength,
+                start_score: speech.bias.start_score,
+                depth_scaling: speech.bias.depth_scaling,
+            }
+            .validate(engine.limits())
+            .map_err(decode_error)?;
             match engine.validate_context(&context, model_mode(mode), language, speech.max_tokens) {
                 Ok(()) => {}
                 Err(EngineError::ContextTooLong) => {
@@ -573,12 +560,21 @@ mod tests {
             LoadControl::default(),
         )?;
         let oversized = vec!["a".repeat(MockAsr::LIMITS.max_context_bytes)];
+        let over_term_limit = vec!["a".repeat(MockAsr::LIMITS.max_context_bytes - 7)];
         let mut factory = model.decoder_factory(&cancelled);
         assert!(
             factory(
                 TranscriptionMode::Clean,
                 WritingProfile::default(),
                 &oversized
+            )
+            .is_err()
+        );
+        assert!(
+            factory(
+                TranscriptionMode::Clean,
+                WritingProfile::default(),
+                &over_term_limit
             )
             .is_err()
         );

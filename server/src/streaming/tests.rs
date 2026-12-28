@@ -784,33 +784,6 @@ fn retry_decoder_reuses_prefix_buffer_and_preserves_cache_on_error() -> Result<(
 }
 
 #[test]
-fn all_quiet_non_zero_segment_skips_asr_on_commit() -> Result<(), StreamError> {
-    let room_tone = pcm_sample(20, 120 * FRAME);
-    let mut final_calls = 0usize;
-    let mut cfg = StreamConfig::new(segmenter(Policy::Pause)?);
-    cfg.first_preview_ms = None;
-    let updates = stream_packets(
-        chunk_irregular(&room_tone, &[FRAME_BYTES]),
-        cfg,
-        FnRecognizer(|_: &[u8], final_decode| {
-            if final_decode {
-                final_calls += 1;
-            }
-            Ok(DecodedSegment::normal("unexpected"))
-        }),
-        None,
-    )?;
-    assert_eq!(final_calls, 0);
-    let commit = updates
-        .iter()
-        .find(|u| u.kind == UpdateKind::Commit)
-        .expect("commit update");
-    assert_eq!(commit.status, SegmentStatus::QuietTail);
-    assert_eq!(commit.text, "");
-    Ok(())
-}
-
-#[test]
 fn invalid_preview_keeps_previous_draft_without_emitting_blank() -> Result<(), StreamError> {
     struct FlakyBackend {
         calls: usize,

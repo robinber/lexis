@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use lexis_protocol::{
     CorrectionStatus, FRAME_BYTES, MAX_AUDIO_MINUTES, MAX_SERVER_EVENT_BYTES, NS_PER_SAMPLE,
-    OpenRequest, ServerEvent,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -43,7 +42,6 @@ struct Session<'a> {
     socket: Socket,
     id: &'a Value,
     json: bool,
-    captured: Option<&'a mut Vec<ServerEvent>>,
     stdout: tokio::io::Stdout,
     stderr: TerminalWriter<io::Stderr>,
     preview: PreviewRenderer,
@@ -105,9 +103,13 @@ impl StopSignals {
 
     async fn recv_for_capture(&mut self, replay: bool) -> io::Result<StopAction> {
         tokio::select! {
-            res = self.interrupt.recv(), if !replay => {
+            res = self.interrupt.recv() => {
                 res.ok_or_else(|| io::Error::other("signal stream closed"))?;
-                Ok(StopAction::Interrupt)
+                Ok(if replay {
+                    StopAction::Terminate
+                } else {
+                    StopAction::Interrupt
+                })
             }
             res = self.terminate.recv() => {
                 res.ok_or_else(|| io::Error::other("signal stream closed"))?;
@@ -139,11 +141,13 @@ impl StopSignals {
     }
 
     async fn recv_for_capture(&mut self, replay: bool) -> io::Result<StopAction> {
-        if replay {
-            std::future::pending().await
-        } else {
-            self.recv().await
-        }
+        tokio::signal::ctrl_c().await.map(|()| {
+            if replay {
+                StopAction::Terminate
+            } else {
+                StopAction::Interrupt
+            }
+        })
     }
 
     async fn recv(&mut self) -> io::Result<StopAction> {
@@ -162,7 +166,6 @@ async fn open_session<'a>(
     json: bool,
     preview_display: PreviewDisplay,
     request: &'a Value,
-    captured: Option<&'a mut Vec<ServerEvent>>,
     mut mic: Option<&mut MicChild>,
 ) -> Result<Session<'a>> {
     if let Some(mic) = mic.as_deref_mut() {
@@ -179,7 +182,6 @@ async fn open_session<'a>(
         socket,
         id: &request["id"],
         json,
-        captured,
         stdout: tokio::io::stdout(),
         stderr: TerminalWriter::new(io::stderr(), io::stderr().is_terminal(), terminal_columns()),
         preview: PreviewRenderer::new(preview_display),
@@ -218,31 +220,6 @@ async fn open_session<'a>(
     Ok(session)
 }
 
-pub(super) async fn replay_events(
-    url: &str,
-    request: &OpenRequest,
-    pcm: &[u8],
-) -> Result<Vec<ServerEvent>> {
-    let request_json = serde_json::to_value(request).context("could not encode open request")?;
-    let mut signals = StopSignals::new()?;
-    let mut events = Vec::new();
-    let mut session = open_session(
-        url,
-        false,
-        PreviewDisplay::Replace,
-        &request_json,
-        Some(&mut events),
-        None,
-    )
-    .await?;
-    session.capture(pcm, true, &mut signals).await?;
-    session.send(Message::text(r#"{"op":"finish"}"#)).await?;
-    timeout(FINISH_WAIT, session.finish(request.correction))
-        .await
-        .context("transcription timed out")??;
-    Ok(events)
-}
-
 pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) -> Result<()> {
     let mut signals = StopSignals::new()?;
     // Start FFmpeg before opening the WebSocket so missing FFmpeg or an invalid
@@ -264,7 +241,6 @@ pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) ->
             args.json,
             args.preview_display,
             request,
-            None,
             mic.as_mut(),
         ) => res,
     };
@@ -343,11 +319,6 @@ impl Session<'_> {
     }
 
     async fn emit(&mut self, event: &Value) -> Result<()> {
-        if let Some(captured) = self.captured.as_deref_mut() {
-            let typed: ServerEvent =
-                serde_json::from_value(event.clone()).context("invalid typed server event")?;
-            captured.push(typed);
-        }
         if self.json {
             write_output(&mut self.stdout, &event.to_string()).await?;
         }
@@ -471,14 +442,6 @@ impl Session<'_> {
                     ensure!(event["status"] == "normal", "unexpected end status");
                     let (text, final_ms) = transcript.context("incomplete dictation")?;
                     ensure!(event["end"] == self.samples, "audio sample count mismatch");
-                    if self.captured.is_some() {
-                        self.emit(&event).await?;
-                        ensure!(
-                            !self.needs_review,
-                            "a segment needs review before the transcript can be used"
-                        );
-                        return Ok(());
-                    }
                     let preview = self.first_preview.map(|at| ms(first, at));
                     if !self.json {
                         ensure!(

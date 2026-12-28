@@ -147,6 +147,17 @@ fn segmentation_and_streaming() -> Result<()> {
         let total_observed: usize = observed_frames.iter().map(|&(n, _)| n).sum();
         assert_eq!(total_observed, sc.pcm.len(), "scenario {}", sc.name);
 
+        if matches!(
+            sc.name,
+            "quiet_tail_1601_negative" | "limit_then_quiet_negative"
+        ) {
+            assert!(
+                updates.iter().all(|u| u.status != SegmentStatus::QuietTail),
+                "scenario {} unexpectedly emitted quiet_tail",
+                sc.name
+            );
+        }
+
         let commits: Vec<Value> = updates
             .into_iter()
             .filter(|u| u.kind != UpdateKind::Preview)

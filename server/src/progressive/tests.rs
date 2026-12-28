@@ -272,17 +272,6 @@ fn only_a_finished_answer_that_keeps_every_literal_is_used() {
             "{output:?}"
         );
     }
-
-    let long_raw = "This is a fairly long dictated sentence for testing.";
-    assert_eq!(
-        validate_correction_output(long_raw, "Short reply.", true),
-        (long_raw.to_owned(), CorrectionStatus::Invalid)
-    );
-    let verbose = format!("{long_raw} {}", "extra ".repeat(25));
-    assert_eq!(
-        validate_correction_output(long_raw, &verbose, true),
-        (long_raw.to_owned(), CorrectionStatus::Invalid)
-    );
 }
 
 #[test]

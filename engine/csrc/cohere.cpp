@@ -172,10 +172,9 @@ struct ElisionPrefix {
 };
 
 std::vector<ElisionPrefix> elision_prefixes(const llama_vocab * vocab) {
-    static constexpr std::array<const char *, 16> raw_prefixes{
-        "x'", "l'", "d'", "c'", "s'", "n'", "j'", "qu'",
-        "x\xE2\x80\x99", "l\xE2\x80\x99", "d\xE2\x80\x99", "c\xE2\x80\x99",
-        "s\xE2\x80\x99", "n\xE2\x80\x99", "j\xE2\x80\x99", "qu\xE2\x80\x99",
+    static constexpr std::array<const char *, 2> raw_prefixes{
+        "x'",
+        "x\xE2\x80\x99",
     };
     std::vector<ElisionPrefix> result;
     result.reserve(raw_prefixes.size());
@@ -277,7 +276,6 @@ struct lexis_cohere {
         auto cp = llama_context_default_params();
         cp.n_ctx = cp.n_batch = cp.n_ubatch = static_cast<uint32_t>(context_size);
         // Note: llama-context.cpp overrides n_outputs_max to n_batch for encoder-decoder models.
-        cp.n_outputs_max = static_cast<uint32_t>(max_tokens);
         cp.n_seq_max = 1;
         cp.n_threads = cp.n_threads_batch = threads;
         ctx.reset(llama_init_from_model(model.get(), cp));
@@ -416,9 +414,16 @@ struct lexis_cohere {
                 lexis::fail(LEXIS_ERROR, "Cannot prepare Cohere encoder batch");
             }
         }
-        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) != 0) {
+        const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get());
+        if (rc != 0) {
+            // llama_process returns 2 when aborted via the abort callback.
+            if (rc == 2) {
+                lexis::check(control);
+                lexis::fail(LEXIS_CANCELLED, "Request cancelled");
+            }
             lexis::fail(LEXIS_ERROR, "Cohere encoder state transfer failed");
         }
+        lexis::check(control);
         cached_pcm.assign(req.pcm, req.pcm + req.samples);
     }
 
@@ -452,7 +457,13 @@ struct lexis_cohere {
 
     const float * evaluate(lexis_control control) {
         lexis::check(control);
-        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (rc != 0) {
+            // llama_process returns 2 when aborted via the abort callback.
+            if (rc == 2) {
+                lexis::check(control);
+                lexis::fail(LEXIS_CANCELLED, "Request cancelled");
+            }
             lexis::fail(LEXIS_ERROR, "Cohere decode failed");
         }
         lexis::check(control);

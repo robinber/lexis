@@ -991,3 +991,81 @@ async fn sigterm_on_microphone_terminates_ffmpeg_child() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigint_during_wav_replay_exits_promptly() -> Result<()> {
+    let dir = TempDirGuard::create("sigint-wav")?;
+    let wav_path = dir.path().join("long.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&wav_path, spec)?;
+    for _ in 0..(16_000 * 5) {
+        writer.write_sample(0x0123_i16)?;
+    }
+    writer.finalize()?;
+
+    let outcome = timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .arg("--wav")
+            .arg(&wav_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = support::spawn(&mut command)?;
+        let cli_pid = child.id().context("no cli pid")?;
+
+        let server = async {
+            let mut ws = accept_async(listener.accept().await?.0).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            ws.send(Message::text(
+                json!({
+                    "kind": "opened",
+                    "id": open["id"],
+                    "mode": "clean",
+                    "correction": false,
+                    "dictionary_size": 0,
+                })
+                .to_string(),
+            ))
+            .await?;
+            let first = ws.next().await.context("audio")??;
+            assert!(matches!(first, Message::Binary(_)));
+            let status = support::status(
+                Command::new("/bin/kill")
+                    .arg("-INT")
+                    .arg(cli_pid.to_string()),
+            )
+            .await?;
+            assert!(status.success());
+            let _ = ws.next().await;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let started = std::time::Instant::now();
+        let (server_res, output) = tokio::join!(server, child.wait_with_output());
+        let elapsed = started.elapsed();
+        server_res?;
+        Ok::<_, anyhow::Error>((elapsed, output?))
+    })
+    .await;
+
+    let (elapsed, output) = outcome??;
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "CLI took {elapsed:?} to exit on SIGINT during WAV replay"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("interrupted"), "{stderr}");
+    Ok(())
+}
