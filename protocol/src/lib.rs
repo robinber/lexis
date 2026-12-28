@@ -40,6 +40,9 @@ pub const MAX_ID_BYTES: usize = 128;
 pub const MAX_DICTIONARY_TERMS: usize = 512;
 /// Longest dictionary term, in UTF-8 bytes.
 pub const MAX_TERM_BYTES: usize = 256;
+/// Most replacement pairs in a session. Each form of a pair is bounded like
+/// a dictionary term.
+pub const MAX_REPLACEMENTS: usize = 512;
 /// Shortest preview interval a session may request, in milliseconds.
 pub const MIN_PREVIEW_MS: u32 = 20;
 

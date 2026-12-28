@@ -1,6 +1,6 @@
 //! Dictation session state machine coordinating segmentation, ASR, and proofreading.
 
-use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, error::Error, fmt, sync::Arc};
 
 use crate::{
     config::{Config, Preview},
@@ -10,6 +10,7 @@ use crate::{
         ContextTooLong, PromptError, TranscriptionMode, WritingProfile, is_valid_dictionary,
         with_profile,
     },
+    replacements::{Replacement, ReplacementError, Replacements},
     streaming::{
         AudioObserver, FRAME_BYTES, SegmentRecognizer, StreamConfig, StreamError, StreamProcessor,
         Update, UpdateKind,
@@ -33,6 +34,8 @@ pub struct SessionConfig {
     pub correction: bool,
     /// Caller-supplied session dictionary terms.
     pub dictionary: Vec<String>,
+    /// Caller-supplied pairs rewriting heard forms in recognized text.
+    pub replacements: Vec<Replacement>,
     /// Interval between previews, in milliseconds.
     pub preview_ms: u32,
     /// Delay before the first preview of a segment, or `preview_ms` when `None`.
@@ -51,6 +54,7 @@ impl SessionConfig {
             mode: TranscriptionMode::default(),
             correction: false,
             dictionary: Vec::new(),
+            replacements: Vec::new(),
             preview_ms: preview.interval_ms,
             first_preview_ms: Some(preview.first_ms),
         }
@@ -68,6 +72,8 @@ pub enum SessionEvent {
         dictionary_size: usize,
         /// Count of profile terms added to the session dictionary.
         profile_terms_added: usize,
+        /// Count of caller-supplied replacement pairs.
+        replacement_count: usize,
         /// Active transcription mode.
         mode: TranscriptionMode,
         /// Whether proofreading was requested.
@@ -128,6 +134,8 @@ pub enum SessionEvent {
 pub enum SessionError {
     /// Session dictionary is too long or holds an invalid term.
     InvalidVocabulary,
+    /// Replacement pairs were rejected.
+    InvalidReplacements(ReplacementError),
     /// Preview cadence was zero.
     InvalidPreviewInterval,
     /// Correction was requested when no proofreader backend is loaded.
@@ -150,6 +158,7 @@ impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidVocabulary => f.write_str("invalid session vocabulary"),
+            Self::InvalidReplacements(err) => write!(f, "invalid session replacements: {err}"),
             Self::InvalidPreviewInterval => f.write_str("preview intervals must be positive"),
             Self::CorrectionNotLoaded => {
                 f.write_str("correction requested but no proofreader is loaded")
@@ -170,6 +179,7 @@ impl Error for SessionError {
             Self::ContextTooLong(err) => err.source(),
             Self::Prompt(err) => err.source(),
             Self::Stream(err) => err.source(),
+            Self::InvalidReplacements(err) => Some(err),
             Self::InvalidVocabulary
             | Self::InvalidPreviewInterval
             | Self::CorrectionNotLoaded
@@ -262,6 +272,7 @@ pub struct DictationSession<R: SegmentRecognizer> {
     correction: bool,
     correction_ready: bool,
     terms: Vec<String>,
+    replacements: Replacements,
     stream: StreamProcessor<SessionRecognizer<R>>,
     window: Option<Arc<CorrectionWindow>>,
     pub(super) progressive: Option<Proofreader>,
@@ -310,6 +321,8 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         if !is_valid_dictionary(&config.dictionary) {
             return Err(SessionError::InvalidVocabulary);
         }
+        let replacements =
+            Replacements::new(&config.replacements).map_err(SessionError::InvalidReplacements)?;
         if config.preview_ms == 0 || config.first_preview_ms == Some(0) {
             return Err(SessionError::InvalidPreviewInterval);
         }
@@ -383,6 +396,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             id: config.id.clone(),
             dictionary_size: config.dictionary.len(),
             profile_terms_added: terms.len().saturating_sub(config.dictionary.len()),
+            replacement_count: replacements.len(),
             mode: config.mode,
             correction: config.correction,
             correction_ready,
@@ -394,6 +408,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             correction: config.correction,
             correction_ready,
             terms,
+            replacements,
             stream,
             window,
             progressive,
@@ -421,9 +436,13 @@ impl<R: SegmentRecognizer> DictationSession<R> {
 
     fn handle_stream_update(
         &mut self,
-        event: Update,
+        mut event: Update,
         emit: &mut impl FnMut(SessionEvent),
     ) -> Result<(), SessionError> {
+        // Previews, commits and the proofreader must all see the same rewritten text.
+        if let Cow::Owned(text) = self.replacements.apply(&event.text) {
+            event.text = text;
+        }
         self.stream.recognizer_mut().observe(&event);
         if let Some(progressive) = self.progressive.as_mut() {
             progressive.observe(&event);
@@ -490,6 +509,12 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             } else {
                 (raw.clone(), CorrectionStatus::Disabled)
             };
+        // A correction that rewrites a written form loses the whole proofread.
+        let (text, status) = if text != raw && !self.replacements.preserved(&raw, &text) {
+            (raw.clone(), CorrectionStatus::ProtectedValue)
+        } else {
+            (text, status)
+        };
 
         if self.window.as_ref().is_some_and(|w| w.is_cancelled()) {
             return self.abort_checked(emit);

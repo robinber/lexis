@@ -799,3 +799,78 @@ async fn oversized_utf8_split_dictionary_reports_size_limit() -> Result<()> {
     assert!(!stderr.contains("UTF-8"), "{stderr}");
     Ok(())
 }
+
+#[tokio::test]
+async fn replacement_pairs_reach_the_server_and_must_be_acknowledged() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("lexis-cli-pairs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    wav(&dir.join("speech"), 16_000)?;
+    fs::write(
+        dir.join("pairs"),
+        "\u{feff} Zorka = Zorca \r\n\ntango delta=TangoDelta\n",
+    )?;
+
+    // Port 9 keeps a malformed request away from any local worker.
+    let malformed = support::output(
+        Command::new(CLI)
+            .args(["--url", "ws://127.0.0.1:9/v1/dictation", "--wav"])
+            .arg(dir.join("speech"))
+            .args(["--replacement", "Zorka"]),
+    )
+    .await?;
+    assert_eq!(malformed.status.code(), Some(1));
+    let stderr = String::from_utf8(malformed.stderr)?;
+    assert!(stderr.contains("HEARD=WRITTEN"), "{stderr}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut command = Command::new(CLI);
+    command
+        .arg("--url")
+        .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+        .arg("--wav")
+        .arg(dir.join("speech"))
+        .arg("--replacements")
+        .arg(dir.join("pairs"))
+        .args(["--replacement", "a=b=c"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = support::spawn(&mut command)?;
+    let server = async {
+        let mut ws = accept_async(listener.accept().await?.0).await?;
+        let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+        assert_eq!(open.as_object().map(serde_json::Map::len), Some(7));
+        assert_eq!(
+            open["replacements"],
+            json!([
+                {"heard": "Zorka", "written": "Zorca"},
+                {"heard": "tango delta", "written": "TangoDelta"},
+                {"heard": "a", "written": "b=c"},
+            ])
+        );
+        ws.send(Message::text(
+            json!({
+                "kind": "opened", "id": open["id"], "mode": "clean", "correction": false,
+                "dictionary_size": 0, "replacement_count": 2
+            })
+            .to_string(),
+        ))
+        .await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (served, output) = timeout(Duration::from_secs(20), async {
+        tokio::join!(server, child.wait_with_output())
+    })
+    .await?;
+    let _ = fs::remove_dir_all(&dir);
+    served?;
+    let output = output?;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("session settings differ from the request"),
+        "{stderr}"
+    );
+    Ok(())
+}

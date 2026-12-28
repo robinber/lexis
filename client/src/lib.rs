@@ -12,9 +12,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use clap::{ArgGroup, Parser};
 use lexis_protocol::{
-    DEFAULT_PORT, DICTATION_PATH, MAX_AUDIO_SAMPLES, MAX_DICTIONARY_TERMS, MAX_TERM_BYTES,
-    MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, SAMPLE_RATE, TranscriptionMode, WritingProfile,
-    is_valid_term,
+    DEFAULT_PORT, DICTATION_PATH, MAX_AUDIO_SAMPLES, MAX_DICTIONARY_TERMS, MAX_REPLACEMENTS,
+    MAX_TERM_BYTES, MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, SAMPLE_RATE, TranscriptionMode,
+    WritingProfile, is_valid_term,
 };
 use preview::PreviewDisplay;
 use serde_json::{Value, json};
@@ -61,33 +61,43 @@ struct Args {
     /// Add a dictionary term. Repeat for each term.
     #[arg(long, allow_hyphen_values = true)]
     term: Vec<String>,
+    /// Read replacement pairs from a UTF-8 file with one HEARD=WRITTEN pair per line.
+    #[arg(long)]
+    replacements: Option<PathBuf>,
+    /// Write WRITTEN wherever the server recognizes HEARD. Repeat for each HEARD=WRITTEN pair.
+    #[arg(long, allow_hyphen_values = true)]
+    replacement: Vec<String>,
     /// Write one JSON event per line.
     #[arg(long)]
     json: bool,
 }
 
+fn read_list(path: Option<&PathBuf>, kind: &str) -> Result<String> {
+    let Some(path) = path else {
+        return Ok(String::new());
+    };
+    let mut bytes = Vec::new();
+    File::open(path)
+        .with_context(|| format!("could not open {kind} {path:?}"))?
+        .take(MAX_OPEN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {kind} {path:?}"))?;
+    ensure!(bytes.len() <= MAX_OPEN, "{kind} exceeds 64 KiB");
+    String::from_utf8(bytes).with_context(|| format!("could not read UTF-8 {kind} {path:?}"))
+}
+
+fn entries<'a>(file: &'a str, flags: &'a [String]) -> impl Iterator<Item = &'a str> {
+    file.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .chain(flags.iter().map(|s| s.trim()))
+}
+
 impl Args {
     fn request(&self) -> Result<Value> {
-        let file_terms = if let Some(path) = &self.dictionary {
-            let mut bytes = Vec::new();
-            File::open(path)
-                .with_context(|| format!("could not open dictionary {path:?}"))?
-                .take(MAX_OPEN as u64 + 1)
-                .read_to_end(&mut bytes)
-                .with_context(|| format!("could not read dictionary {path:?}"))?;
-            ensure!(bytes.len() <= MAX_OPEN, "dictionary exceeds 64 KiB");
-            String::from_utf8(bytes)
-                .with_context(|| format!("could not read UTF-8 dictionary {path:?}"))?
-        } else {
-            String::new()
-        };
-        let terms: Vec<_> = file_terms
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .chain(self.term.iter().map(|s| s.trim()))
-            .collect();
+        let file_terms = read_list(self.dictionary.as_ref(), "dictionary")?;
+        let terms: Vec<_> = entries(&file_terms, &self.term).collect();
         ensure!(
             terms.len() <= MAX_DICTIONARY_TERMS,
             "each dictation supports up to {MAX_DICTIONARY_TERMS} terms"
@@ -98,6 +108,22 @@ impl Args {
                 "each term must contain 1 to {MAX_TERM_BYTES} bytes and no control characters"
             );
         }
+        let file_pairs = read_list(self.replacements.as_ref(), "replacements")?;
+        let pairs = entries(&file_pairs, &self.replacement)
+            .map(|entry| {
+                let (heard, written) = entry.split_once('=').unwrap_or((entry, ""));
+                let (heard, written) = (heard.trim(), written.trim());
+                ensure!(
+                    is_valid_term(heard) && is_valid_term(written),
+                    "each replacement must be HEARD=WRITTEN with 1 to {MAX_TERM_BYTES} bytes per form and no control characters"
+                );
+                Ok(json!({"heard": heard, "written": written}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            pairs.len() <= MAX_REPLACEMENTS,
+            "each dictation supports up to {MAX_REPLACEMENTS} replacements"
+        );
         let mut request = json!({
             "op": "open", "id": format!("cli-{}", std::process::id()),
             "profile": self.profile, "mode": self.mode, "correction": self.correction,
@@ -105,6 +131,10 @@ impl Args {
         });
         if let Some(interval) = self.preview_ms {
             request["preview_ms"] = interval.into();
+        }
+        // Servers without replacement support reject the unknown field.
+        if !pairs.is_empty() {
+            request["replacements"] = pairs.into();
         }
         ensure!(
             request.to_string().len() <= MAX_OPEN,

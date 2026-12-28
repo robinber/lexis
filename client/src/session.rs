@@ -213,7 +213,11 @@ pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) ->
                 == request["dictionary"]
                     .as_array()
                     .map(Vec::len)
-                    .context("invalid dictionary")?,
+                    .context("invalid dictionary")?
+            && request
+                .get("replacements")
+                .and_then(Value::as_array)
+                .is_none_or(|pairs| opened["replacement_count"] == pairs.len()),
         "session settings differ from the request"
     );
     timeout(WAIT, session.emit(&opened))

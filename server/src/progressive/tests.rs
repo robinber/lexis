@@ -1272,3 +1272,101 @@ fn session_error_reports_each_cause_once() {
         "decode error: boom"
     );
 }
+
+#[test]
+fn replacements_rewrite_every_update_and_guard_the_proofread() -> Result<(), SessionError> {
+    use crate::replacements::{Replacement, ReplacementError};
+
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    let pair = |heard: &str, written: &str| Replacement {
+        heard: heard.to_owned(),
+        written: written.to_owned(),
+    };
+    let rewritten = "Open Zorca and the TangoDelta";
+    for (proofread, expected, status) in [
+        (
+            "Open Zorca and the TangoDelta.",
+            "Open Zorca and the TangoDelta.",
+            CorrectionStatus::Ok,
+        ),
+        (
+            "Open the zebra and the TangoDelta.",
+            rewritten,
+            CorrectionStatus::ProtectedValue,
+        ),
+    ] {
+        let proofread_inputs = Arc::new(Mutex::new(Vec::new()));
+        let inputs = Arc::clone(&proofread_inputs);
+        let backend = Arc::new(FnBackend(
+            move |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                inputs.lock().unwrap().push(raw.to_owned());
+                Ok((proofread.to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+        let mut cfg = SessionConfig::new("pairs");
+        cfg.mode = TranscriptionMode::Verbatim;
+        cfg.correction = true;
+        cfg.replacements = vec![pair("zorka", "Zorca"), pair("tango delta", "TangoDelta")];
+        let mut events = Vec::new();
+        let mut session = open_session(
+            cfg,
+            &BTreeMap::new(),
+            |_m, _p, _t| {
+                Ok(ConstDecoder(DecodedSegment::normal(
+                    "Open Zorka and the Tango  delta",
+                )))
+            },
+            Some(backend as Arc<dyn ProofreadBackend>),
+            Arc::new(FakeClock::new(1000)) as Arc<dyn Clock>,
+            Arc::new(Tracer::disabled()),
+            |ev| events.push(ev),
+        )?;
+        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+        session.finish(None, |ev| events.push(ev))?;
+
+        assert!(matches!(
+            events.first(),
+            Some(SessionEvent::Opened {
+                replacement_count: 2,
+                ..
+            })
+        ));
+        let mut updates = 0;
+        for event in &events {
+            match event {
+                SessionEvent::Update { update, .. } if !update.text.is_empty() => {
+                    assert_eq!(update.text, rewritten);
+                    updates += 1;
+                }
+                SessionEvent::Raw { text, .. } => assert_eq!(text, rewritten),
+                SessionEvent::Final {
+                    text,
+                    status: actual,
+                    ..
+                } => assert_eq!((text.as_str(), *actual), (expected, status)),
+                _ => {}
+            }
+        }
+        assert!(updates > 0);
+        assert_eq!(*proofread_inputs.lock().unwrap(), [rewritten]);
+    }
+
+    let mut invalid = SessionConfig::new("invalid-pairs");
+    invalid.replacements = vec![pair("...", "x")];
+    let opened = open_session(
+        invalid,
+        &BTreeMap::new(),
+        |_m, _p, _t| Ok(ConstDecoder(DecodedSegment::normal("x"))),
+        None,
+        Arc::new(FakeClock::new(1000)) as Arc<dyn Clock>,
+        Arc::new(Tracer::disabled()),
+        |_| {},
+    );
+    assert!(matches!(
+        opened,
+        Err(SessionError::InvalidReplacements(
+            ReplacementError::InvalidForm
+        ))
+    ));
+    Ok(())
+}

@@ -7,6 +7,7 @@ pub mod literals;
 pub mod progressive;
 pub mod prompts;
 pub mod proofread;
+pub mod replacements;
 pub mod speech;
 pub mod streaming;
 pub mod text;
