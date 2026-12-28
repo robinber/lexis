@@ -148,20 +148,29 @@ fn blocked_right(text: &str, offset: usize, last: char) -> bool {
         .is_some_and(|ch| is_word_part(ch) || (is_compound_edge(last) && ch == last))
 }
 
+fn composed(text: &str) -> Cow<'_, str> {
+    ComposingNormalizer::new_nfc().normalize(text)
+}
+
+/// Whether `written` spells something, unlike a lone punctuation mark.
+fn is_spelled(written: &str) -> bool {
+    written.chars().any(is_word)
+}
+
+/// Count `written` in NFC `text`. A spelled form counts between word
+/// boundaries. Punctuation attaches to words, so it counts anywhere.
 fn occurrences(text: &str, written: &str) -> usize {
-    let Some(first) = written.chars().next() else {
+    let mut edges = written.chars();
+    let Some(first) = edges.next() else {
         return 0;
     };
-    let Some(last) = written.chars().next_back() else {
-        return 0;
-    };
-    let normalized = ComposingNormalizer::new_nfc().normalize(text);
-    let haystack = normalized.as_ref();
-    haystack
-        .match_indices(written)
+    let last = edges.next_back().unwrap_or(first);
+    let spelled = is_spelled(written);
+    text.match_indices(written)
         .filter(|(start, found)| {
-            !blocked_left(haystack, *start, first)
-                && !blocked_right(haystack, start + found.len(), last)
+            !spelled
+                || !(blocked_left(text, *start, first)
+                    || blocked_right(text, start + found.len(), last))
         })
         .count()
 }
@@ -229,9 +238,18 @@ impl Replacements {
         self.rules.is_empty()
     }
 
-    /// Iterate over the validated written forms in insertion order.
-    pub fn written_forms(&self) -> impl Iterator<Item = &str> {
-        self.rules.iter().map(|rule| rule.written.as_str())
+    /// Spelled written forms that `text` contains, in insertion order.
+    #[must_use]
+    pub fn written_in(&self, text: &str) -> Vec<&str> {
+        if self.rules.is_empty() {
+            return Vec::new();
+        }
+        let text = composed(text);
+        self.rules
+            .iter()
+            .map(|rule| rule.written.as_str())
+            .filter(|written| is_spelled(written) && occurrences(&text, written) > 0)
+            .collect()
     }
 
     fn match_at(&self, text: &str, units: &[Unit], at: usize) -> Option<(usize, &str)> {
@@ -308,12 +326,19 @@ impl Replacements {
 
     /// Whether `corrected` contains each written form as often as `raw` does.
     ///
-    /// Written forms are compared exactly, including case, as whole words.
+    /// Spelled forms are compared exactly, including case, as whole words.
+    /// A correction may add punctuation, but not remove a dictated mark.
     #[must_use]
     pub fn preserved(&self, raw: &str, corrected: &str) -> bool {
-        self.rules
-            .iter()
-            .all(|rule| occurrences(raw, &rule.written) == occurrences(corrected, &rule.written))
+        if self.rules.is_empty() {
+            return true;
+        }
+        let (raw, corrected) = (composed(raw), composed(corrected));
+        self.rules.iter().all(|rule| {
+            let before = occurrences(&raw, &rule.written);
+            let after = occurrences(&corrected, &rule.written);
+            before == after || (before < after && !is_spelled(&rule.written))
+        })
     }
 }
 
@@ -509,9 +534,42 @@ mod tests {
             .collect();
         let set = Replacements::new(&many).expect("valid 512-rule set");
         assert_eq!(set.len(), MAX_REPLACEMENTS);
-        assert_eq!(set.written_forms().count(), MAX_REPLACEMENTS);
-        assert_eq!(set.written_forms().next(), Some("W0"));
-        assert_eq!(set.written_forms().last(), Some("W511"));
         assert_eq!(set.apply("mot0 mot255 mot511"), "W0 W255 W511");
+        assert_eq!(set.written_in("W511, then W0"), ["W0", "W511"]);
+    }
+
+    #[test]
+    fn a_correction_may_attach_or_add_punctuation_but_not_drop_it() {
+        for (written, raw, corrected) in [
+            (",", "bonjour , paul", "Bonjour, Paul."),
+            ("?", "tu viens ?", "Tu viens?"),
+            (":", "voici : la liste", "Voici: la liste"),
+            ("%", "dix %", "10%"),
+            ("€", "10 €", "10€"),
+            ("-", "peut - être", "Peut-être"),
+            ("(", "foo ( bar", "foo(bar"),
+            ("/", "src / main", "src/main"),
+        ] {
+            let rules = rules(&[("mark", written)]);
+            assert!(rules.preserved(raw, corrected), "{written}");
+            assert!(rules.preserved("a b", corrected), "{written}");
+            assert!(!rules.preserved(raw, "a b"), "{written}");
+        }
+    }
+
+    #[test]
+    fn only_spelled_forms_found_in_the_text_are_listed() {
+        let rules = rules(&[
+            ("comma", ","),
+            ("see plus plus", "C++"),
+            ("zorka", "Zorca"),
+            ("cafe", "caf\u{e9}"),
+        ]);
+        assert_eq!(
+            rules.written_in("Zorca, cafe\u{301}, C++"),
+            ["C++", "Zorca", "caf\u{e9}"]
+        );
+        assert!(rules.written_in("zorca, Zorcas, C+++").is_empty());
+        assert!(Replacements::default().written_in("Zorca").is_empty());
     }
 }

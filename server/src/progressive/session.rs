@@ -1,14 +1,6 @@
 //! Dictation session state machine coordinating segmentation, ASR, and proofreading.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashSet},
-    error::Error,
-    fmt,
-    sync::Arc,
-};
-
-use lexis_protocol::MAX_DICTIONARY_TERMS;
+use std::{borrow::Cow, collections::BTreeMap, error::Error, fmt, sync::Arc};
 
 use crate::{
     config::{Config, Preview},
@@ -23,7 +15,6 @@ use crate::{
         AudioObserver, FRAME_BYTES, SegmentRecognizer, SegmentStatus, StreamConfig, StreamError,
         StreamProcessor, Update, UpdateKind,
     },
-    text::casefold,
 };
 
 use super::{
@@ -263,24 +254,6 @@ enum SessionState {
     Errored,
 }
 
-fn with_replacement_hints(terms: &[String], replacements: &Replacements) -> Vec<String> {
-    let mut result = terms.to_vec();
-    if replacements.is_empty() || result.len() >= MAX_DICTIONARY_TERMS {
-        return result;
-    }
-    let mut seen: HashSet<String> = result.iter().map(|term| casefold(term)).collect();
-    for written in replacements.written_forms() {
-        if result.len() >= MAX_DICTIONARY_TERMS {
-            break;
-        }
-        let key = casefold(written);
-        if seen.insert(key) {
-            result.push(written.to_owned());
-        }
-    }
-    result
-}
-
 /// Coordinate the lifetime of a single dictation.
 ///
 /// Owns all per-session state (segmenter, decoder, optional progressive
@@ -292,7 +265,6 @@ pub struct DictationSession<R: SegmentRecognizer> {
     correction: bool,
     correction_ready: bool,
     terms: Vec<String>,
-    proofread_terms: Vec<String>,
     replacements: Arc<Replacements>,
     stream: StreamProcessor<SessionRecognizer<R>>,
     window: Option<Arc<CorrectionWindow>>,
@@ -375,7 +347,6 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             }
             Err(other) => return Err(other),
         };
-        let proofread_terms = with_replacement_hints(&terms, &replacements);
 
         let recognizer = if tracer.enabled() {
             SessionRecognizer::Timed(Timings::new(decoder, &terms, Arc::clone(&tracer)))
@@ -416,7 +387,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             {
                 Some(Proofreader::new(
                     Arc::clone(win),
-                    proofread_terms.clone(),
+                    terms.clone(),
                     config.profile,
                     pack,
                 )?)
@@ -440,7 +411,6 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             correction: config.correction,
             correction_ready,
             terms,
-            proofread_terms,
             replacements,
             stream,
             window,
@@ -545,7 +515,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             } else if let Some(progressive) = self.progressive.as_mut() {
                 progressive.apply(&raw)
             } else if let Some(window) = &self.window {
-                window.apply(&raw, &self.proofread_terms, self.profile)
+                window.apply(&raw, &self.terms, self.profile)
             } else {
                 (raw.clone(), CorrectionStatus::Disabled)
             };

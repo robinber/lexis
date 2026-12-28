@@ -1442,6 +1442,10 @@ fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
             heard: "tango".to_owned(),
             written: "TangoDelta".to_owned(),
         },
+        Replacement {
+            heard: "never heard".to_owned(),
+            written: "Unused".to_owned(),
+        },
     ];
     let mut events = Vec::new();
     let clock = Arc::new(FakeClock::new(1000));
@@ -1460,7 +1464,7 @@ fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
                 *guard = terms.to_vec();
             }
             Ok(ConstDecoder(DecodedSegment {
-                text: "see zorka".to_owned(),
+                text: "see zorka tango".to_owned(),
                 valid: true,
                 status: SegmentStatus::RetriedEmpty,
                 verified_tokens: 1,
@@ -1482,7 +1486,7 @@ fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
             .as_slice(),
         &["alpha", "Zorca"]
     );
-    // Replacement target `Zorca` deduplicates case-insensitively; `TangoDelta` is appended.
+    // `Zorca` is already a term, `TangoDelta` is written and `Unused` is not.
     assert_eq!(
         captured_proofread_terms
             .lock()
@@ -1495,7 +1499,7 @@ fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
         .iter()
         .find(|ev| ev["lexis_trace"] == "segment")
         .expect("segment event");
-    // Pre-replacement ASR text is "see zorka" (no "Zorca" hit).
+    // Pre-replacement ASR text is "see zorka tango" (no "Zorca" hit).
     assert_eq!(seg["dictionary_hits"], 0);
     let end = trace_events
         .iter()
