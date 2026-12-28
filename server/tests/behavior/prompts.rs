@@ -62,19 +62,11 @@ fn prompts_and_profiles() -> Result<()> {
         (vec!["  ".to_owned()], vec!["Rust".to_owned()]),
     ];
 
-    let context_cases: Vec<(Option<WritingProfile>, Vec<String>)> = vec![
-        (
-            Some(WritingProfile::Codex),
-            vec!["/trace".to_owned(), "/open".to_owned()],
-        ),
-        (
-            Some(WritingProfile::Terminal),
-            vec!["  /doc  ".to_owned(), "API REST".to_owned()],
-        ),
-        (Some(WritingProfile::Conversation), vec![]),
-        (None, vec!["  /doc  ".to_owned()]),
-        (None, vec![]),
-        (Some(WritingProfile::Codex), vec!["  ".to_owned()]),
+    let context_cases = [
+        Some(WritingProfile::Codex),
+        Some(WritingProfile::Terminal),
+        Some(WritingProfile::Conversation),
+        None,
     ];
 
     let correction_cases = [
@@ -105,15 +97,14 @@ fn prompts_and_profiles() -> Result<()> {
         .iter()
         .map(|(terms, additions)| outcome(with_profile(terms, additions)))
         .collect();
-    // A context without a pack is the dictionary alone, whatever the profile.
+    // Without a pack the context is empty, whatever the profile.
     let pack = french();
     let contexts: Vec<Value> = context_cases
         .iter()
-        .map(|(profile, terms)| {
-            outcome(context_text(
+        .map(|profile| {
+            json!(context_text(
                 profile.map(|_| &*pack),
-                profile.unwrap_or_default(),
-                terms,
+                profile.unwrap_or_default()
             ))
         })
         .collect();

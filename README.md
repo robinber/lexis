@@ -2,9 +2,9 @@
 
 Local voice dictation with per-session dictionaries. A macOS Rust CLI
 (`lexis-cli`) streams 16 kHz PCM16 audio to `lexis-server` over WebSocket.
-The server runs a speech model through llama.cpp on an NVIDIA GPU, with an
-optional LoRA adapter and an optional chat model that proofreads the
-transcript.
+The server runs a speech model through llama.cpp on an NVIDIA GPU and
+favours the terms of the dictionary while decoding. An optional chat model
+proofreads the transcript.
 
 Lexis is a research prototype. The speech engine supports Cohere Transcribe 2
 and proofreading has been run with Qwen3.5-4B. Both were validated on one
@@ -61,7 +61,7 @@ LEXIS_LANGUAGE=fr \
 bash docker/start.sh
 ```
 
-Add `LEXIS_ADAPTER` for a GGUF LoRA, `LEXIS_PROOFREADER` for proofreading and
+Add `LEXIS_PROOFREADER` for proofreading and
 `LEXIS_CONFIG` for a [tuning file](docs/usage.md#tuning). French is the only
 bundled writing pack. Use `LEXIS_LANGUAGE_PACK` to supply
 [another one](docs/usage.md#writing-resources).
@@ -96,8 +96,10 @@ the behaviour tests live in JSON snapshots that
 - **Single active session**: `lexis-server` admits one dictation session at a time and rejects concurrent clients while busy.
 - **Host-loopback publication, no auth/TLS**: Inside the container `lexis-server` listens on `0.0.0.0:8765` without authentication or TLS (while rejecting browser `Origin` headers), and [`docker/start.sh`](docker/start.sh) publishes on host loopback. Keep that loopback binding and use SSH on a trusted host.
 - **Logical session isolation**: Dropped or cancelled sessions abort active work and discard queued audio, drafts, transcripts and session dictionaries before the next session opens. Model state can persist in GPU memory until the container stops. Run a dedicated server per trusted user.
-- **External weights**: Speech, adapter and proofreading weights are not bundled in this repository.
+- **External weights**: Speech and proofreading weights are not bundled in this repository.
 
 ## License
 
 Lexis code and documentation are licensed under the [Apache License, Version 2.0](LICENSE) (matching `Cargo.toml`). External model weights and third-party datasets remain subject to their own licenses.
+
+The term biasing tree in [`engine/csrc/`](engine/csrc/) is adapted from [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, under the same license.

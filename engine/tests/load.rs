@@ -18,11 +18,11 @@ fn options(context_tokens: usize) -> ChatOptions<'static> {
 fn a_missing_speech_model_is_a_native_failure() {
     let missing = Path::new(MISSING);
     assert!(matches!(
-        Cohere::load(missing, missing, None),
+        Cohere::load(missing, missing),
         Err(EngineError::NativeFailure(_))
     ));
     assert_eq!(
-        Cohere::load(Path::new(""), missing, None).err(),
+        Cohere::load(Path::new(""), missing).err(),
         Some(EngineError::InvalidInput("model path"))
     );
 }

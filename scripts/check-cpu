@@ -11,6 +11,8 @@ if [[ -z ${LEXIS_NATIVE_DIR:-} ]]; then
     cmake -S engine -B "$LEXIS_NATIVE_DIR" -DCMAKE_BUILD_TYPE=Release \
         -DLLAMA_CPP_DIR="$PWD/engine/llama.cpp" -DGGML_CUDA=OFF > /dev/null
 fi
+cmake --build "$LEXIS_NATIVE_DIR" --target lexis_bias_test > /dev/null
+"$LEXIS_NATIVE_DIR/lexis_bias_test"
 export CARGO_BUILD_WARNINGS=deny
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings

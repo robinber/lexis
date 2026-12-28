@@ -24,7 +24,7 @@ mod ffi;
 #[cfg(any(test, feature = "test-support"))]
 pub use asr::MockAsr;
 pub use asr::{
-    AsrEngine, AsrLimits, AsrModel, AsrOutput, AsrRequest, AsrSession, Cohere, Mode,
+    AsrEngine, AsrLimits, AsrModel, AsrOutput, AsrRequest, AsrSession, Cohere, Mode, TermBias,
     is_language_identifier,
 };
 pub use control::{Control, EngineError};

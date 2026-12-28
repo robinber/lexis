@@ -11,6 +11,7 @@ use std::{
 
 use lexis_engine::{
     AsrEngine, AsrModel, AsrOutput, AsrRequest, AsrSession, Cohere, Control, EngineError, Mode,
+    TermBias,
 };
 
 use crate::{
@@ -75,6 +76,7 @@ fn warmup_asr(
                     language,
                     draft: &[],
                     max_tokens: speech.max_tokens,
+                    bias: TermBias::default(),
                 },
                 Control {
                     cancelled: Some(&stopped),
@@ -103,7 +105,7 @@ fn warmup_context(language: &str, pack: Option<&LanguagePack>) -> Result<String,
             "speech language and pack code differ".into(),
         ));
     }
-    context_text(pack, WritingProfile::default(), &[])
+    Ok(context_text(pack, WritingProfile::default()))
 }
 
 /// One session borrows its model and cancellation flag from the owner thread.
@@ -114,7 +116,7 @@ pub struct SpeechBackend<'a> {
     pack: Option<&'a LanguagePack>,
     profile: WritingProfile,
     mode: Mode,
-    max_tokens: usize,
+    speech: Speech,
 }
 
 impl RawBackend for SpeechBackend<'_> {
@@ -165,8 +167,8 @@ impl SpeechBackend<'_> {
         terms: &[String],
         draft: &[u32],
     ) -> Result<AsrOutput, StreamError> {
-        let context = context_text(self.pack, self.profile, terms)
-            .map_err(|error| StreamError::Decode(error.to_string()))?;
+        let context = context_text(self.pack, self.profile);
+        let favoured: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
         let stopped = || self.cancelled.load(Ordering::Acquire);
         self.session
             .transcribe(
@@ -176,7 +178,13 @@ impl SpeechBackend<'_> {
                     mode: self.mode,
                     language: self.language,
                     draft,
-                    max_tokens: self.max_tokens,
+                    max_tokens: self.speech.max_tokens,
+                    bias: TermBias {
+                        terms: &favoured,
+                        strength: self.speech.bias.strength,
+                        start_score: self.speech.bias.start_score,
+                        depth_scaling: self.speech.bias.depth_scaling,
+                    },
                 },
                 Control {
                     cancelled: Some(&stopped),
@@ -196,7 +204,7 @@ pub struct SpeechModel<M> {
 }
 
 impl SpeechModel<Cohere> {
-    /// Load both GGUF components, optionally apply the adapter and warm both modes.
+    /// Load both GGUF components and warm both modes.
     ///
     /// # Errors
     ///
@@ -204,14 +212,13 @@ impl SpeechModel<Cohere> {
     pub fn load(
         model: &Path,
         mmproj: &Path,
-        adapter: Option<&Path>,
         language: &str,
         pack: Option<Arc<LanguagePack>>,
         config: &Config,
         control: LoadControl<'_>,
     ) -> Result<Self, SessionError> {
         check_load_control(control)?;
-        let engine = Cohere::load(model, mmproj, adapter).map_err(decode_error)?;
+        let engine = Cohere::load(model, mmproj).map_err(decode_error)?;
         Self::new(engine, language, pack, config, control)
     }
 }
@@ -278,10 +285,10 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
         let pack = self.pack.as_deref();
         let config = &self.config;
         move |mode, profile, terms| {
-            let context = context_text(pack, profile, terms)?;
-            let max_tokens = config.speech.max_tokens;
+            let speech = config.speech;
+            let context = context_text(pack, profile);
             let engine = available.as_deref_mut().ok_or(SessionError::Terminated)?;
-            match engine.validate_context(&context, model_mode(mode), language, max_tokens) {
+            match engine.validate_context(&context, model_mode(mode), language, speech.max_tokens) {
                 Ok(()) => {}
                 Err(EngineError::ContextTooLong) => {
                     return Err(SessionError::ContextTooLong(ContextTooLong::new(
@@ -300,7 +307,7 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
                     pack,
                     profile,
                     mode: model_mode(mode),
-                    max_tokens,
+                    speech,
                 },
                 terms.to_vec(),
                 config.mode(mode).reuse_drafts,
@@ -331,7 +338,7 @@ mod tests {
             pack,
             profile: WritingProfile::Terminal,
             mode: Mode::Clean,
-            max_tokens: MockAsr::LIMITS.max_tokens,
+            speech: Speech::default(),
         })
     }
 
@@ -343,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_context_uses_the_selected_prefix_even_on_empty_dictionary_retry()
+    fn the_speech_context_is_the_selected_prefix_whatever_the_dictionary()
     -> Result<(), Box<dyn std::error::Error>> {
         let pack = pack("xx")?;
         assert!(warmup_context("yy", Some(&pack)).is_err());
@@ -361,7 +368,7 @@ mod tests {
             let retry = backend.transcribe(&[0.5], &[], &[])?;
             // MockAsr exposes the exact context as one token per scalar.
             let tokens = |s: &str| s.chars().map(|ch| u32::from(ch) + 1).collect::<Vec<_>>();
-            assert_eq!(first.prefix, tokens(&format!("{prefix}y.")));
+            assert_eq!(first.prefix, tokens(prefix));
             assert_eq!(retry.prefix, tokens(prefix));
             assert!(retry.cache_hit);
         }

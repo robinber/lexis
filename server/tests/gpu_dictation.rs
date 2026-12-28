@@ -42,7 +42,6 @@ struct Fixture {
     case: String,
     #[serde(default)]
     terms: Vec<String>,
-    generated_term_prefix: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -168,16 +167,6 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
         .last()
         .filter(|term| term.starts_with('/'))
         .ok_or("missing slash command")?;
-    let stem = fixtures
-        .get("clean_codex_too_long")?
-        .generated_term_prefix
-        .as_deref()
-        .ok_or("missing term prefix")?;
-    // Stay below the dictionary count and per-term byte limits while exceeding
-    // the decoder's token budget, so this must exercise the model's own check.
-    let oversized: Vec<_> = (0..256)
-        .map(|i| format!("{}{i:03}", stem.repeat(5)))
-        .collect();
     let clip = fs::read(replay.join("0.pcm"))?;
     let (preview, tail) = clip
         .get(..2 * SEGMENT)
@@ -194,7 +183,6 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
     let mut model = SpeechModel::load(
         &models.join("cohere-decoder-bf16.gguf"),
         &models.join("cohere-mmproj-bf16.gguf"),
-        Some(&models.join("prior-adapter.gguf")),
         "fr",
         Some(Arc::clone(&pack)),
         &tuning,
@@ -209,26 +197,11 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
     )?);
     let stop = AtomicBool::new(false);
     let mut events = Vec::new();
-    assert!(matches!(
-        open(
-            &mut model,
-            &stop,
-            &oversized,
-            &[],
-            native.clone(),
-            &shared,
-            &mut events
-        ),
-        Err(SessionError::ContextTooLong(_))
-    ));
-    assert!(events.is_empty());
-
-    // The oversized profile falls back to the caller's original dictionary.
     let mut session = open(
         &mut model,
         &stop,
         terms,
-        &oversized,
+        &[],
         native.clone(),
         &shared,
         &mut events,

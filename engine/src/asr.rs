@@ -22,6 +22,40 @@ pub struct AsrLimits {
     pub max_context_bytes: usize,
 }
 
+/// Written forms favoured by the decoder, independently of the context.
+#[derive(Clone, Copy, Default)]
+pub struct TermBias<'a> {
+    /// Forms to favour, each nonempty and without surrounding whitespace.
+    pub terms: &'a [&'a str],
+    /// Scale of every bonus, in logits. Zero disables the whole mechanism.
+    pub strength: f32,
+    /// Relative bonus of the first token of a term.
+    pub start_score: f32,
+    /// Relative bonus of each later token, before its depth bonus.
+    pub depth_scaling: f32,
+}
+
+impl TermBias<'_> {
+    fn validate(&self, limits: AsrLimits) -> Result<(), EngineError> {
+        let bonus = |value: f32| value.is_finite() && value >= 0.0;
+        let written = |term: &&str| {
+            !term.is_empty()
+                && term.trim() == *term
+                && term.len() < limits.max_context_bytes
+                && !term.contains('\0')
+        };
+        if [self.strength, self.start_score, self.depth_scaling]
+            .into_iter()
+            .all(bonus)
+            && self.terms.iter().all(written)
+        {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidInput("term bias"))
+        }
+    }
+}
+
 /// One complete audio segment. Dictionary and draft data are never implicit.
 #[derive(Clone, Copy)]
 pub struct AsrRequest<'a> {
@@ -37,6 +71,8 @@ pub struct AsrRequest<'a> {
     pub draft: &'a [u32],
     /// Maximum generated tokens, including EOS, within the model's limit.
     pub max_tokens: usize,
+    /// Terms favoured while decoding. The default favours none.
+    pub bias: TermBias<'a>,
 }
 
 impl fmt::Debug for AsrRequest<'_> {
@@ -46,6 +82,7 @@ impl fmt::Debug for AsrRequest<'_> {
             .field("mode", &self.mode)
             .field("draft_len", &self.draft.len())
             .field("max_tokens", &self.max_tokens)
+            .field("bias_terms", &self.bias.terms.len())
             .finish_non_exhaustive()
     }
 }
@@ -58,6 +95,7 @@ impl AsrRequest<'_> {
             return Err(EngineError::InvalidInput("PCM"));
         }
         validate_prompt(self.context, self.language, self.max_tokens, limits)?;
+        self.bias.validate(limits)?;
         self.draft = self.draft.get(..self.max_tokens).unwrap_or(self.draft);
         if self.draft.iter().any(|&id| i32::try_from(id).is_err()) {
             return Err(EngineError::InvalidInput("draft"));
@@ -399,7 +437,7 @@ impl Backend for MockAsr {
     }
 }
 
-/// Resident Cohere decoder, audio encoder, and optional GGUF LoRA adapter.
+/// Resident Cohere decoder and audio encoder.
 /// The owner thread must also run inference and release the model.
 #[derive(Debug)]
 pub struct Cohere {
@@ -407,18 +445,14 @@ pub struct Cohere {
 }
 
 impl Cohere {
-    /// Load the GGUF decoder, audio projector and an optional adapter at scale 1.
+    /// Load the GGUF decoder and audio projector.
     ///
     /// # Errors
     ///
     /// Returns an error if the paths are invalid or model loading fails.
-    pub fn load(
-        model: &std::path::Path,
-        mmproj: &std::path::Path,
-        adapter: Option<&std::path::Path>,
-    ) -> Result<Self, EngineError> {
+    pub fn load(model: &std::path::Path, mmproj: &std::path::Path) -> Result<Self, EngineError> {
         Ok(Self {
-            handle: crate::ffi::CohereHandle::load(model, mmproj, adapter)?,
+            handle: crate::ffi::CohereHandle::load(model, mmproj)?,
         })
     }
 }
@@ -530,6 +564,7 @@ mod tests {
             mode: Mode::Clean,
             draft: &[],
             max_tokens: 96,
+            bias: TermBias::default(),
         }
     }
 
@@ -701,6 +736,27 @@ mod tests {
             },
             AsrRequest {
                 draft: &[u32::MAX],
+                ..request()
+            },
+            AsrRequest {
+                bias: TermBias {
+                    terms: &["a", " b"],
+                    ..TermBias::default()
+                },
+                ..request()
+            },
+            AsrRequest {
+                bias: TermBias {
+                    strength: f32::NAN,
+                    ..TermBias::default()
+                },
+                ..request()
+            },
+            AsrRequest {
+                bias: TermBias {
+                    start_score: -1.0,
+                    ..TermBias::default()
+                },
                 ..request()
             },
             AsrRequest {

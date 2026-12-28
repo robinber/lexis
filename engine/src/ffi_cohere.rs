@@ -27,6 +27,11 @@ struct Request {
     draft: *const i32,
     draft_len: usize,
     max_tokens: usize,
+    terms: *const *const c_char,
+    term_count: usize,
+    strength: f32,
+    start_score: f32,
+    depth_scaling: f32,
 }
 
 #[derive(Default)]
@@ -51,7 +56,6 @@ unsafe extern "C" {
     fn lexis_cohere_open(
         model: *const c_char,
         mmproj: *const c_char,
-        adapter: *const c_char,
         out: *mut *mut c_void,
         error: *mut ErrorBuffer,
     ) -> c_int;
@@ -103,25 +107,18 @@ impl fmt::Debug for CohereHandle {
 }
 
 impl CohereHandle {
-    pub(crate) fn load(
-        model: &Path,
-        mmproj: &Path,
-        adapter: Option<&Path>,
-    ) -> Result<Self, EngineError> {
+    pub(crate) fn load(model: &Path, mmproj: &Path) -> Result<Self, EngineError> {
         let model = model_path(model)?;
         let mmproj = model_path(mmproj)?;
-        let adapter = adapter.map(model_path).transpose()?;
-        let adapter_ptr = adapter.as_ref().map_or(ptr::null(), |path| path.as_ptr());
         let mut handle = ptr::null_mut();
         let mut error = ErrorBuffer::new();
-        // SAFETY: All paths are stable C strings for this call. The optional
-        // adapter may be null. The distinct out parameters are writable and
-        // the ABI transfers ownership only on success.
+        // SAFETY: Both paths are stable C strings for this call. The distinct
+        // out parameters are writable and the ABI transfers ownership only on
+        // success.
         status(unsafe {
             lexis_cohere_open(
                 model.as_ptr(),
                 mmproj.as_ptr(),
-                adapter_ptr,
                 &raw mut handle,
                 &raw mut error,
             )
@@ -187,6 +184,13 @@ impl CohereHandle {
             .map(i32::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| EngineError::InvalidInput("draft"))?;
+        let terms = req
+            .bias
+            .terms
+            .iter()
+            .map(|term| c_string(term))
+            .collect::<Result<Vec<_>, _>>()?;
+        let term_ptrs: Vec<_> = terms.iter().map(|term| term.as_ptr()).collect();
         let request = Request {
             pcm: req.pcm.as_ptr(),
             samples: req.pcm.len(),
@@ -200,10 +204,15 @@ impl CohereHandle {
             },
             draft_len: draft.len(),
             max_tokens: req.max_tokens,
+            terms: term_ptrs.as_ptr(),
+            term_count: term_ptrs.len(),
+            strength: req.bias.strength,
+            start_score: req.bias.start_score,
+            depth_scaling: req.bias.depth_scaling,
         };
         let mut output = Output::default();
         let mut error = ErrorBuffer::new();
-        // SAFETY: The handle is exclusive. PCM, draft, UTF-8 C strings and
+        // SAFETY: The handle is exclusive. PCM, draft, terms, UTF-8 C strings and
         // callback state live for the entire call. Array counts are element
         // lengths. The output and error slots are writable and disjoint. The
         // ABI never retains inputs or invokes the callback off-thread.
