@@ -169,7 +169,7 @@ personal vocabulary are included.
 ### Build and start the server
 
 The [Dockerfile](../docker/Dockerfile) builds the Rust server in release mode
-with CUDA 13.0.1 and GPU architecture 121. It pins the image digests,
+with CUDA 13.0.1 and GPU architecture 121a-real. It pins the image digests,
 Ubuntu build package snapshot, llama.cpp revision and Cargo lockfile.
 The image carries only the three CUDA libraries the server links against.
 The driver comes from the NVIDIA container runtime.
@@ -209,7 +209,7 @@ when none is available. The proofreader must have the architecture named in
 [`proofreading.architecture`](#tuning). Keep personal profiles outside Git.
 To select another local image, set `LEXIS_SERVICE_IMAGE`. Configure a
 different build parallelism with `--build-arg BUILD_JOBS=6` or GPU
-architecture with `--build-arg LLAMA_CUDA_ARCH=...`. Only architecture 121
+architecture with `--build-arg LLAMA_CUDA_ARCH=...`. Only architecture 121a-real
 has been tested.
 
 `docker/start.sh` names the container `lexis-server` and publishes

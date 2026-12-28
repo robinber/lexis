@@ -2,6 +2,7 @@
 //! sender. Audio and model events are bounded independently.
 
 use std::{
+    borrow::Cow,
     future::poll_fn,
     pin::Pin,
     sync::Arc,
@@ -11,7 +12,7 @@ use std::{
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use serde_json::{Value, json};
+use lexis_protocol::{MAX_AUDIO_MINUTES, MAX_AUDIO_SAMPLES, ServerEvent};
 use tokio::{
     sync::mpsc::{self, error::TrySendError},
     time::{Instant, sleep_until, timeout, timeout_at},
@@ -24,7 +25,7 @@ use crate::{
 };
 
 /// Longest dictation, in bytes of PCM16.
-const MAX_AUDIO_BYTES: usize = lexis_protocol::MAX_AUDIO_SAMPLES * size_of::<i16>();
+const MAX_AUDIO_BYTES: usize = MAX_AUDIO_SAMPLES * size_of::<i16>();
 const EVENT_OVERFLOW: &str = "worker event queue overflow";
 
 pub(super) enum TransportExit {
@@ -49,25 +50,32 @@ pub(super) async fn run(
     }
 }
 
-async fn read_open(socket: &mut WebSocket, limit: Duration) -> Result<Open, &'static str> {
+async fn read_open(socket: &mut WebSocket, limit: Duration) -> Result<Open, Cow<'static, str>> {
     let deadline = Instant::now() + limit;
     loop {
         tokio::select! {
             biased;
-            () = sleep_until(deadline) => return Err("expected open"),
+            () = sleep_until(deadline) => return Err(Cow::Borrowed("expected open")),
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => return Open::parse(&text),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
                     tokio::task::consume_budget().await;
                 }
-                _ => return Err("expected open"),
+                _ => return Err(Cow::Borrowed("expected open")),
             },
         }
     }
 }
 
-async fn write(socket: &mut (impl Sink<Message> + Unpin), event: &Value, limit: Duration) -> bool {
-    let send = socket.send(Message::Text(event.to_string().into()));
+async fn write(
+    socket: &mut (impl Sink<Message> + Unpin),
+    event: &ServerEvent,
+    limit: Duration,
+) -> bool {
+    let Ok(text) = serde_json::to_string(event) else {
+        return false;
+    };
+    let send = socket.send(Message::Text(text.into()));
     matches!(timeout(limit, send).await, Ok(Ok(())))
 }
 
@@ -75,7 +83,13 @@ async fn write(socket: &mut (impl Sink<Message> + Unpin), event: &Value, limit: 
 enum Abort {
     Disconnect,
     Cancel,
-    Reject(&'static str),
+    Reject(Cow<'static, str>),
+}
+
+impl Abort {
+    const fn reject(message: &'static str) -> Self {
+        Self::Reject(Cow::Borrowed(message))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,7 +135,7 @@ impl Capture {
     }
 
     fn timeout_abort(&self) -> Abort {
-        Abort::Reject(match self.phase {
+        Abort::reject(match self.phase {
             Phase::Opening => "open timed out",
             Phase::Capture => "capture idle",
             Phase::Drain => "end timed out",
@@ -148,13 +162,14 @@ impl Capture {
             _ if ended => return Ok(()),
             Err(message) => return Err(Abort::Reject(message)),
             Ok(Input::Control) => return Ok(()),
-            _ if self.phase == Phase::Opening => return Err(Abort::Reject("wait for opened")),
+            _ if self.phase == Phase::Opening => return Err(Abort::reject("wait for opened")),
             Ok(Input::Stop(Stop::Finish {})) => Command::Finish,
             Ok(Input::Audio(bytes)) => {
-                self.remaining = self
-                    .remaining
-                    .checked_sub(bytes.len())
-                    .ok_or(Abort::Reject("audio exceeds 30 minutes"))?;
+                self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                    Abort::Reject(Cow::Owned(format!(
+                        "audio exceeds {MAX_AUDIO_MINUTES} minutes"
+                    )))
+                })?;
                 self.deadline = Instant::now() + self.timeouts.idle();
                 Command::Audio(bytes)
             }
@@ -164,13 +179,13 @@ impl Capture {
         // This is the only sender. Reserve one slot for Finish so it can
         // always follow a full audio queue. Cancellation bypasses both.
         if !finish && tx.capacity() <= 1 {
-            return Err(Abort::Reject("audio queue overflow"));
+            return Err(Abort::reject("audio queue overflow"));
         }
         match tx.try_send(command) {
             Ok(()) if !finish => {}
             // A worker error may already be in the event queue.
             Ok(()) | Err(TrySendError::Closed(_)) => self.drain(),
-            Err(TrySendError::Full(_)) => return Err(Abort::Reject("audio queue overflow")),
+            Err(TrySendError::Full(_)) => return Err(Abort::reject("audio queue overflow")),
         }
         Ok(())
     }
@@ -182,14 +197,14 @@ impl Capture {
     async fn next_event<S, E>(
         &mut self,
         socket: &mut S,
-        events: &mut mpsc::Receiver<Value>,
-    ) -> Result<Option<Value>, Abort>
+        events: &mut mpsc::Receiver<ServerEvent>,
+    ) -> Result<Option<ServerEvent>, Abort>
     where
         S: Stream<Item = Result<Message, E>> + Unpin,
     {
         loop {
             if self.stop.is_cancelled() {
-                return Err(Abort::Reject(EVENT_OVERFLOW));
+                return Err(Abort::reject(EVENT_OVERFLOW));
             }
             let got_frame = tokio::select! {
                 biased;
@@ -205,7 +220,7 @@ impl Capture {
             };
             if got_frame {
                 if self.stop.is_cancelled() {
-                    return Err(Abort::Reject(EVENT_OVERFLOW));
+                    return Err(Abort::reject(EVENT_OVERFLOW));
                 }
                 match events.try_recv() {
                     Ok(event) => return Ok(Some(event)),
@@ -240,7 +255,7 @@ impl Capture {
         let mut prefer_sink = false;
         loop {
             if self.stop.is_cancelled() {
-                return Err(Abort::Reject(EVENT_OVERFLOW));
+                return Err(Abort::reject(EVENT_OVERFLOW));
             }
             let step = tokio::select! {
                 biased;
@@ -289,12 +304,14 @@ impl Capture {
         &mut self,
         socket: &mut S,
         writer: &mut W,
-        event: &Value,
+        event: &ServerEvent,
     ) -> Result<(), Abort>
     where
         S: Stream<Item = Result<Message, E>> + Unpin,
         W: Sink<Message> + Unpin,
     {
+        let text = serde_json::to_string(event)
+            .map_err(|_| Abort::reject("could not serialize worker event"))?;
         let write_deadline = Instant::now() + self.timeouts.write();
         self.drive_sink_op(socket, write_deadline, |cx| {
             Pin::new(&mut *writer)
@@ -302,7 +319,7 @@ impl Capture {
                 .map(|result| result.map_err(|_| ()))
         })
         .await?;
-        let message = Message::Text(event.to_string().into());
+        let message = Message::Text(text.into());
         // Once start_send accepts a frame, an interrupted flush leaves that
         // frame buffered in the sink. Keep the sink marked tainted until
         // poll_flush succeeds so follow-up frames never flush cancelled text.
@@ -325,8 +342,8 @@ impl Capture {
         socket: &mut S,
         writer: &mut W,
         id: &str,
-        events: &mut mpsc::Receiver<Value>,
-    ) -> Result<Value, Abort>
+        events: &mut mpsc::Receiver<ServerEvent>,
+    ) -> Result<ServerEvent, Abort>
     where
         S: Stream<Item = Result<Message, E>> + Unpin,
         W: Sink<Message> + Unpin,
@@ -337,24 +354,29 @@ impl Capture {
             // text, including while final ASR or proofreading is running.
             let event = self.next_event(socket, events).await?;
             if self.stop.is_cancelled() {
-                return Err(Abort::Reject(EVENT_OVERFLOW));
+                return Err(Abort::reject(EVENT_OVERFLOW));
             }
             let Some(event) = event else {
-                return terminal.ok_or(Abort::Reject("missing worker event"));
+                return terminal.ok_or_else(|| Abort::reject("missing worker event"));
             };
-            if event["id"] != id || terminal.is_some() {
-                return Err(Abort::Reject("unexpected worker event"));
+            if event.id() != Some(id) || terminal.is_some() {
+                return Err(Abort::reject("unexpected worker event"));
             }
-            match (self.phase, event["kind"].as_str()) {
-                (_, Some("error")) | (Phase::Drain, Some("end")) => {
+            match (self.phase, &event) {
+                (_, ServerEvent::Error { .. }) | (Phase::Drain, ServerEvent::End { .. }) => {
                     self.drain();
                     terminal = Some(event);
                     continue;
                 }
-                (Phase::Opening, Some("opened"))
-                | (Phase::Capture | Phase::Drain, Some("preview" | "commit" | "review"))
-                | (Phase::Drain, Some("raw" | "final")) => {}
-                _ => return Err(Abort::Reject("unexpected worker event")),
+                (Phase::Opening, ServerEvent::Opened { .. })
+                | (
+                    Phase::Capture | Phase::Drain,
+                    ServerEvent::Preview { .. }
+                    | ServerEvent::Commit { .. }
+                    | ServerEvent::Review { .. },
+                )
+                | (Phase::Drain, ServerEvent::Raw { .. } | ServerEvent::Final { .. }) => {}
+                _ => return Err(Abort::reject("unexpected worker event")),
             }
             // Keep reading control frames even when the peer is slow to read.
             self.write_event(socket, writer, &event).await?;
@@ -372,7 +394,7 @@ async fn drive_session<S, W, E>(
     id: String,
     tx: mpsc::Sender<Command>,
     stop: Arc<StopSignal>,
-    mut rx: mpsc::Receiver<Value>,
+    mut rx: mpsc::Receiver<ServerEvent>,
     timeouts: Timeouts,
 ) where
     S: Stream<Item = Result<Message, E>> + Unpin,
@@ -396,16 +418,11 @@ async fn drive_session<S, W, E>(
                     if timeout_at(capture.deadline, &mut cleanup).await.is_ok() {
                         capture.complete = true;
                         if !capture.sink_dirty {
-                            write(
-                                &mut writer,
-                                &json!({"kind":"end", "id":id, "status":"cancelled"}),
-                                limit,
-                            )
-                            .await;
+                            write(&mut writer, &ServerEvent::cancelled_end(id), limit).await;
                         }
                         return;
                     }
-                    Some("end timed out")
+                    Some(Cow::Borrowed("end timed out"))
                 }
                 Abort::Reject(message) => Some(message),
                 Abort::Disconnect => None,
@@ -413,12 +430,7 @@ async fn drive_session<S, W, E>(
             if let Some(message) = message
                 && !capture.sink_dirty
             {
-                write(
-                    &mut writer,
-                    &json!({"kind":"error", "id":id, "message":message}),
-                    limit,
-                )
-                .await;
+                write(&mut writer, &ServerEvent::error(Some(id), message), limit).await;
             }
             cleanup.await;
             capture.complete = true;
@@ -430,7 +442,7 @@ async fn session(mut socket: WebSocket, jobs: &mpsc::Sender<Job>, timeouts: Time
     let open = match read_open(&mut socket, timeouts.first_message()).await {
         Ok(open) => open,
         Err(message) => {
-            reject(&mut socket, None, message, timeouts.write()).await;
+            reject(&mut socket, None, &message, timeouts.write()).await;
             return;
         }
     };
@@ -459,6 +471,31 @@ async fn session(mut socket: WebSocket, jobs: &mpsc::Sender<Job>, timeouts: Time
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lexis_protocol::{CorrectionStatus, TranscriptionMode};
+    use serde_json::Value;
+
+    fn opened_event(id: &str) -> ServerEvent {
+        ServerEvent::Opened {
+            id: id.to_owned(),
+            dictionary_size: 0,
+            profile_terms_added: 0,
+            replacement_count: None,
+            mode: TranscriptionMode::Clean,
+            correction: false,
+            correction_ready: false,
+        }
+    }
+
+    fn preview_event(id: &str, text: &str) -> ServerEvent {
+        ServerEvent::Preview {
+            id: id.to_owned(),
+            start: 0,
+            end: 0,
+            text: text.to_owned(),
+            reason: String::new(),
+            status: "normal".to_owned(),
+        }
+    }
 
     fn recording() -> (Capture, mpsc::Receiver<Command>) {
         let (tx, rx) = mpsc::channel(INPUT_CAPACITY + 1);
@@ -474,7 +511,7 @@ mod tests {
         });
         let started = Instant::now();
         let limit = Timeouts::default().write();
-        assert!(!write(&mut stalled, &json!({"kind":"preview"}), limit).await);
+        assert!(!write(&mut stalled, &preview_event("s1", ""), limit).await);
         assert_eq!(started.elapsed(), limit);
     }
 
@@ -488,7 +525,9 @@ mod tests {
         }
         assert_eq!(
             capture.accept(Message::Binary(vec![0; 2].into())),
-            Err(Abort::Reject("audio exceeds 30 minutes"))
+            Err(Abort::Reject(Cow::Owned(format!(
+                "audio exceeds {MAX_AUDIO_MINUTES} minutes"
+            ))))
         );
     }
 
@@ -626,13 +665,10 @@ mod tests {
                 blocked: Some(blocked_tx),
                 release_once: false,
             };
-            ev_tx
-                .send(json!({"kind":"opened","id":"s1"}))
-                .await
-                .expect("send opened");
+            ev_tx.send(opened_event("s1")).await.expect("send opened");
             if block_on_send_index == 2 {
                 ev_tx
-                    .send(json!({"kind":"preview","id":"s1","text":"secret draft"}))
+                    .send(preview_event("s1", "secret draft"))
                     .await
                     .expect("send preview");
             }
@@ -686,12 +722,9 @@ mod tests {
             blocked: Some(blocked_tx),
             release_once: false,
         };
+        ev_tx.send(opened_event("s1")).await.expect("send opened");
         ev_tx
-            .send(json!({"kind":"opened","id":"s1"}))
-            .await
-            .expect("send opened");
-        ev_tx
-            .send(json!({"kind":"preview","id":"s1","text":"never sent"}))
+            .send(preview_event("s1", "never sent"))
             .await
             .expect("send preview");
         let stop_worker = Arc::clone(&stop);
@@ -769,16 +802,41 @@ mod tests {
             release_once: false,
         };
         let worker = tokio::spawn(async move {
-            ev_tx
-                .send(json!({"kind":"opened","id":"s1"}))
-                .await
-                .expect("send opened");
+            ev_tx.send(opened_event("s1")).await.expect("send opened");
             assert!(matches!(cmd_rx.recv().await, Some(Command::Finish)));
             for ev in [
-                json!({"kind":"commit","id":"s1","text":"hi"}),
-                json!({"kind":"raw","id":"s1","text":"hi"}),
-                json!({"kind":"final","id":"s1","text":"Hi."}),
-                json!({"kind":"end","id":"s1","status":"normal"}),
+                ServerEvent::Commit {
+                    id: "s1".into(),
+                    start: 0,
+                    end: 0,
+                    text: "hi".into(),
+                    reason: String::new(),
+                    status: "normal".into(),
+                },
+                ServerEvent::Raw {
+                    id: "s1".into(),
+                    text: "hi".into(),
+                    needs_review: false,
+                },
+                ServerEvent::Final {
+                    id: "s1".into(),
+                    text: "Hi.".into(),
+                    status: CorrectionStatus::Ok,
+                    correction_ms: 0.0,
+                    early_jobs: 0,
+                    prefix_attempts: None,
+                    prefix_reused: None,
+                    prefix_rejected: None,
+                    protected_fallback_blocks: None,
+                },
+                ServerEvent::End {
+                    id: "s1".into(),
+                    start: Some(0),
+                    end: Some(0),
+                    text: Some(String::new()),
+                    reason: Some(String::new()),
+                    status: "normal".into(),
+                },
             ] {
                 ev_tx.send(ev).await.expect("send event");
             }

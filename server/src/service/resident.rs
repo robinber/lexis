@@ -11,10 +11,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use lexis_engine::Cohere;
+use lexis_protocol::{LanguagePackInfo, PackSource, ServerEvent};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{Command, Job, ServerConfig, event_json};
+use super::{Command, Job, ServerConfig, event_wire};
 use crate::{
     config::Config,
     diagnostics::Tracer,
@@ -31,25 +32,11 @@ use crate::{
 
 type Profiles = BTreeMap<WritingProfile, Vec<String>>;
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum PackSource {
-    Builtin,
-    External,
-}
-
-#[derive(Clone, Serialize)]
-struct PackStatus {
-    code: String,
-    version: u8,
-    source: PackSource,
-}
-
 /// What `/health` reports once every model is loaded.
 #[derive(Clone, Serialize)]
 struct Status {
     language: String,
-    language_pack: Option<PackStatus>,
+    language_pack: Option<LanguagePackInfo>,
     proofreader: bool,
     progressive: bool,
     profile_count: usize,
@@ -140,7 +127,7 @@ impl Resident {
         check_startup(cancelled, deadline)?;
         let status = Status {
             language,
-            language_pack: pack.as_deref().map(|resources| PackStatus {
+            language_pack: pack.as_deref().map(|resources| LanguagePackInfo {
                 code: resources.code().to_owned(),
                 version: PACK_VERSION,
                 source: if language_pack.is_some() {
@@ -212,7 +199,7 @@ pub(super) fn run_session<R: SegmentRecognizer>(
         }
     };
     let emit = |event: SessionEvent| {
-        if let Some(value) = event_json(event) {
+        if let Some(value) = event_wire(event) {
             send(value);
         }
     };
@@ -250,11 +237,7 @@ pub(super) fn run_session<R: SegmentRecognizer>(
         session.cancel(|_| {})
     });
     if let Err(error) = result {
-        send(json!({
-            "kind": "error",
-            "id": id,
-            "message": session_message(&error),
-        }));
+        send(ServerEvent::error(Some(id), session_message(&error)));
     }
     Ok(())
 }
@@ -299,7 +282,7 @@ mod tests {
         }
     }
 
-    fn queued(capacity: usize) -> Result<(Job, mpsc::Receiver<Value>)> {
+    fn queued(capacity: usize) -> Result<(Job, mpsc::Receiver<ServerEvent>)> {
         let open = Open::parse(r#"{"op":"open","id":"a","first_preview_ms":20,"preview_ms":20}"#)
             .map_err(anyhow::Error::msg)?;
         let (sender, input) = mpsc::channel(3);
@@ -327,7 +310,7 @@ mod tests {
     fn the_status_names_roles_and_never_a_model_or_a_path() -> Result<()> {
         let status = Status {
             language: "xx".into(),
-            language_pack: Some(PackStatus {
+            language_pack: Some(LanguagePackInfo {
                 code: "xx".into(),
                 version: PACK_VERSION,
                 source: PackSource::External,
@@ -339,7 +322,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&status)?,
-            json!({
+            serde_json::json!({
                 "language": "xx",
                 "language_pack": {"code": "xx", "version": 1, "source": "external"},
                 "proofreader": true,
@@ -384,10 +367,16 @@ mod tests {
             |_, _, _| Ok(Decoder),
         )?;
         let events: Vec<_> = std::iter::from_fn(|| rx.blocking_recv()).collect();
-        let kinds: Vec<_> = events.iter().map(|event| &event["kind"]).collect();
+        let kinds: Vec<_> = events.iter().map(ServerEvent::kind).collect();
         assert_eq!(kinds, ["opened", "commit", "raw", "final", "end"]);
-        assert_eq!(events[2]["text"], (3 * FRAME_BYTES).to_string());
-        assert_eq!(events[4]["end"], 3 * FRAME_BYTES / 2);
+        assert!(matches!(
+            &events[2],
+            ServerEvent::Raw { text, .. } if text == &(3 * FRAME_BYTES).to_string()
+        ));
+        assert!(matches!(
+            &events[4],
+            ServerEvent::End { end: Some(end), .. } if *end == 3 * FRAME_BYTES / 2
+        ));
         Ok(())
     }
 
@@ -410,7 +399,7 @@ mod tests {
             assert!(stop.is_cancelled());
             if !cancelled {
                 let event = rx.blocking_recv().context("missing open")?;
-                assert_eq!(event["kind"], "opened");
+                assert_eq!(event.kind(), "opened");
             }
             assert!(rx.blocking_recv().is_none());
         }
@@ -430,7 +419,10 @@ mod tests {
         )?;
         assert_eq!(
             rx.blocking_recv(),
-            Some(json!({"kind": "error", "id": "a", "message": "Transcription failed"}))
+            Some(ServerEvent::error(
+                Some("a".to_owned()),
+                "Transcription failed"
+            ))
         );
         assert!(rx.blocking_recv().is_none());
         Ok(())

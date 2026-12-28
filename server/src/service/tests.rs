@@ -1002,7 +1002,7 @@ fn stop_signal_never_keeps_or_drops_proofread_backend() -> Result<()> {
 #[test]
 fn opened_reports_replacement_pairs_only_when_the_request_has_some() {
     let opened = |replacement_count| {
-        super::event_json(crate::progressive::SessionEvent::Opened {
+        super::event_wire(crate::progressive::SessionEvent::Opened {
             id: ID.to_owned(),
             dictionary_size: 0,
             profile_terms_added: 0,
@@ -1012,6 +1012,18 @@ fn opened_reports_replacement_pairs_only_when_the_request_has_some() {
             correction_ready: false,
         })
     };
-    assert!(opened(0).is_some_and(|event| event.get("replacement_count").is_none()));
-    assert!(opened(2).is_some_and(|event| event["replacement_count"] == 2));
+    assert!(matches!(
+        opened(0),
+        Some(lexis_protocol::ServerEvent::Opened {
+            replacement_count: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        opened(2),
+        Some(lexis_protocol::ServerEvent::Opened {
+            replacement_count: Some(2),
+            ..
+        })
+    ));
 }

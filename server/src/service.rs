@@ -1,5 +1,7 @@
 //! One synchronous model owner serves dictation outside the HTTP runtime.
 
+#[cfg(test)]
+mod cli_integration;
 mod resident;
 #[cfg(test)]
 mod tests;
@@ -20,7 +22,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
-use serde_json::{Value, json};
+use lexis_protocol::ServerEvent;
+use serde_json::Value;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -30,6 +33,7 @@ use crate::{
     config::{Config, Timeouts},
     progressive::{CancelGate, SessionEvent},
     protocol::{Open, configure, log_stderr, router, wait_shutdown},
+    streaming::UpdateKind,
 };
 
 /// Audio packets a session can queue ahead of recognition.
@@ -64,7 +68,7 @@ pub struct ServerConfig {
 struct Job {
     open: Open,
     input: mpsc::Receiver<Command>,
-    events: mpsc::Sender<Value>,
+    events: mpsc::Sender<ServerEvent>,
     stop: Arc<StopSignal>,
 }
 
@@ -110,9 +114,9 @@ impl StopSignal {
     }
 }
 
-/// The wire form of a session event. The transport itself reports a
+/// The typed wire form of a session event. The transport itself reports a
 /// cancelled end, once the session has released its model.
-fn event_json(event: SessionEvent) -> Option<Value> {
+fn event_wire(event: SessionEvent) -> Option<ServerEvent> {
     Some(match event {
         SessionEvent::Opened {
             id,
@@ -122,26 +126,63 @@ fn event_json(event: SessionEvent) -> Option<Value> {
             mode,
             correction,
             correction_ready,
-        } => {
-            let mut value = json!({"kind":"opened","id":id,"dictionary_size":dictionary_size,
-                "profile_terms_added":profile_terms_added,"mode":mode,
-                "correction":correction,"correction_ready":correction_ready});
+        } => ServerEvent::Opened {
+            id,
+            dictionary_size,
+            profile_terms_added,
             // The count answers a request that carried pairs.
-            if replacement_count > 0 {
-                value["replacement_count"] = replacement_count.into();
-            }
-            value
-        }
+            replacement_count: (replacement_count > 0).then_some(replacement_count),
+            mode,
+            correction,
+            correction_ready,
+        },
         SessionEvent::Update { id, update } => {
-            json!({"kind":update.kind,"id":id,"start":update.start,"end":update.end,
-                   "text":update.text,"reason":update.reason.map_or("", |r| r.as_str()),
-                   "status":update.status.as_str()})
+            let reason = update.reason.map_or("", |r| r.as_str()).to_owned();
+            let status = update.status.as_str().to_owned();
+            match update.kind {
+                UpdateKind::Preview => ServerEvent::Preview {
+                    id,
+                    start: update.start,
+                    end: update.end,
+                    text: update.text,
+                    reason,
+                    status,
+                },
+                UpdateKind::Commit => ServerEvent::Commit {
+                    id,
+                    start: update.start,
+                    end: update.end,
+                    text: update.text,
+                    reason,
+                    status,
+                },
+                UpdateKind::Review => ServerEvent::Review {
+                    id,
+                    start: update.start,
+                    end: update.end,
+                    text: update.text,
+                    reason,
+                    status,
+                },
+                UpdateKind::End => ServerEvent::End {
+                    id,
+                    start: Some(update.start),
+                    end: Some(update.end),
+                    text: Some(update.text),
+                    reason: Some(reason),
+                    status,
+                },
+            }
         }
         SessionEvent::Raw {
             id,
             text,
             needs_review,
-        } => json!({"kind":"raw","id":id,"text":text,"needs_review":needs_review}),
+        } => ServerEvent::Raw {
+            id,
+            text,
+            needs_review,
+        },
         SessionEvent::Final {
             id,
             text,
@@ -149,20 +190,25 @@ fn event_json(event: SessionEvent) -> Option<Value> {
             correction_ms,
             early_jobs,
             progressive,
-        } => {
-            let mut value = json!({"kind":"final","id":id,"text":text,
-                       "status":status.as_str(),"correction_ms":correction_ms,"early_jobs":early_jobs});
-            if let Some(counters) = progressive {
-                value["prefix_attempts"] = counters.prefix_attempts.into();
-                value["prefix_reused"] = counters.prefix_reused.into();
-                value["prefix_rejected"] = counters.prefix_rejected.into();
-                value["protected_fallback_blocks"] = counters.protected_fallback_blocks.into();
-            }
-            value
-        }
-        SessionEvent::End { id, start, end } => {
-            json!({"kind":"end","id":id,"start":start,"end":end,"text":"","reason":"","status":"normal"})
-        }
+        } => ServerEvent::Final {
+            id,
+            text,
+            status,
+            correction_ms,
+            early_jobs,
+            prefix_attempts: progressive.map(|c| c.prefix_attempts),
+            prefix_reused: progressive.map(|c| c.prefix_reused),
+            prefix_rejected: progressive.map(|c| c.prefix_rejected),
+            protected_fallback_blocks: progressive.map(|c| c.protected_fallback_blocks),
+        },
+        SessionEvent::End { id, start, end } => ServerEvent::End {
+            id,
+            start: Some(start),
+            end: Some(end),
+            text: Some(String::new()),
+            reason: Some(String::new()),
+            status: "normal".to_owned(),
+        },
         SessionEvent::EndCancelled { .. } => return None,
     })
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::literals::preserves_literals;
 
+pub use lexis_protocol::CorrectionStatus;
 pub use proofreader::{ProofreadCounters, Proofreader};
 pub use session::{DictationSession, SessionConfig, SessionError, SessionEvent, SessionResources};
 pub(crate) use window::CancelGate;
@@ -41,49 +42,6 @@ impl StopReason {
             Self::Cancelled => "cancelled",
             Self::Superseded => "superseded",
             Self::Deadline => "deadline",
-        }
-    }
-}
-
-/// Outcome status reported for proofreading and final session events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CorrectionStatus {
-    /// Proofreading succeeded and preserved all protected literals.
-    Ok,
-    /// Proofreading was disabled for this session.
-    Disabled,
-    /// Session produced no spoken text.
-    Silence,
-    /// An unresolved ASR segment blocked proofreading.
-    NeedsReview,
-    /// Proofreading stopped early (cancelled, superseded, deadline, or non-stop finish).
-    Incomplete,
-    /// Proofreading returned empty output, `U+FFFD`, or mismatched assembled sources.
-    Invalid,
-    /// Input exceeded the proofreading model context window.
-    ContextTooLong,
-    /// Proofreading altered a protected number, version, slash command, or
-    /// the written form of a session replacement.
-    ProtectedValue,
-    /// Proofreading backend was unavailable or failed.
-    Unavailable,
-}
-
-impl CorrectionStatus {
-    /// Return the canonical snake_case wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Disabled => "disabled",
-            Self::Silence => "silence",
-            Self::NeedsReview => "needs_review",
-            Self::Incomplete => "incomplete",
-            Self::Invalid => "invalid",
-            Self::ContextTooLong => "context_too_long",
-            Self::ProtectedValue => "protected_value",
-            Self::Unavailable => "unavailable",
         }
     }
 }
