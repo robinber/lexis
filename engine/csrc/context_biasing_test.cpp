@@ -79,6 +79,14 @@ void the_end_is_decided_on_unbiased_scores() {
     expect(pick(bias, {1.0f, 0.9f, 0, 0}) == end, "no term after the end");
 }
 
+void an_unbiased_choice_still_locates_a_term() {
+    TermBias bias;
+    bias.build({{{5, 1}, 1}}, 2.0f, 1.0f, 1.0f);
+    const std::vector<float> opening{0, 0, 0, 0, 0, 1.0f};
+    expect(bias.select(opening.data(), 5, true) == 5, "the opening separator is kept");
+    expect(pick(bias, {0, 1.0f, 0, 0, 2.9f}) == 1, "the term follows its separator");
+}
+
 void a_failed_match_falls_back_to_its_longest_suffix() {
     TermBias bias;
     bias.build({{{1, 2, 3}}, {{2, 4}}}, 2.0f, 0.0f, 1.0f);
@@ -105,6 +113,7 @@ int main() {
     bonuses_follow_the_position_in_the_term();
     unscored_tokens_only_locate_a_term();
     the_end_is_decided_on_unbiased_scores();
+    an_unbiased_choice_still_locates_a_term();
     a_failed_match_falls_back_to_its_longest_suffix();
     a_finished_term_leaves_no_partial_match();
     return failures == 0 ? 0 : 1;

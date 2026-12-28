@@ -148,8 +148,12 @@ TermBias::clear() {
 
 int
 TermBias::select(const float* scores, int best, bool best_ends) {
-    if (!active() || best_ends)
+    if (!active())
         return best;
+    if (best_ends) {
+        node_ = tree_.advance(node_, best);
+        return best;
+    }
     // A uniform base cannot change the ranking, so only apply the differences.
     const ContextBiasingTree::StepBoost boost = tree_.step_boost(node_);
     const auto biased = [&](const std::pair<int, float>& special) {
