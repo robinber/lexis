@@ -27,9 +27,6 @@ struct Args {
     /// Matching audio encoder GGUF.
     #[arg(long)]
     mmproj: PathBuf,
-    /// Optional LoRA GGUF for transcription.
-    #[arg(long)]
-    adapter: Option<PathBuf>,
     /// Chat GGUF for sessions requesting correction.
     #[arg(long)]
     proofreader: Option<PathBuf>,
@@ -63,7 +60,6 @@ async fn serve(args: Args) -> Result<()> {
     let server = lexis_server::ServerConfig {
         model: args.model,
         mmproj: args.mmproj,
-        adapter: args.adapter,
         proofreader: args.proofreader,
         profiles: args.profiles,
         language: args.language,
@@ -101,7 +97,7 @@ mod tests {
         assert_eq!(args.listen.port(), lexis_protocol::DEFAULT_PORT);
         assert!(args.listen.ip().is_loopback());
         assert_eq!(args.language, "xx");
-        assert!(args.adapter.is_none() && args.proofreader.is_none());
+        assert!(args.proofreader.is_none());
         assert!(args.profiles.is_none() && args.language_pack.is_none());
         assert!(args.config.is_none());
 
@@ -125,8 +121,6 @@ mod tests {
     #[test]
     fn accepts_every_optional_setting() -> Result<()> {
         let args = Args::try_parse_from(REQUIRED.into_iter().chain([
-            "--adapter",
-            "a",
             "--proofreader",
             "q",
             "--profiles",
@@ -140,7 +134,6 @@ mod tests {
         ]))?;
         assert_eq!(args.model, PathBuf::from("m"));
         assert_eq!(args.mmproj, PathBuf::from("p"));
-        assert_eq!(args.adapter, Some(PathBuf::from("a")));
         assert_eq!(args.proofreader, Some(PathBuf::from("q")));
         assert_eq!(args.profiles, Some(PathBuf::from("f")));
         assert_eq!(args.language_pack, Some(PathBuf::from("test pack.json")));

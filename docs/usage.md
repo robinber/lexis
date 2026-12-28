@@ -80,8 +80,8 @@ either model. A supplied pack must match the configured language and
 overrides the built-in pack. Missing, mismatched and malformed files stop
 startup. The server never falls back to another language.
 
-Without a pack, the server still transcribes: the context is the dictionary
-alone, segments are joined with a space and proofreading is unavailable.
+Without a pack, the server still transcribes: the context is empty,
+segments are joined with a space and proofreading is unavailable.
 Asking for a proofreader without a pack fails at startup.
 
 ```bash
@@ -99,7 +99,7 @@ Duplicate and unknown keys are rejected.
 |---|---|
 | `version` | Integer 1 |
 | `code` | Two or three lowercase ASCII letters matching the speech language |
-| `profile_prefix` | Context template of the speech model, up to 256 bytes with exactly one `{profile}` placeholder. A single terminal LF is allowed. Preserve the exact format used to train a LoRA. |
+| `profile_prefix` | Context template of the speech model, up to 256 bytes with exactly one `{profile}` placeholder. A single terminal LF is allowed. |
 | `warmup` | Short proofreading example, up to 512 bytes |
 | `correction_prompt` | System instruction of the proofreader, up to 8,192 bytes. Treat transcript text as data and preserve language, meaning and protected values. |
 | `correction_fields` | Three distinct, nonempty JSON key names for `profile`, `dictionary` and `transcript`, up to 64 bytes each with no surrounding whitespace |
@@ -108,9 +108,8 @@ Duplicate and unknown keys are rejected.
 | `progressive` | Boolean. Start with `false` for final-only proofreading. Enable early work only after checking sentence boundaries on representative text. |
 
 Use trusted resources and keep personal vocabulary in separate profiles.
-The spoken language, the adapter's learned context and the proofreader's
-instructions serve different purposes. Lexis never translates a LoRA
-prefix or chooses an adapter based on the pack. A new language requires a
+The spoken language and the proofreader's instructions serve different
+purposes. A new language requires a
 compatible speech model and evaluation of both raw and corrected output.
 A successful warmup alone checks configuration and model availability.
 
@@ -127,7 +126,7 @@ startup before any model is loaded.
 | `segmentation` | `policy` (`pause` or `fixed`), shortest and longest segment, the RMS threshold of a quiet frame and the quiet tail dropped after a pause |
 | `modes.clean`, `modes.verbatim` | What each transcription mode enables: its pause length, profile terms, reuse of preview tokens as a draft and progressive proofreading. A mode given in a file must list its four fields. |
 | `preview` | Cadence of a session that does not request its own |
-| `speech` | Token budget of one segment decode and the startup warmup |
+| `speech` | Token budget of one segment decode, the startup warmup, and how the decoder uses the dictionary (see below) |
 | `proofreading` | Expected model architecture, context window, draft reuse, the output allowance formula and the request, recovery and release limits |
 | `timeouts` | Startup and each phase of a connection |
 
@@ -146,12 +145,22 @@ printf '%s\n' '{"segmentation": {"max_ms": 12000}, "modes": {"verbatim": {"quiet
 LEXIS_CONFIG=/models/tuning.json ... bash docker/start.sh
 ```
 
+`speech.bias` favours the terms of the session dictionary while decoding,
+through a prefix tree of their tokens. Keep the dictionary short: each extra
+term is one more word that can replace a badly heard one.
+
+| `speech.bias` field | Effect |
+|---|---|
+| `strength` | Scale of every bonus, in logits. `0` turns the bias off entirely, whatever the other two values. |
+| `start_score` | Relative bonus of the first token of a term. A high value inserts terms nobody said. |
+| `depth_scaling` | Relative bonus of each later token, which also earns the logarithm of its depth. |
+
 ### Health
 
 A successful `/health` reports `ready`, `busy`, the speech `language`, a
 `language_pack` object with `code`, `version` and `source` (`builtin` or
 `external`), whether a `proofreader` is loaded, whether `progressive`
-proofreading is available, `profile_count`, `adapter_sha256` and `load_ms`.
+proofreading is available, `profile_count` and `load_ms`.
 The pack field is null without a pack. Neither prompts, file paths nor
 personal vocabulary are included.
 
@@ -164,11 +173,9 @@ The image carries only the three CUDA libraries the server links against.
 The driver comes from the NVIDIA container runtime.
 
 On the GPU host, use absolute, readable paths. The decoder, the matching
-audio encoder and the language are required. The adapter, proofreading model,
-profiles and tuning file are optional. For base-model transcription with
-proofreading, set `LEXIS_PROOFREADER` and leave `LEXIS_ADAPTER` unset. Expect
-`"proofreader":true` and `"adapter_sha256":null` in `/health`. The client
-still chooses `--correction` per dictation.
+audio encoder and the language are required. The proofreading model,
+profiles and tuning file are optional. With `LEXIS_PROOFREADER` set, expect
+`"proofreader":true` in `/health`. The client still chooses `--correction` per dictation.
 
 For a base Cohere checkpoint, use the converter in
 [llama.cpp at the pinned revision](https://github.com/ggml-org/llama.cpp/tree/6790357d4f99d81e3ead72b4e7f64e33467d6066).
@@ -182,13 +189,10 @@ python3 convert_hf_to_gguf.py "$CHECKPOINT" --outtype bf16 --outfile "$OUTPUT/co
 python3 convert_hf_to_gguf.py "$CHECKPOINT" --mmproj --outtype bf16 --outfile "$OUTPUT/cohere-mmproj-bf16.gguf"
 ```
 
-An adapter is trained and exported separately. The server accepts the
-resulting GGUF directly. Build the image from the
-Lexis checkout and adjust the example paths to the prepared files.
+Build the image from the Lexis checkout and adjust the example paths to the prepared files.
 
 ```bash
 docker build --target native -t lexis:native -f docker/Dockerfile .
-unset LEXIS_ADAPTER
 LEXIS_MODEL=/models/cohere-decoder-bf16.gguf \
 LEXIS_MMPROJ=/models/cohere-mmproj-bf16.gguf \
 LEXIS_LANGUAGE=fr \
@@ -196,9 +200,6 @@ LEXIS_PROOFREADER=/models/Qwen3.5-4B-Q4_K_M.gguf \
 LEXIS_PROFILES="$PWD/examples/profiles.json" \
 bash docker/start.sh
 ```
-
-To load a LoRA at startup, replace `unset LEXIS_ADAPTER` with
-`export LEXIS_ADAPTER=/models/prior-adapter.gguf`.
 
 `LEXIS_MODEL`, `LEXIS_MMPROJ` and `LEXIS_LANGUAGE` are required. Use a
 [matching writing pack](#writing-resources) or leave `LEXIS_PROOFREADER` unset
@@ -301,12 +302,10 @@ cargo build --locked -p lexis-server
 target/debug/lexis-server --listen 127.0.0.1:8766 --language fr \
     --model "$LEXIS_MODEL_DIR/cohere-decoder-bf16.gguf" \
     --mmproj "$LEXIS_MODEL_DIR/cohere-mmproj-bf16.gguf" \
-    --adapter "$LEXIS_MODEL_DIR/prior-adapter.gguf" \
     --proofreader "$LEXIS_PROOFREADER" --profiles examples/profiles.json
 ```
 
-`--model`, `--mmproj` and `--language` are required. Omitting `--adapter`
-selects the base decoder. Omitting `--proofreader` disables proofreading and
+`--model`, `--mmproj` and `--language` are required. Omitting `--proofreader` disables proofreading and
 a request for correction fails at open. Add `--config FILE` to change the
 [tuning](#tuning) and `--language-pack FILE` to replace the
 [writing pack](#writing-resources). On the Mac, forward the separate port

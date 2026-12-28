@@ -31,14 +31,6 @@
     "paired-vpn-AM": ["Tailscale"],
     "plain-vpn-AM": []
   },
-  "lora_logit_clips": [
-    "tech-18-Rust-TH",
-    "tech-n43-TH",
-    "tech-n48-TH",
-    "names-alone-astra-TH",
-    "slash-doc-TH",
-    "send-doc-TH"
-  ],
   "tokenization_cases": [
     {"case": "clean_none_empty", "mode": "clean", "profile": null, "terms": []},
     {"case": "verbatim_none_empty", "mode": "verbatim", "profile": null, "terms": []},

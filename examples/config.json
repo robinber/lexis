@@ -27,7 +27,12 @@
   "speech": {
     "max_tokens": 96,
     "warmup_ms": 500,
-    "warmup_timeout_ms": 30000
+    "warmup_timeout_ms": 30000,
+    "bias": {
+      "strength": 3.0,
+      "start_score": 1.0,
+      "depth_scaling": 1.0
+    }
   },
   "proofreading": {
     "architecture": "qwen35",

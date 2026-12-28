@@ -13,6 +13,9 @@ use crate::{
     streaming::{FRAME, Policy, Segmenter, StreamError, ms_to_samples},
 };
 
+/// Largest term bias, in logits. Larger values only force terms into the text.
+pub const MAX_BIAS: f32 = 20.0;
+
 /// Maximum size of a configuration file.
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
@@ -110,8 +113,30 @@ impl Default for Preview {
     }
 }
 
+/// How strongly the decoder favours the session dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TermBias {
+    /// Scale of every bonus, in logits. Zero disables the bias altogether.
+    pub strength: f32,
+    /// Relative bonus of the first token of a term.
+    pub start_score: f32,
+    /// Relative bonus of each later token, before its depth bonus.
+    pub depth_scaling: f32,
+}
+
+impl Default for TermBias {
+    fn default() -> Self {
+        Self {
+            strength: 3.0,
+            start_score: 1.0,
+            depth_scaling: 1.0,
+        }
+    }
+}
+
 /// Requests sent to the speech model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Speech {
     /// Generated tokens per segment decode, including the end token.
@@ -120,6 +145,9 @@ pub struct Speech {
     pub warmup_ms: u32,
     /// Time allowed for each startup decode, in milliseconds.
     pub warmup_timeout_ms: u64,
+    /// Favour the session dictionary while decoding.
+    #[serde(deserialize_with = "object")]
+    pub bias: TermBias,
 }
 
 impl Default for Speech {
@@ -128,6 +156,7 @@ impl Default for Speech {
             max_tokens: 96,
             warmup_ms: 500,
             warmup_timeout_ms: 30_000,
+            bias: TermBias::default(),
         }
     }
 }
@@ -448,6 +477,13 @@ impl Config {
         {
             return invalid("speech");
         }
+        let bias = self.speech.bias;
+        if [bias.strength, bias.start_score, bias.depth_scaling]
+            .iter()
+            .any(|bonus| !(0.0..=MAX_BIAS).contains(bonus))
+        {
+            return invalid("speech.bias");
+        }
         let budget = &self.proofreading.budget;
         if budget.chars_per_token == 0 || budget.min == 0 || budget.min > budget.max {
             return invalid("proofreading.budget");
@@ -564,6 +600,9 @@ mod tests {
                 "reuse_drafts": true, "progressive": true}}}"#,
             br#"{"preview": {"first_ms": 19}}"#,
             br#"{"speech": {"max_tokens": 0}}"#,
+            br#"{"speech": {"bias": {"strength": -1}}}"#,
+            br#"{"speech": {"bias": {"start_score": 20.5}}}"#,
+            br#"{"speech": {"bias": [2, 0]}}"#,
             br#"{"proofreading": {"budget": {"min": 2000}}}"#,
             br#"{"proofreading": {"architecture": ""}}"#,
             br#"{"proofreading": {"release_ms": 45000}}"#,
