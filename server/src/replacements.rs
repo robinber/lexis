@@ -14,7 +14,7 @@ use std::{borrow::Cow, collections::HashSet, error::Error, fmt};
 use lexis_protocol::{MAX_REPLACEMENTS, is_valid_term};
 use serde::Deserialize;
 
-use crate::text::{casefold_cow, is_word};
+use crate::text::{casefold_cow, is_mark, is_word};
 
 /// One client-supplied pair.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -105,21 +105,26 @@ fn units(text: &str) -> Vec<Unit> {
     units
 }
 
+/// A combining mark belongs to the word of the character it follows.
+fn is_word_part(ch: char) -> bool {
+    is_word(ch) || is_mark(ch)
+}
+
 fn word_before(text: &str, offset: usize) -> bool {
     text.get(..offset)
         .and_then(|head| head.chars().next_back())
-        .is_some_and(is_word)
+        .is_some_and(is_word_part)
 }
 
 fn word_after(text: &str, offset: usize) -> bool {
     text.get(offset..)
         .and_then(|tail| tail.chars().next())
-        .is_some_and(is_word)
+        .is_some_and(is_word_part)
 }
 
 fn occurrences(text: &str, written: &str) -> usize {
-    let starts_word = written.chars().next().is_some_and(is_word);
-    let ends_word = written.chars().next_back().is_some_and(is_word);
+    let starts_word = written.chars().next().is_some_and(is_word_part);
+    let ends_word = written.chars().next_back().is_some_and(is_word_part);
     text.match_indices(written)
         .filter(|(start, found)| {
             !(starts_word && word_before(text, *start))
@@ -154,8 +159,8 @@ impl Replacements {
                 return Err(ReplacementError::DuplicateHeard);
             }
             rules.push(Rule {
-                starts_word: pattern.first().copied().is_some_and(is_word),
-                ends_word: pattern.last().copied().is_some_and(is_word),
+                starts_word: pattern.first().copied().is_some_and(is_word_part),
+                ends_word: pattern.last().copied().is_some_and(is_word_part),
                 pattern,
                 written: written.to_owned(),
             });
@@ -324,6 +329,16 @@ mod tests {
         assert_eq!(rules.apply("la STRASSE et l'école"), "la Straße et l'École");
         assert_eq!(rules.apply("la straße"), "la Straße");
         assert_eq!(rules.apply("strasses"), "strasses");
+    }
+
+    #[test]
+    fn combining_marks_belong_to_the_word() {
+        let rules = rules(&[("cafe", "coffee"), ("ole\u{301}", "olé")]);
+        for text in ["cafe\u{301}", "e\u{301}cafe", "ole\u{301}ate"] {
+            assert_eq!(rules.apply(text), text);
+        }
+        assert_eq!(rules.apply("cafe, ole\u{301} !"), "coffee, olé !");
+        assert!(!rules.preserved("coffee", "coffee\u{301}"));
     }
 
     #[test]
