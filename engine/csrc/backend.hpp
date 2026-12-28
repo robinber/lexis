@@ -6,9 +6,28 @@
 #include <exception>
 #include <stdexcept>
 
+struct llama_context;
+
 namespace lexis {
 // Shared by both resident models. Initialized once before opening a model.
 void ensure_backend();
+
+// Passed to llama_set_abort_callback with a pointer to a lexis_control.
+bool abort_callback(void * data) noexcept;
+
+// Installs abort_callback on ctx for the scope when control.check is non-null.
+struct AbortGuard {
+    llama_context * ctx;
+    const lexis_control control;
+
+    AbortGuard(llama_context * context, lexis_control ctrl) noexcept;
+    ~AbortGuard() noexcept;
+
+    AbortGuard(const AbortGuard &) = delete;
+    AbortGuard & operator=(const AbortGuard &) = delete;
+    AbortGuard(AbortGuard &&) = delete;
+    AbortGuard & operator=(AbortGuard &&) = delete;
+};
 
 struct failure final : std::runtime_error {
     int status;

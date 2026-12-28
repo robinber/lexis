@@ -156,10 +156,14 @@ fn recorded_requests_replay_identically() -> Result<(), Box<dyn Error>> {
             assert!(out.eos, "truncated case {index}");
             let (text, status) = validate_correction_output(&case.raw, &out.text, true);
             assert_eq!(status, CorrectionStatus::Ok, "rejected case {index}");
-            if format!("{:x}", Sha256::digest(text.as_bytes())) == case.expected {
+            let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+            if digest == case.expected {
                 matches += 1;
             } else {
-                eprintln!("Mismatch at case {index} ({out:?})");
+                eprintln!(
+                    "Mismatch at case {index} (eos={}, output_tokens={}, drafted={}, accepted={}, rollbacks={}, sha256={digest})",
+                    out.eos, out.output_tokens, out.drafted, out.accepted, out.rollbacks
+                );
             }
             accepted += out.accepted;
             drafted += out.drafted;

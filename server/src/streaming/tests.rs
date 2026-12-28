@@ -782,3 +782,104 @@ fn retry_decoder_reuses_prefix_buffer_and_preserves_cache_on_error() -> Result<(
     assert_eq!(decoder.backend().encodes, encodes_after);
     Ok(())
 }
+
+#[test]
+fn all_quiet_non_zero_segment_skips_asr_on_commit() -> Result<(), StreamError> {
+    let room_tone = pcm_sample(20, 120 * FRAME);
+    let mut final_calls = 0usize;
+    let mut cfg = StreamConfig::new(segmenter(Policy::Pause)?);
+    cfg.first_preview_ms = None;
+    let updates = stream_packets(
+        chunk_irregular(&room_tone, &[FRAME_BYTES]),
+        cfg,
+        FnRecognizer(|_: &[u8], final_decode| {
+            if final_decode {
+                final_calls += 1;
+            }
+            Ok(DecodedSegment::normal("unexpected"))
+        }),
+        None,
+    )?;
+    assert_eq!(final_calls, 0);
+    let commit = updates
+        .iter()
+        .find(|u| u.kind == UpdateKind::Commit)
+        .expect("commit update");
+    assert_eq!(commit.status, SegmentStatus::QuietTail);
+    assert_eq!(commit.text, "");
+    Ok(())
+}
+
+#[test]
+fn invalid_preview_keeps_previous_draft_without_emitting_blank() -> Result<(), StreamError> {
+    struct FlakyBackend {
+        calls: usize,
+        drafts: Vec<Vec<u32>>,
+    }
+
+    impl RawBackend for FlakyBackend {
+        type Features = usize;
+
+        fn encode(&mut self, pcm: &[u8]) -> Result<Self::Features, StreamError> {
+            Ok(pcm.len())
+        }
+
+        fn decode(
+            &mut self,
+            _features: &Self::Features,
+            _terms: &[String],
+            draft: &[u32],
+        ) -> Result<RawDecode, StreamError> {
+            self.calls += 1;
+            self.drafts.push(draft.to_vec());
+            match self.calls {
+                1 => Ok(RawDecode {
+                    text: "first draft".to_owned(),
+                    eos: true,
+                    tokens: vec![1, 2, 3],
+                    verified: 0,
+                }),
+                2 => Ok(RawDecode {
+                    text: "bad\u{fffd}".to_owned(),
+                    eos: false,
+                    tokens: vec![4],
+                    verified: 0,
+                }),
+                _ => Ok(RawDecode {
+                    text: "recovered draft".to_owned(),
+                    eos: true,
+                    tokens: vec![5, 3],
+                    verified: 0,
+                }),
+            }
+        }
+    }
+
+    let mut cfg = StreamConfig::new(segmenter(Policy::Pause)?);
+    cfg.first_preview_ms = Some(20);
+    cfg.preview_ms = 20;
+    let decoder = RetryDecoder::new(
+        FlakyBackend {
+            calls: 0,
+            drafts: Vec::new(),
+        },
+        vec!["Rust".to_owned()],
+        true,
+    );
+    let mut processor = StreamProcessor::new(cfg, decoder)?;
+    let frame = pcm_sample(800, FRAME);
+    let mut previews = Vec::new();
+    for _ in 0..3 {
+        processor.push_packet(&frame, true, None, |u| {
+            if u.kind == UpdateKind::Preview {
+                previews.push(u.text);
+            }
+        })?;
+    }
+    assert_eq!(previews, vec!["first draft", "recovered draft"]);
+    assert_eq!(
+        processor.recognizer().backend().drafts,
+        vec![vec![], vec![1, 2, 3], vec![]]
+    );
+    Ok(())
+}

@@ -14,8 +14,10 @@ clap.workspace = true
 futures-util.workspace = true
 hound = "3.5.1"
 serde_json.workspace = true
+terminal_size = "0.4.4"
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
 tokio-tungstenite.workspace = true
+unicode-width = "0.2.3"
 
 [lints]
 workspace = true

@@ -28,7 +28,7 @@
 #pragma once
 
 #include <cstddef>
-#include <unordered_map>
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -37,6 +37,7 @@ namespace lexis {
 class ContextBiasingTree {
    public:
     static constexpr int kRoot = 0;
+    static constexpr float kMaxBiasParam = 100.0f;
 
     // The first `unscored` tokens of a phrase, such as a word separator or an
     // apostrophe, only locate it.
@@ -47,7 +48,11 @@ class ContextBiasingTree {
 
     void build(const std::vector<Phrase>& phrases, float start_score, float depth_scaling);
 
-    void clear() { nodes_.assign(1, Node{}); }
+    void clear() {
+        nodes_.assign(1, Node{});
+        root_boost_ = StepBoost{};
+        seen_table_size_ = 2;
+    }
     bool empty() const { return nodes_.size() <= 1; }
 
     // Additive per-token bias from `state`, before the fusion alpha:
@@ -57,6 +62,11 @@ class ContextBiasingTree {
         float base = 0.0f;
         std::vector<std::pair<int, float>> specials;
     };
+    const StepBoost& root_boost() const { return root_boost_; }
+    size_t seen_table_size() const { return seen_table_size_; }
+    void step_boost_into(
+        int state, StepBoost& out, std::vector<std::pair<int, uint32_t>>& seen_scratch,
+        uint32_t& epoch) const;
     StepBoost step_boost(int state) const;
 
     // Aho-Corasick goto: state after emitting `token` from `state`.
@@ -71,10 +81,13 @@ class ContextBiasingTree {
         bool scored = false;
         bool is_end = false;
         int fail = kRoot;
-        std::unordered_map<int, int> next;  // token id -> child node index
+        std::vector<std::pair<int, int>> next;  // sorted (token id, child node index)
     };
     std::vector<Node> nodes_{Node{}};  // nodes_[0] = root
-    void fill_fail();
+    StepBoost root_boost_;
+    size_t seen_table_size_ = 2;
+    int find_child(int node, int token) const;
+    bool fill_fail();
 };
 
 // Biased choice of one greedy decoder. A zero strength builds no tree, so it
@@ -97,6 +110,9 @@ class TermBias {
 
    private:
     ContextBiasingTree tree_;
+    ContextBiasingTree::StepBoost boost_scratch_;
+    std::vector<std::pair<int, uint32_t>> seen_scratch_;
+    uint32_t seen_epoch_ = 0;
     float strength_ = 0.0f;
     int node_ = ContextBiasingTree::kRoot;
 };

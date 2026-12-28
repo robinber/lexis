@@ -232,53 +232,55 @@ impl Capture {
         S: Stream<Item = Result<Message, E>> + Unpin,
         F: FnMut(&mut Context<'_>) -> Poll<Result<(), ()>>,
     {
+        enum SinkStep<M> {
+            Socket(Option<M>),
+            Sink(Result<(), ()>),
+        }
+
         let mut prefer_sink = false;
         loop {
             if self.stop.is_cancelled() {
                 return Err(Abort::Reject(EVENT_OVERFLOW));
             }
-            if prefer_sink {
-                let done = tokio::select! {
-                    biased;
-                    () = sleep_until(self.deadline) => return Err(self.timeout_abort()),
-                    () = sleep_until(write_deadline) => return Err(Abort::Disconnect),
-                    res = poll_fn(|cx| op(cx)) => {
-                        res.map_err(|()| Abort::Disconnect)?;
-                        true
+            let step = tokio::select! {
+                biased;
+                () = sleep_until(self.deadline) => return Err(self.timeout_abort()),
+                () = sleep_until(write_deadline) => return Err(Abort::Disconnect),
+                step = poll_fn(|cx| {
+                    if prefer_sink {
+                        if let Poll::Ready(res) = op(cx) {
+                            return Poll::Ready(SinkStep::Sink(res));
+                        }
+                        if let Poll::Ready(message) = Pin::new(&mut *socket).poll_next(cx) {
+                            return Poll::Ready(SinkStep::Socket(message));
+                        }
+                    } else {
+                        if let Poll::Ready(message) = Pin::new(&mut *socket).poll_next(cx) {
+                            return Poll::Ready(SinkStep::Socket(message));
+                        }
+                        if let Poll::Ready(res) = op(cx) {
+                            return Poll::Ready(SinkStep::Sink(res));
+                        }
                     }
-                    message = socket.next() => {
-                        let Some(Ok(message)) = message else {
-                            return Err(Abort::Disconnect);
-                        };
-                        self.accept(message)?;
-                        false
-                    }
-                };
-                if done {
+                    Poll::Pending
+                }) => step,
+            };
+            match step {
+                SinkStep::Sink(res) => {
+                    res.map_err(|()| Abort::Disconnect)?;
                     return Ok(());
                 }
-                tokio::task::consume_budget().await;
-            } else {
-                let done = tokio::select! {
-                    biased;
-                    () = sleep_until(self.deadline) => return Err(self.timeout_abort()),
-                    () = sleep_until(write_deadline) => return Err(Abort::Disconnect),
-                    message = socket.next() => {
-                        let Some(Ok(message)) = message else {
-                            return Err(Abort::Disconnect);
-                        };
-                        self.accept(message)?;
-                        false
+                SinkStep::Socket(message) => {
+                    let Some(Ok(message)) = message else {
+                        return Err(Abort::Disconnect);
+                    };
+                    self.accept(message)?;
+                    if prefer_sink {
+                        tokio::task::consume_budget().await;
+                    } else {
+                        prefer_sink = true;
                     }
-                    res = poll_fn(|cx| op(cx)) => {
-                        res.map_err(|()| Abort::Disconnect)?;
-                        true
-                    }
-                };
-                if done {
-                    return Ok(());
                 }
-                prefer_sink = true;
             }
         }
     }

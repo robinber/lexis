@@ -12,7 +12,10 @@
       ["Tout va bien.", "\r\n", "Le train arrive."],
       ["Un autre exemple.", "\u3000", "La suite demain."],
       ["Je contacte Mme. Martin en premier.", " ", "La suite demain."],
-      ["L’eau coule vite.", " ", "Nouvelle phrase."]
+      ["L’eau coule vite.", " ", "Nouvelle phrase."],
+      ["C'est aujourd'hui.", " ", "Nous repartons."],
+      ["C'est peut-être.", " ", "Nous repartons."],
+      ["Premier point.", " ", "Dans 5 minutes je pars."]
     ],
     "reject": [
       ["Je contacte MME.", "Martin en premier."],
@@ -21,6 +24,7 @@
       ["Elle dit « Première phrase.", "Seconde phrase. »"],
       ["Un instant...", "Nous verrons demain."],
       ["Tout va bien ?!", "Nous en reparlerons."],
+      ["Bonjour ? !", "Nous en reparlerons."],
       ["Le train arrive.", "nous sommes prêts."],
       ["Le train arrive.", "Demain"]
     ]

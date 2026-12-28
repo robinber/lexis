@@ -3,16 +3,29 @@
 # Keep .local/bloop-core, .local/bloop-proofread and BLOOP_CORE_* unchanged;
 # the external Bloop feat/core-dictation build reads those exact names.
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 binary="$root/.local/bloop-core"
 export BLOOP_CORE_CORRECTION=0
 check=(--language fr)
-if [[ "${1:-}" == "--proofread" ]]; then
-    binary="$root/.local/bloop-proofread"
-    export BLOOP_CORE_CORRECTION=1
-    check+=(--proofreader)
-fi
+case "$#" in
+    0) ;;
+    1)
+        if [[ "$1" == "--proofread" ]]; then
+            binary="$root/.local/bloop-proofread"
+            export BLOOP_CORE_CORRECTION=1
+            check+=(--proofreader)
+        else
+            echo "Unknown option: $1. Usage: ${0##*/} [--proofread]" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "Unexpected arguments: $*. Usage: ${0##*/} [--proofread]" >&2
+        exit 1
+        ;;
+esac
 if [[ ! -x "$binary" ]]; then
     echo "Configure the Bloop test binary. See docs/usage.md." >&2
     exit 1

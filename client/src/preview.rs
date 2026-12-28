@@ -102,13 +102,30 @@ fn strip_exponent(input: &str) -> Option<&str> {
     (tail.len() < after_sign.len()).then_some(tail)
 }
 
+fn is_command_char(ch: char) -> bool {
+    is_word_char(ch) || ch == '-'
+}
+
 fn match_slash_command(rest: &str, prev_is_word: bool) -> Option<&str> {
     if prev_is_word {
         return None;
     }
-    let after_slash = rest.strip_prefix('/')?;
-    let tail = after_slash.trim_start_matches(|ch: char| is_word_char(ch) || ch == '-');
-    (tail.len() < after_slash.len() && !next_is_word(tail)).then_some(tail)
+    let mut cur = rest.strip_prefix('/')?;
+    loop {
+        let tail = cur.trim_start_matches(is_command_char);
+        if tail.len() == cur.len() {
+            return None;
+        }
+        cur = tail;
+        let mut sep_chars = cur.chars();
+        if let Some(':' | '.') = sep_chars.next()
+            && sep_chars.clone().next().is_some_and(is_command_char)
+        {
+            cur = sep_chars.as_str();
+            continue;
+        }
+        return (!next_is_word(cur)).then_some(cur);
+    }
 }
 
 fn match_number_literal(rest: &str, prev_is_word: bool) -> Option<&str> {
@@ -271,6 +288,11 @@ mod tests {
     fn tokenizer_keeps_slash_commands_intact() {
         assert_eq!(token_strings("/doc"), ["/doc"]);
         assert_eq!(token_strings("/check-cpu"), ["/check-cpu"]);
+        assert_eq!(token_strings("/agent:explain"), ["/agent:explain"]);
+        assert_eq!(token_strings("/team.service:sync"), ["/team.service:sync"]);
+        assert_eq!(token_strings("/a:b."), ["/a:b"]);
+        assert_eq!(token_strings("/agent:"), ["/agent"]);
+        assert_eq!(token_strings("/foo..bar"), ["/foo", "bar"]);
         assert_eq!(token_strings("/foo_bar"), ["/foo_bar"]);
         assert_eq!(token_strings("/Δelta-2"), ["/Δelta-2"]);
         assert_eq!(token_strings("/-"), ["/-"]);
@@ -281,6 +303,10 @@ mod tests {
         assert_eq!(token_strings("/a-/b"), ["/a-", "/b"]);
         assert_eq!(token_strings("/"), Vec::<&str>::new());
         assert_eq!(token_strings("run /check-cpu"), ["run", "/check-cpu"]);
+        assert_eq!(
+            token_strings("run /agent:explain"),
+            ["run", "/agent:explain"]
+        );
 
         let mut renderer = PreviewRenderer::new(PreviewDisplay::DeferOne);
         assert_eq!(renderer.update("preview", "run /check-cpu"), "run");
@@ -290,6 +316,18 @@ mod tests {
         );
         // Case change in a slash command resets agreement on that token.
         assert_eq!(renderer.update("preview", "run /Check-cpu"), "run");
+
+        let mut compound = PreviewRenderer::new(PreviewDisplay::DeferOne);
+        assert_eq!(compound.update("preview", "run /agent:explain"), "run");
+        assert_eq!(
+            compound.update("preview", "run /agent:explain"),
+            "run /agent:explain"
+        );
+        assert_eq!(compound.update("preview", "run /team.service:sync"), "run");
+        assert_eq!(
+            compound.update("preview", "run /team.service:sync"),
+            "run /team.service:sync"
+        );
     }
 
     #[test]

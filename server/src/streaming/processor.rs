@@ -18,7 +18,7 @@ pub struct StreamConfig {
     pub segmenter: Segmenter,
     /// Interval between previews, in milliseconds.
     pub preview_ms: u32,
-    /// Delay before the first preview of a segment, or `preview_ms` when `None`.
+    /// Delay before the first preview of a dictation, or `preview_ms` when `None`.
     pub first_preview_ms: Option<u32>,
     /// Longest quiet residue after a pause that is dropped without recognition.
     pub quiet_tail_ms: u32,
@@ -57,7 +57,6 @@ pub struct StreamProcessor<R: SegmentRecognizer> {
     recognizer: R,
     step: usize,
     next_interval: usize,
-    quiet_tail: usize,
     pending: Vec<u8>,
     last_end: Option<usize>,
     last_text: String,
@@ -85,7 +84,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             recognizer,
             step,
             next_interval,
-            quiet_tail: ms_to_samples(config.quiet_tail_ms),
             pending: Vec::with_capacity(FRAME_BYTES * 2),
             last_end: None,
             last_text: String::new(),
@@ -125,15 +123,18 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         self.reset_buffers();
     }
 
-    fn recognize_preview(&mut self) -> Result<String, StreamError> {
+    fn recognize_preview(&mut self) -> Result<Option<String>, StreamError> {
         if !self.segmenter.nonzero() {
-            return Ok(String::new());
+            return Ok(Some(String::new()));
         }
         if self.last_end == Some(self.segmenter.end()) {
-            return Ok(self.last_text.clone());
+            return Ok(Some(self.last_text.clone()));
         }
         let decoded = self.recognizer.decode(self.segmenter.buffer(), false)?;
-        Ok(decoded.text)
+        if !decoded.valid {
+            return Ok(None);
+        }
+        Ok(Some(decoded.text))
     }
 
     fn preview_due(&self) -> bool {
@@ -145,19 +146,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         let start = self.segmenter.start();
         let end = self.segmenter.end();
         let length = end.saturating_sub(start);
-        if reason == BoundaryReason::Release
-            && self.previous_boundary == Some(BoundaryReason::Pause)
-            && length <= self.quiet_tail
-            && self.segmenter.quiet() == length
-        {
-            return Ok(Update::commit(
-                start,
-                end,
-                String::new(),
-                Some(reason),
-                SegmentStatus::QuietTail,
-            ));
-        }
         if !self.segmenter.nonzero() {
             return Ok(Update::commit(
                 start,
@@ -165,6 +153,15 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
                 String::new(),
                 Some(reason),
                 SegmentStatus::Normal,
+            ));
+        }
+        if self.segmenter.quiet() == length {
+            return Ok(Update::commit(
+                start,
+                end,
+                String::new(),
+                Some(reason),
+                SegmentStatus::QuietTail,
             ));
         }
         let result = self.recognizer.decode(self.segmenter.buffer(), true)?;
@@ -271,17 +268,19 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             self.commit_boundary(boundary, &mut emit)?;
         } else if backlog_empty && self.preview_due() {
             self.next_interval = self.step;
-            let text = match self.recognize_preview() {
-                Ok(text) => text,
+            let preview = match self.recognize_preview() {
+                Ok(preview) => preview,
                 Err(err) => {
                     self.mark_errored();
                     return Err(err);
                 }
             };
             let end = self.segmenter.end();
-            self.last_text = text.clone();
             self.last_end = Some(end);
-            emit(Update::preview(self.segmenter.start(), end, text));
+            if let Some(text) = preview {
+                self.last_text = text.clone();
+                emit(Update::preview(self.segmenter.start(), end, text));
+            }
         }
         Ok(())
     }

@@ -95,7 +95,20 @@ pub(crate) fn visible(text: &str) -> &str {
 
 fn validate_completed_text(raw: &str, raw_output: &str) -> (String, CorrectionStatus) {
     let trimmed = visible(raw_output);
-    if trimmed.is_empty() || trimmed.contains('\u{fffd}') {
+    if trimmed.is_empty()
+        || trimmed.contains('\u{fffd}')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return (raw.to_owned(), CorrectionStatus::Invalid);
+    }
+    let raw_chars = raw.trim().chars().count();
+    let out_chars = trimmed.chars().count();
+    if raw_chars >= 20
+        && (out_chars.saturating_mul(2) < raw_chars
+            || out_chars > raw_chars.saturating_mul(2).saturating_add(40))
+    {
         return (raw.to_owned(), CorrectionStatus::Invalid);
     }
     if !preserves_literals(raw, trimmed) {

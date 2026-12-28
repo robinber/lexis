@@ -874,3 +874,119 @@ async fn replacement_pairs_reach_the_server_and_must_be_acknowledged() -> Result
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mic_with_missing_ffmpeg_fails_before_opening_websocket() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut command = Command::new(CLI);
+    command
+        .env("PATH", "")
+        .args(["--mic", "--json", "--url"])
+        .arg(format!("ws://{addr}/v1/dictation"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+    let output = timeout(Duration::from_secs(5), support::output(&mut command)).await??;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("FFmpeg"), "{stderr}");
+    assert!(
+        !accept_task.is_finished(),
+        "server should never receive a WebSocket connection when FFmpeg is missing"
+    );
+    accept_task.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_on_microphone_terminates_ffmpeg_child() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("lexis-cli-sigterm-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let pid_file = dir.join("ffmpeg.pid");
+
+    let outcome = timeout(Duration::from_secs(8), async {
+        support::write_executable(
+            &dir.join("ffmpeg"),
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\n/bin/dd if=/dev/zero bs=640 count=1 2>/dev/null\nexec /bin/sleep 30\n",
+                pid_file.display()
+            ),
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .env("PATH", &dir)
+            .args(["--mic", "--device", "2"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = support::spawn(&mut command)?;
+        let cli_pid = child.id().context("no cli pid")?;
+
+        let server = async {
+            let mut ws = accept_async(listener.accept().await?.0).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            ws.send(Message::text(
+                json!({
+                    "kind": "opened",
+                    "id": open["id"],
+                    "mode": "clean",
+                    "correction": false,
+                    "dictionary_size": 0,
+                })
+                .to_string(),
+            ))
+            .await?;
+            // Wait for the first audio frame so fake ffmpeg is definitely running.
+            let first = ws.next().await.context("audio")??;
+            assert_eq!(first, Message::binary(vec![0; 640]));
+            let status =
+                support::status(Command::new("/bin/kill").arg("-TERM").arg(cli_pid.to_string()))
+                    .await?;
+            assert!(status.success());
+            let _ = ws.next().await;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let started = std::time::Instant::now();
+        let (server_res, output) = tokio::join!(server, child.wait_with_output());
+        let elapsed = started.elapsed();
+        server_res?;
+        Ok::<_, anyhow::Error>((elapsed, output?))
+    })
+    .await;
+
+    let ffmpeg_pid = fs::read_to_string(&pid_file)
+        .ok()
+        .map(|s| s.trim().to_owned());
+    let _ = fs::remove_dir_all(&dir);
+    let (elapsed, output) = outcome??;
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "CLI took {elapsed:?} to exit on SIGTERM"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("interrupted"), "{stderr}");
+
+    let ffmpeg_pid = ffmpeg_pid.context("fake ffmpeg never wrote its pid")?;
+    let alive = support::status(Command::new("/bin/kill").arg("-0").arg(&ffmpeg_pid)).await?;
+    assert!(
+        !alive.success(),
+        "fake ffmpeg pid {ffmpeg_pid} is still alive after SIGTERM"
+    );
+    Ok(())
+}

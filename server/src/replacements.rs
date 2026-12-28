@@ -9,8 +9,14 @@
 //! only fires on whole words. Each segment is rewritten once, so a heard form
 //! split by a segment boundary is left unchanged.
 
-use std::{borrow::Cow, collections::HashSet, error::Error, fmt};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt,
+};
 
+use icu_normalizer::ComposingNormalizer;
 use lexis_protocol::{MAX_REPLACEMENTS, is_valid_term};
 use serde::Deserialize;
 
@@ -73,14 +79,18 @@ struct Unit {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Replacements {
     rules: Vec<Rule>,
+    buckets: HashMap<char, Vec<usize>>,
 }
 
-/// Fold `text` for matching: case-folded characters, with each run of
-/// whitespace reduced to one space that spans the whole run.
+/// Fold `text` for matching: NFC-normalized and case-folded clusters, curly
+/// apostrophes folded to ASCII, with each run of whitespace reduced to one
+/// space spanning the whole run.
 fn units(text: &str) -> Vec<Unit> {
+    let normalizer = ComposingNormalizer::new_nfc();
     let mut units: Vec<Unit> = Vec::with_capacity(text.len());
-    for (start, ch) in text.char_indices() {
-        let end = start + ch.len_utf8();
+    let mut iter = text.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        let mut end = start + ch.len_utf8();
         if ch.is_whitespace() {
             match units.last_mut() {
                 Some(run) if run.ch == ' ' => run.end = end,
@@ -93,10 +103,21 @@ fn units(text: &str) -> Vec<Unit> {
             }
             continue;
         }
-        let mut buffer = [0; 4];
-        let folded = casefold_cow(ch.encode_utf8(&mut buffer));
+        while let Some(&(mark_start, mark_ch)) = iter.peek() {
+            if is_mark(mark_ch) {
+                end = mark_start + mark_ch.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let Some(cluster) = text.get(start..end) else {
+            continue;
+        };
+        let normalized = normalizer.normalize(cluster);
+        let folded = casefold_cow(normalized.as_ref());
         units.extend(folded.chars().enumerate().map(|(index, ch)| Unit {
-            ch,
+            ch: if ch == '\u{2019}' { '\'' } else { ch },
             start,
             end,
             head: index == 0,
@@ -123,18 +144,33 @@ fn word_after(text: &str, offset: usize) -> bool {
 }
 
 fn occurrences(text: &str, written: &str) -> usize {
-    let starts_word = written.chars().next().is_some_and(is_word_part);
-    let ends_word = written.chars().next_back().is_some_and(is_word_part);
-    text.match_indices(written)
+    let Some(first) = written.chars().next() else {
+        return 0;
+    };
+    let Some(last) = written.chars().next_back() else {
+        return 0;
+    };
+    let normalized = ComposingNormalizer::new_nfc().normalize(text);
+    let haystack = normalized.as_ref();
+    haystack
+        .match_indices(written)
         .filter(|(start, found)| {
-            !(starts_word && word_before(text, *start))
-                && !(ends_word && word_after(text, start + found.len()))
+            let left_blocked = haystack
+                .get(..*start)
+                .and_then(|head| head.chars().next_back())
+                .is_some_and(|ch| is_word_part(ch) || ch == first);
+            let right_blocked = haystack
+                .get(start + found.len()..)
+                .and_then(|tail| tail.chars().next())
+                .is_some_and(|ch| is_word_part(ch) || ch == last);
+            !left_blocked && !right_blocked
         })
         .count()
 }
 
 impl Replacements {
-    /// Validate client pairs. Forms are trimmed of surrounding whitespace.
+    /// Validate client pairs. Forms are trimmed of surrounding whitespace and
+    /// normalized to NFC.
     ///
     /// # Errors
     ///
@@ -143,29 +179,46 @@ impl Replacements {
     pub fn new<'a>(
         pairs: impl IntoIterator<Item = &'a Replacement>,
     ) -> Result<Self, ReplacementError> {
+        let normalizer = ComposingNormalizer::new_nfc();
         let mut seen = HashSet::new();
         let mut rules = Vec::new();
+        let mut buckets: HashMap<char, Vec<usize>> = HashMap::new();
         for pair in pairs {
             if rules.len() == MAX_REPLACEMENTS {
                 return Err(ReplacementError::TooMany);
             }
-            let heard = pair.heard.trim();
-            let written = pair.written.trim();
-            if !is_valid_term(heard) || !is_valid_term(written) || !heard.chars().any(is_word) {
+            let heard = normalizer.normalize(pair.heard.trim());
+            let written = normalizer.normalize(pair.written.trim());
+            if !is_valid_term(heard.as_ref())
+                || !is_valid_term(written.as_ref())
+                || !heard.chars().any(is_word)
+            {
                 return Err(ReplacementError::InvalidForm);
             }
-            let pattern: Vec<char> = units(heard).iter().map(|unit| unit.ch).collect();
+            let pattern: Vec<char> = units(heard.as_ref()).iter().map(|unit| unit.ch).collect();
+            let Some(&first) = pattern.first() else {
+                return Err(ReplacementError::InvalidForm);
+            };
             if !seen.insert(pattern.clone()) {
                 return Err(ReplacementError::DuplicateHeard);
             }
+            let index = rules.len();
             rules.push(Rule {
-                starts_word: pattern.first().copied().is_some_and(is_word_part),
+                starts_word: is_word_part(first),
                 ends_word: pattern.last().copied().is_some_and(is_word_part),
                 pattern,
-                written: written.to_owned(),
+                written: written.into_owned(),
+            });
+            buckets.entry(first).or_default().push(index);
+        }
+        for indices in buckets.values_mut() {
+            indices.sort_by(|&a, &b| {
+                let len_a = rules.get(a).map_or(0, |rule| rule.pattern.len());
+                let len_b = rules.get(b).map_or(0, |rule| rule.pattern.len());
+                len_b.cmp(&len_a).then_with(|| a.cmp(&b))
             });
         }
-        Ok(Self { rules })
+        Ok(Self { rules, buckets })
     }
 
     /// Number of pairs in this session.
@@ -180,13 +233,21 @@ impl Replacements {
         self.rules.is_empty()
     }
 
+    /// Iterate over the validated written forms in insertion order.
+    pub fn written_forms(&self) -> impl Iterator<Item = &str> {
+        self.rules.iter().map(|rule| rule.written.as_str())
+    }
+
     fn match_at(&self, text: &str, units: &[Unit], at: usize) -> Option<(usize, &str)> {
         let first = units.get(at)?;
         if !first.head {
             return None;
         }
-        let mut best: Option<(usize, &str)> = None;
-        for rule in &self.rules {
+        let bucket = self.buckets.get(&first.ch)?;
+        for &rule_index in bucket {
+            let Some(rule) = self.rules.get(rule_index) else {
+                continue;
+            };
             let next = at + rule.pattern.len();
             let Some(window) = units.get(at..next) else {
                 continue;
@@ -194,8 +255,7 @@ impl Replacements {
             let Some(last) = window.last() else {
                 continue;
             };
-            if best.is_some_and(|(found, _)| found >= next)
-                || units.get(next).is_some_and(|unit| !unit.head)
+            if units.get(next).is_some_and(|unit| !unit.head)
                 || !window
                     .iter()
                     .zip(&rule.pattern)
@@ -205,9 +265,10 @@ impl Replacements {
             {
                 continue;
             }
-            best = Some((next, rule.written.as_str()));
+            // Buckets are sorted by descending pattern length, so the first hit is longest.
+            return Some((next, rule.written.as_str()));
         }
-        best
+        None
     }
 
     /// Replace every heard form in `text` with its written form.
@@ -393,5 +454,51 @@ mod tests {
         }
         assert!(Replacements::default().preserved("a", "b"));
         assert!(rules.preserved("nothing", "something else"));
+    }
+
+    #[test]
+    fn nfc_nfd_and_apostrophe_variants_match_with_exact_spans() {
+        let nfc_rule = rules(&[("café", "CAFÉ")]);
+        assert_eq!(nfc_rule.apply("un cafe\u{0301} chaud"), "un CAFÉ chaud");
+        assert!(nfc_rule.preserved("un CAFÉ", "un CAFE\u{0301}"));
+
+        let nfd_rule = rules(&[("cafe\u{0301}", "caf\u{00e9}")]);
+        assert_eq!(nfd_rule.apply("un café chaud"), "un café chaud");
+        assert!(nfd_rule.preserved("un café", "un cafe\u{0301}"));
+
+        let apos_rule = rules(&[("l'ami", "l’ami")]);
+        assert_eq!(apos_rule.apply("bonjour l\u{2019}ami"), "bonjour l’ami");
+        assert_eq!(apos_rule.apply("bonjour l'ami"), "bonjour l’ami");
+        assert_eq!(
+            Replacements::new(&pairs(&[("l'ami", "a"), ("l\u{2019}ami", "b")])),
+            Err(ReplacementError::DuplicateHeard)
+        );
+    }
+
+    #[test]
+    fn punctuation_edged_written_forms_require_clean_boundaries() {
+        let rules = rules(&[("see plus plus", "C++"), ("at user", "@user")]);
+        assert!(rules.preserved("Use C++.", "Use C++, please."));
+        assert!(!rules.preserved("Use C++.", "Use C++x."));
+        assert!(!rules.preserved("Use C++.", "Use C+++."));
+        assert!(rules.preserved("Ping @user.", "Ping (@user)."));
+        assert!(!rules.preserved("Ping @user.", "Ping foo@user."));
+        assert!(!rules.preserved("Ping @user.", "Ping @@user."));
+    }
+
+    #[test]
+    fn full_bucketed_rule_set_matches_longest_and_preserves_order() {
+        let many: Vec<Replacement> = (0..MAX_REPLACEMENTS)
+            .map(|index| Replacement {
+                heard: format!("mot{index}"),
+                written: format!("W{index}"),
+            })
+            .collect();
+        let set = Replacements::new(&many).expect("valid 512-rule set");
+        assert_eq!(set.len(), MAX_REPLACEMENTS);
+        assert_eq!(set.written_forms().count(), MAX_REPLACEMENTS);
+        assert_eq!(set.written_forms().next(), Some("W0"));
+        assert_eq!(set.written_forms().last(), Some("W511"));
+        assert_eq!(set.apply("mot0 mot255 mot511"), "W0 W255 W511");
     }
 }

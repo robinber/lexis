@@ -38,6 +38,8 @@ const INPUT_CAPACITY: usize = 64;
 const EVENT_CAPACITY: usize = 32;
 /// Wait for a model owner that ignored its startup deadline.
 const STARTUP_ABORT_GRACE: Duration = Duration::from_secs(5);
+/// Wait for a model owner that ignored cancellation during shutdown.
+const SHUTDOWN_ABORT_GRACE: Duration = Duration::from_secs(5);
 /// Wait for open connections to close on shutdown.
 const HTTP_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -294,19 +296,22 @@ where
     drop(http);
 
     // Join the synchronous model owner. Bound the wait after a startup timeout
-    // so a wedged load cannot defeat the startup limit.
+    // or shutdown so a wedged blocking task cannot hang indefinitely.
     let owner_result = if owner_done {
         Ok(())
-    } else if matches!(exit, Exit::StartupTimeout) {
-        match tokio::time::timeout(STARTUP_ABORT_GRACE, &mut owner).await {
+    } else {
+        let grace = if matches!(exit, Exit::StartupTimeout) {
+            STARTUP_ABORT_GRACE
+        } else {
+            SHUTDOWN_ABORT_GRACE
+        };
+        match tokio::time::timeout(grace, &mut owner).await {
             Ok(Ok(res)) => res,
             Ok(Err(join_err)) => Err(join_err).context("model owner panicked"),
-            Err(_) => Ok(()),
-        }
-    } else {
-        match owner.await {
-            Ok(res) => res,
-            Err(join_err) => Err(join_err).context("model owner panicked"),
+            Err(_) if matches!(exit, Exit::StartupTimeout) => Ok(()),
+            Err(_) => Err(anyhow::anyhow!(
+                "model owner did not stop within shutdown grace"
+            )),
         }
     };
 

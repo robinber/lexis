@@ -470,8 +470,13 @@ impl Proofreader {
                     result: None,
                 });
             }
-        } else if let Some(cand) = candidate
-            && self.submit(cand.clone(), true)
+        } else if let Some(cand) = candidate && !self.crossing.as_ref().is_some_and(|crossing| {
+            matches!(
+                crossing.result,
+                Some((_, status))
+                    if !matches!(status, CorrectionStatus::Ok | CorrectionStatus::ProtectedValue)
+            )
+        }) && self.submit(cand.clone(), true)
         {
             self.speculation = Some((event.start, cand));
             self.prefix_attempts += 1;

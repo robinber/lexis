@@ -67,11 +67,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     } else {
         let llama = source.join("llama.cpp");
-        if !llama.join(".git").exists() {
+        let dot_git = llama.join(".git");
+        if !dot_git.exists() {
             return Err(
                 "run `git submodule update --init engine/llama.cpp`, or set LEXIS_NATIVE_DIR to a configured CMake tree"
                     .into(),
             );
+        }
+        println!("cargo::rerun-if-changed={}", dot_git.display());
+        if dot_git.is_file()
+            && let Ok(content) = fs::read_to_string(&dot_git)
+            && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
+            && let Ok(head) = llama.join(gitdir).join("HEAD").canonicalize()
+        {
+            println!("cargo::rerun-if-changed={}", head.display());
         }
         let mut checkout = OsString::from("-DLLAMA_CPP_DIR=");
         checkout.push(&llama);

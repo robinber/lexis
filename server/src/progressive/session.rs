@@ -1,6 +1,14 @@
 //! Dictation session state machine coordinating segmentation, ASR, and proofreading.
 
-use std::{borrow::Cow, collections::BTreeMap, error::Error, fmt, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    fmt,
+    sync::Arc,
+};
+
+use lexis_protocol::MAX_DICTIONARY_TERMS;
 
 use crate::{
     config::{Config, Preview},
@@ -12,9 +20,10 @@ use crate::{
     },
     replacements::{Replacement, ReplacementError, Replacements},
     streaming::{
-        AudioObserver, FRAME_BYTES, SegmentRecognizer, StreamConfig, StreamError, StreamProcessor,
-        Update, UpdateKind,
+        AudioObserver, FRAME_BYTES, SegmentRecognizer, SegmentStatus, StreamConfig, StreamError,
+        StreamProcessor, Update, UpdateKind,
     },
+    text::casefold,
 };
 
 use super::{
@@ -38,7 +47,7 @@ pub struct SessionConfig {
     pub replacements: Vec<Replacement>,
     /// Interval between previews, in milliseconds.
     pub preview_ms: u32,
-    /// Delay before the first preview of a segment, or `preview_ms` when `None`.
+    /// Delay before the first preview of a dictation, or `preview_ms` when `None`.
     pub first_preview_ms: Option<u32>,
 }
 
@@ -216,13 +225,6 @@ impl<R: SegmentRecognizer> SessionRecognizer<R> {
             timings.observe(event);
         }
     }
-
-    fn retries(&self) -> usize {
-        match self {
-            Self::Direct(_) => 0,
-            Self::Timed(timings) => timings.retries(),
-        }
-    }
 }
 
 impl<R: SegmentRecognizer> SegmentRecognizer for SessionRecognizer<R> {
@@ -261,6 +263,24 @@ enum SessionState {
     Errored,
 }
 
+fn with_replacement_hints(terms: &[String], replacements: &Replacements) -> Vec<String> {
+    let mut result = terms.to_vec();
+    if replacements.is_empty() || result.len() >= MAX_DICTIONARY_TERMS {
+        return result;
+    }
+    let mut seen: HashSet<String> = result.iter().map(|term| casefold(term)).collect();
+    for written in replacements.written_forms() {
+        if result.len() >= MAX_DICTIONARY_TERMS {
+            break;
+        }
+        let key = casefold(written);
+        if seen.insert(key) {
+            result.push(written.to_owned());
+        }
+    }
+    result
+}
+
 /// Coordinate the lifetime of a single dictation.
 ///
 /// Owns all per-session state (segmenter, decoder, optional progressive
@@ -272,7 +292,8 @@ pub struct DictationSession<R: SegmentRecognizer> {
     correction: bool,
     correction_ready: bool,
     terms: Vec<String>,
-    replacements: Replacements,
+    proofread_terms: Vec<String>,
+    replacements: Arc<Replacements>,
     stream: StreamProcessor<SessionRecognizer<R>>,
     window: Option<Arc<CorrectionWindow>>,
     pub(super) progressive: Option<Proofreader>,
@@ -280,6 +301,7 @@ pub struct DictationSession<R: SegmentRecognizer> {
     tracer: Arc<Tracer>,
     committed: Vec<String>,
     join: JoinPolicy,
+    retries: usize,
     review: bool,
     state: SessionState,
 }
@@ -321,8 +343,14 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         if !is_valid_dictionary(&config.dictionary) {
             return Err(SessionError::InvalidVocabulary);
         }
-        let replacements =
-            Replacements::new(&config.replacements).map_err(SessionError::InvalidReplacements)?;
+        let caller_terms: Vec<String> = config
+            .dictionary
+            .iter()
+            .map(|term| term.trim().to_owned())
+            .collect();
+        let replacements = Arc::new(
+            Replacements::new(&config.replacements).map_err(SessionError::InvalidReplacements)?,
+        );
         if config.preview_ms == 0 || config.first_preview_ms == Some(0) {
             return Err(SessionError::InvalidPreviewInterval);
         }
@@ -335,18 +363,19 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         } else {
             &[]
         };
-        let mut terms = with_profile(&config.dictionary, additions)?;
+        let mut terms = with_profile(&caller_terms, additions)?;
         let decoder = match make_decoder(config.mode, config.profile, &terms) {
             Ok(dec) => dec,
             Err(SessionError::ContextTooLong(err)) => {
-                if terms.len() == config.dictionary.len() {
+                if terms.len() == caller_terms.len() {
                     return Err(SessionError::ContextTooLong(err));
                 }
-                terms.clone_from(&config.dictionary);
+                terms.clone_from(&caller_terms);
                 make_decoder(config.mode, config.profile, &terms)?
             }
             Err(other) => return Err(other),
         };
+        let proofread_terms = with_replacement_hints(&terms, &replacements);
 
         let recognizer = if tracer.enabled() {
             SessionRecognizer::Timed(Timings::new(decoder, &terms, Arc::clone(&tracer)))
@@ -368,12 +397,15 @@ impl<R: SegmentRecognizer> DictationSession<R> {
                 .is_some_and(|backend| backend.prepare_session());
         let window = if config.correction {
             corrector.map(|backend| {
-                Arc::new(CorrectionWindow::new(
-                    backend,
-                    Arc::clone(&clock),
-                    Some(Arc::clone(&tracer)),
-                    tuning.proofreading.release(),
-                ))
+                Arc::new(
+                    CorrectionWindow::new(
+                        backend,
+                        Arc::clone(&clock),
+                        Some(Arc::clone(&tracer)),
+                        tuning.proofreading.release(),
+                    )
+                    .with_replacements(Arc::clone(&replacements)),
+                )
             })
         } else {
             None
@@ -384,7 +416,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             {
                 Some(Proofreader::new(
                     Arc::clone(win),
-                    terms.clone(),
+                    proofread_terms.clone(),
                     config.profile,
                     pack,
                 )?)
@@ -394,8 +426,8 @@ impl<R: SegmentRecognizer> DictationSession<R> {
 
         emit(SessionEvent::Opened {
             id: config.id.clone(),
-            dictionary_size: config.dictionary.len(),
-            profile_terms_added: terms.len().saturating_sub(config.dictionary.len()),
+            dictionary_size: caller_terms.len(),
+            profile_terms_added: terms.len().saturating_sub(caller_terms.len()),
             replacement_count: replacements.len(),
             mode: config.mode,
             correction: config.correction,
@@ -408,6 +440,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             correction: config.correction,
             correction_ready,
             terms,
+            proofread_terms,
             replacements,
             stream,
             window,
@@ -416,6 +449,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             tracer,
             committed: Vec::new(),
             join,
+            retries: 0,
             review: false,
             state: SessionState::Active,
         })
@@ -439,11 +473,17 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         mut event: Update,
         emit: &mut impl FnMut(SessionEvent),
     ) -> Result<(), SessionError> {
+        if matches!(event.kind, UpdateKind::Commit | UpdateKind::Review)
+            && event.status == SegmentStatus::RetriedEmpty
+        {
+            self.retries += 1;
+        }
+        // Observe the pre-replacement ASR text so dictionary_hits reflects recognizer hits.
+        self.stream.recognizer_mut().observe(&event);
         // Previews, commits and the proofreader must all see the same rewritten text.
         if let Cow::Owned(text) = self.replacements.apply(&event.text) {
             event.text = text;
         }
-        self.stream.recognizer_mut().observe(&event);
         if let Some(progressive) = self.progressive.as_mut() {
             progressive.observe(&event);
         }
@@ -505,7 +545,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             } else if let Some(progressive) = self.progressive.as_mut() {
                 progressive.apply(&raw)
             } else if let Some(window) = &self.window {
-                window.apply(&raw, &self.terms, self.profile)
+                window.apply(&raw, &self.proofread_terms, self.profile)
             } else {
                 (raw.clone(), CorrectionStatus::Disabled)
             };
@@ -554,7 +594,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             review: self.review,
             status: status.as_str(),
             correction_ms,
-            retries: self.stream.recognizer().retries(),
+            retries: self.retries,
             early_jobs,
             progressive: counters,
         });
