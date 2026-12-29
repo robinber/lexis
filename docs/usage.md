@@ -157,6 +157,10 @@ term is one more word that can replace a badly heard one.
 | `start_score` | Relative bonus of the first token of a term. A high value inserts terms nobody said. |
 | `depth_scaling` | Relative bonus of each later token, which also earns the logarithm of its depth. |
 
+A token that continues a term also earns back what leaving it would refund, up
+to the bonus of the second token. Without that limit, the opening of a term
+would write the rest: "Claude" alone would become "Claude Code".
+
 ### Health
 
 A successful `/health` reports `ready`, `busy`, the speech `language`, a

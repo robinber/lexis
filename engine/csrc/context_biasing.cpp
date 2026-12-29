@@ -20,6 +20,11 @@ size_t next_power_of_two(size_t value) {
     return cap;
 }
 
+float
+position_score(int position, float start_score, float depth_scaling) {
+    return position == 1 ? start_score : depth_scaling + std::log(static_cast<float>(position));
+}
+
 }  // namespace
 
 int
@@ -86,9 +91,7 @@ ContextBiasingTree::build(
             Node& child = nodes_[kv.second];
             if (child.scored) {
                 child.depth = fresh ? 1 : nodes_[cur].depth + 1;
-                child.token_score =
-                    child.depth == 1 ? start_score
-                                     : depth_scaling + std::log(static_cast<float>(child.depth));
+                child.token_score = position_score(child.depth, start_score, depth_scaling);
             }
             child.node_score = (fresh ? 0.0f : nodes_[cur].node_score) + child.token_score;
             if (!std::isfinite(child.token_score) || !std::isfinite(child.node_score)) {
@@ -244,6 +247,8 @@ TermBias::build(
     tree_.build(phrases, start_score, depth_scaling);
     if (!tree_.empty()) {
         strength_ = strength;
+        max_bonus_ = position_score(1, start_score, depth_scaling) +
+                     position_score(2, start_score, depth_scaling);
         boost_scratch_.specials.reserve(tree_.root_boost().specials.size() + 32);
         seen_scratch_.assign(tree_.seen_table_size(), {0, 0});
         seen_epoch_ = 0;
@@ -258,6 +263,7 @@ TermBias::clear() {
     seen_scratch_.clear();
     seen_epoch_ = 0;
     strength_ = 0.0f;
+    max_bonus_ = 0.0f;
     restart();
 }
 
@@ -272,7 +278,8 @@ TermBias::select(const float* scores, int best, bool best_ends) {
     // A uniform base cannot change the ranking, so only apply the differences.
     const auto apply = [&](const ContextBiasingTree::StepBoost& boost) {
         const auto biased = [&](const std::pair<int, float>& special) {
-            return scores[special.first] + strength_ * (special.second - boost.base);
+            const float bonus = std::min(special.second - boost.base, max_bonus_);
+            return scores[special.first] + strength_ * bonus;
         };
         int chosen = best;
         float top = scores[best];
