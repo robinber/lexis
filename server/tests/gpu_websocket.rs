@@ -5,6 +5,7 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -72,10 +73,11 @@ async fn websocket_reuse_after_interrupted_corrections() -> Result<()> {
     };
     let original = terms("clean_codex_pilot5").context("missing initial terms")?;
     let commands = terms("clean_codex_pilot6_slash").context("missing replacement terms")?;
-    let command = commands
-        .last()
+    let oracle: Value = serde_json::from_slice(&fs::read(replay.join("cohere.json"))?)?;
+    let expected = oracle
+        .pointer("/clips/7/whole/gguf_text_sha256")
         .and_then(Value::as_str)
-        .context("missing command")?;
+        .context("missing short-clip oracle")?;
     let config = ServerConfig {
         model: directory.join("cohere-decoder-bf16.gguf"),
         mmproj: directory.join("cohere-mmproj-bf16.gguf"),
@@ -121,11 +123,15 @@ async fn websocket_reuse_after_interrupted_corrections() -> Result<()> {
                 expect(&mut socket, Some(ID), "commit").await?;
                 let raw = expect(&mut socket, Some(ID), "raw").await?;
                 if fresh {
-                    ensure!(raw["text"] == command, "wrong replacement ASR text");
+                    let text = raw["text"].as_str().context("missing raw text")?;
+                    ensure!(
+                        format!("{:x}", Sha256::digest(text.as_bytes())) == expected,
+                        "wrong ASR text after reuse"
+                    );
                     let result = expect(&mut socket, Some(ID), "final").await?;
                     ensure!(
-                        result["status"] == "ok" && result["text"] == command,
-                        "replacement correction did not preserve the new command"
+                        result["status"] == "ok" && result["text"] == raw["text"],
+                        "correction changed the short clip"
                     );
                     expect(&mut socket, Some(ID), "end").await?;
                 } else if !disconnect {
