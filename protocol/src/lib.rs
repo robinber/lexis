@@ -186,7 +186,7 @@ pub enum CorrectionStatus {
     NeedsReview,
     /// Proofreading stopped early (cancelled, superseded, deadline, or non-stop finish).
     Incomplete,
-    /// Proofreading returned empty output, `U+FFFD`, or mismatched assembled sources.
+    /// Proofreading returned empty output, `U+FFFD`, disallowed control characters, or mismatched assembled sources.
     Invalid,
     /// Input exceeded the proofreading model context window.
     ContextTooLong,
@@ -358,10 +358,10 @@ pub enum ServerEvent {
     End {
         /// Session identifier.
         id: String,
-        /// Inclusive start offset in samples, omitted on cancelled ends.
+        /// Final sample offset of the completed session (equals `end`), omitted on cancelled ends.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<usize>,
-        /// Exclusive end offset in samples, omitted on cancelled ends.
+        /// Final sample offset of the completed session, omitted on cancelled ends.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<usize>,
         /// Empty string on normal ends, omitted on cancelled ends.

@@ -33,7 +33,7 @@ lexis-cli ──── PCM16 + terms ────────► lexis-server (o
 | [`client/`](client/) (`lexis-cli`) | macOS CLI for microphone capture through FFmpeg or real-time WAV replay, dictionary flags and terminal previews. |
 | [`server/`](server/) (`lexis-server`) | WebSocket server: one session at a time, segmentation, previews, progressive proofreading and cancellation. |
 | [`engine/`](engine/README.md) (`lexis-engine`) | Inference library over llama.cpp: speech and chat models behind small traits. |
-| [`protocol/`](protocol/) (`lexis-protocol`) | Limits and identifiers shared by the server and its clients. |
+| [`protocol/`](protocol/) (`lexis-protocol`) | Limits, identifiers and wire event types shared by the server and its clients. |
 | [`resources/languages/`](resources/languages/) | One JSON writing pack per language: prompts, field names and sentence rules. |
 | [`docker/`](docker/) | Multi-stage [`Dockerfile`](docker/Dockerfile) and [host launcher](docker/start.sh). |
 | [`scripts/`](scripts/) | [Mac launcher](scripts/lexis) and the [CPU gate](scripts/check-cpu). |
@@ -42,7 +42,7 @@ lexis-cli ──── PCM16 + terms ────────► lexis-server (o
 The server takes its language from `--language` and a writing pack, its
 models from the files given at startup, and every tuned value from
 [one configuration](docs/usage.md#tuning). Model-specific code is confined to
-the engine and to the one place where the server loads it.
+the engine and the server's speech and proofreading loaders.
 
 ## Quickstart
 
@@ -86,16 +86,18 @@ WAV replay.
 
 ## Checks
 
-Run `./scripts/check-cpu` with the pinned Rust toolchain, CMake, a C++17
-compiler and cargo-deny. It needs no GPU and no weights. Expected results of
-the behaviour tests live in JSON snapshots that
+Initialize the `engine/llama.cpp` submodule once
+(`git submodule update --init engine/llama.cpp`), then run `./scripts/check-cpu`
+with the pinned Rust toolchain, CMake, a C++17 compiler, cargo-deny and
+shellcheck. It needs no GPU and no weights. Expected results of the behaviour
+tests live in JSON snapshots that
 [one command regenerates](server/tests/README.md).
 
 ## Security and limitations
 
 - **Single active session**: `lexis-server` admits one dictation session at a time and rejects concurrent clients while busy.
-- **Host-loopback publication, no auth/TLS**: Inside the container `lexis-server` listens on `0.0.0.0:8765` without authentication or TLS (while rejecting browser `Origin` headers), and [`docker/start.sh`](docker/start.sh) publishes on host loopback. Keep that loopback binding and use SSH on a trusted host.
-- **Logical session isolation**: Dropped or cancelled sessions abort active work and discard queued audio, drafts, transcripts and session dictionaries before the next session opens. Model state can persist in GPU memory until the container stops. Run a dedicated server per trusted user.
+- **Host-loopback publication, no auth/TLS**: Inside the container `lexis-server` listens on `0.0.0.0:8765` without authentication or TLS (while requiring a loopback `Host` header and rejecting browser `Origin` headers), and [`docker/start.sh`](docker/start.sh) publishes on host loopback. Keep that loopback binding and use SSH on a trusted host.
+- **Logical session isolation**: Dropped or cancelled sessions abort active work and discard queued audio, drafts, transcripts, session dictionaries and replacement pairs before the next session opens. Model state can persist in GPU memory until the container stops. Run a dedicated server per trusted user.
 - **External weights**: Speech and proofreading weights are not bundled in this repository.
 
 ## License

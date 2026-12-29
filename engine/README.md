@@ -11,7 +11,7 @@ compiles the C++ layer in [`csrc/`](csrc/) and links it statically.
 | `AsrSession` | Exclusive scope of one dictation. Encoder state is reused only inside it. A failed or cancelled call closes it. |
 | `AsrEngine` | One-shot `transcribe`, implemented by every model and by an open session. |
 | `ProofreadEngine` | One independent completion for a system and user message pair. |
-| `Control` | Deadline and cancellation predicate checked between model operations. |
+| `Control` | Deadline and cancellation predicate checked between model operations (and mid-graph on backends that poll the llama.cpp abort callback, such as CPU). |
 
 Two models implement them today:
 
@@ -23,16 +23,18 @@ Two models implement them today:
   is the one of the unbiased decoder.
 - `ChatModel` loads any GGUF chat model that embeds a chat template and has
   the architecture named in `ChatOptions`. It decodes greedily, optionally
-  drafting repeated n-grams for the same result. Drafting rolls back
-  recurrent state, so loading with `speculative` fails on an architecture
-  without that capability: disable it there.
+  drafting repeated n-grams for the same result. Pure-attention architectures
+  roll back the attention KV cache; recurrent and hybrid architectures also
+  require recurrent-state rollback support in llama.cpp, otherwise loading with
+  `speculative` fails and it must be disabled.
 
 `MockAsr` and `MockProofreader` are deterministic doubles for tests. They
 need a test build or the `test-support` feature.
 
 Bounds such as the longest segment or the largest token budget belong to each
 model. Rust reads them from the C++ layer through `lexis_cohere_get_limits`
-and `lexis_chat_get_limits` and never repeats them.
+and `lexis_chat_get_limits` rather than hardcoding model limits (only the
+term-bias validation caps in `src/asr.rs` mirror the engine's bounds).
 
 ## Add a model
 
@@ -43,8 +45,8 @@ and `lexis_chat_get_limits` and never repeats them.
 3. Implement the crate's `Backend` trait and `AsrModel` for a speech model, or
    `ProofreadEngine` for a text model.
 
-The server only depends on the traits, apart from the line that loads the
-model in `server/src/service/resident.rs`.
+The server only depends on the traits, apart from the concrete model loaders in `server/src/speech.rs`,
+`server/src/proofread.rs` and `server/src/service/resident.rs`.
 
 ## Ownership and cancellation
 
@@ -53,8 +55,9 @@ never expose raw pointers. The C interface borrows validated inputs and the
 control callback for one synchronous call. The C++ layer owns its output until
 the next call, and Rust copies the result while holding exclusive access.
 Exceptions become status codes. The callback catches panics and latches
-cancellation. Checks happen between model operations, so a kernel in flight
-can finish before the call returns.
+cancellation. Checks happen between model operations and, on backends that poll llama.cpp's
+abort callback (such as CPU), between graph nodes; a GPU kernel already in
+flight can still finish before the call returns.
 
 Only the private `ffi` module can use unsafe Rust. Error text from the C++
 layer can contain paths or prompt fragments, so Rust keeps the status
@@ -75,6 +78,8 @@ cargo test --locked -p lexis-engine
 
 Without a model, the tests cover the session and cancellation logic with the
 doubles, and the load failures of both models through the real C interface.
+The C++ term-biasing unit tests (`lexis_bias_test`, both Release and ASan/UBSan)
+are built and run by `./scripts/check-cpu`.
 
 For a GPU build, configure a CMake tree with CUDA and point Cargo at it. Use
 a separate build directory per checkout. The
