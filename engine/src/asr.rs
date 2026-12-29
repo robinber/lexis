@@ -31,7 +31,8 @@ pub struct TermBias<'a> {
     pub strength: f32,
     /// Relative bonus of the first token of a term.
     pub start_score: f32,
-    /// Relative bonus of each later token, before its depth bonus.
+    /// Relative bonus of each later token, before its depth bonus; greedy
+    /// selection caps each step at the second token's total relative bonus.
     pub depth_scaling: f32,
 }
 
@@ -43,9 +44,10 @@ impl TermBias<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::InvalidInput`] if any weight is non-finite or out
-    /// of range, or if any term is empty, has surrounding whitespace, contains a
-    /// NUL byte, or exceeds the allowed byte length for `limits`.
+    /// Returns [`EngineError::InvalidInput`] if any weight is non-finite or
+    /// outside `0.0..=100.0`, or if any term is empty, has surrounding
+    /// whitespace, contains a NUL byte, or exceeds `limits.max_context_bytes - 8`
+    /// bytes.
     pub fn validate(&self, limits: AsrLimits) -> Result<(), EngineError> {
         let bonus = |value: f32| (0.0..=MAX_BIAS_PARAM).contains(&value);
         let max_term_bytes = limits

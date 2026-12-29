@@ -18,10 +18,10 @@
 // last finished phrase:
 //   token_score(i)     = start_score                         (i == 0)
 //                      = depth_scaling + ln(i+1)             (i > 0)
-//   node_score         = sum of token_score along the path from root
+//   node_score         = sum of token_score from root or the last finished phrase
 //   backoff_w(node)    = 0                                   (node is a phrase end - boost is
 //   banked)
-//                      = node_score(fail) - node_score        (otherwise - undoes a partial match)
+//                      = min(0, node_score(fail) - node_score) (otherwise - undoes a partial match; is_end fails reset to root)
 // The per-token bias for token v from state s is the WFST score: follow fail
 // links accumulating backoff_w until v has a forward arc, then add that arc's
 // token_score (unk_score = 0 for tokens off the trie). This nets to zero for

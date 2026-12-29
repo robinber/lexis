@@ -14,7 +14,7 @@ These commands use the container created by
 ./scripts/lexis --wav /path/to/dictation.wav --term Tailscale --term /doc --json
 ```
 
-The first two commands use the Mac microphone through FFmpeg and AVFoundation. Wait for “Microphone active.” Speak, then press **Ctrl+C** to finish. The terminal shows previews. Once the client validates the full transcript, it prints it to standard output. The third command replays a 16 kHz mono PCM16 WAV file in real time.
+The first two commands use the Mac microphone through FFmpeg and AVFoundation. Wait for “Microphone active.” Speak, then press **Ctrl+C** to finish. Microphone capture stops cleanly at the 30-minute limit. Pressing **Ctrl+C** a second time, sending `SIGTERM`/`SIGHUP`, or pressing **Ctrl+C** during `--wav` replay aborts immediately. The terminal shows previews. Once the client validates the full transcript, it prints it to standard output. The third command replays a 16 kHz mono PCM16 WAV file in real time.
 
 You can also open [Dictate with Lexis.command](../scripts/Dictate%20with%20Lexis.command) from Finder. It uses the `codex` profile and the small example dictionary and displays the transcript in the terminal. To select a microphone by index, add `--device 0` to a microphone command. To list devices, run `ffmpeg -f avfoundation -list_devices true -i ""`.
 
@@ -37,7 +37,7 @@ Include the full spelling of each command, such as `/doc` or `/inspect`. Test bo
 | `--preview-display defer-one` | Hides an unconfirmed trailing word in terminal previews until the next preview agrees or the segment commits, while showing a single-word preview immediately. The default is `replace`. JSON events and the final transcript stay unchanged. |
 | `--json` | Prints one JSON event per line, including local timings. Events can contain dictated text. |
 
-If a segment still cannot be decoded, the command fails. In text mode, the client withholds partial transcripts from standard output. In JSON mode, events remain available for diagnosis. The client exits with code 1 for a session error and 2 for invalid command-line syntax.
+If a segment still cannot be decoded, the command fails. In text mode, the client withholds partial transcripts from standard output. When standard output is a TTY in text mode, the client also refuses to print transcripts containing control or Unicode bidirectional override characters. In JSON mode, events remain available for diagnosis. The client exits with code 1 for a session error and 2 for invalid command-line syntax.
 
 ## Use Bloop
 
@@ -138,9 +138,11 @@ audio are checked against the limits of the loaded models at startup.
 still receives the final text. `lexis-cli` waits 60 seconds for the result
 after `finish`: keep `timeouts.drain_ms` below that when using it.
 
-`proofreading.speculative` relies on rolling back recurrent state, which only
-hybrid architectures such as the default `qwen35` provide. Set it to `false`
-for any other architecture, otherwise the proofreader fails to load.
+`proofreading.speculative` works on pure-attention architectures and on hybrid
+or recurrent architectures whose llama.cpp backend supports recurrent-state
+rollback (such as the default `qwen35`). Set it to `false` on recurrent or
+hybrid architectures without that rollback support, otherwise the proofreader
+fails to load.
 
 ```bash
 printf '%s\n' '{"segmentation": {"max_ms": 12000}, "modes": {"verbatim": {"quiet_ms": 300, "profile_terms": true, "reuse_drafts": false, "progressive": false}}}' > /models/tuning.json
@@ -218,9 +220,10 @@ has been tested.
 
 `docker/start.sh` names the container `lexis-server` and publishes
 it on `127.0.0.1:8765`. Set `LEXIS_CONTAINER` and `LEXIS_PORT` to change them.
-The root filesystem and model mounts are read-only. Run as the unprivileged
-host user who can read the files. A temporary filesystem is mounted at
-`/tmp`. The server owns the speech model and the optional proofreader in
+The root filesystem and model mounts are read-only, all Linux capabilities are
+dropped, `no-new-privileges` and a 256-process limit are enforced, and a 64 MB
+temporary filesystem is mounted at `/tmp`. Run as the unprivileged host user
+who can read the files. The server owns the speech model and the optional proofreader in
 one process. See [startup and queues](#run-the-server-without-docker) for
 details.
 
@@ -257,7 +260,7 @@ Queued audio takes priority over previews. Pause and duration cuts restart the p
 
 Quiet frames count toward the preview interval. A preview during a pause can confirm a sentence for early proofreading. If a segment ends when a preview is due, the commit takes priority. Release processes the complete segment, including any partial frame.
 
-These intervals describe audio positions. Actual display times depend on transport and decoding. When the decoder takes longer than the interval, pending work can delay the final transcript and even the reading of a cancellation request. Avoid short intervals on a shared server.
+These intervals describe audio positions. Actual display times depend on transport and decoding. When the decoder takes longer than the interval, pending work can delay the final transcript and the completion of a cancellation request while an in-flight decode finishes. Avoid short intervals on a shared server.
 
 An audio cut can occur in the middle of a sentence. ICU4X proposes sentence boundaries. Progressive proofreading checks both sides before scheduling an edit. The writing pack controls the separator between audio segments and whether early proofreading runs. A split within a segment preserves the exact separator from the committed text, including an empty separator. It keeps ambiguous endings such as abbreviations, dotted numbers and quoted text together. The edit stays provisional until the next committed segment confirms the break. If the continuation contradicts the preview, Lexis drops the edit and any dependent draft, then proofreads the combined text. Audio offsets and the raw transcript stay unchanged.
 
@@ -265,15 +268,15 @@ Lookahead gives committed text priority and runs one proofreading job at a time.
 
 Lexis compares the exact spelling and order of recognized numbers, versions and slash commands. This includes Arabic decimal and grouping separators and combining marks in commands. A command adjacent to ideographic text can still be protected. Ordinary prose outside the protected span remains editable. These checks do not repair a value misheard during speech recognition.
 
-When the proofreader changes a protected value, Lexis keeps that confirmed block verbatim. It retains independent edits only if the original blocks reconstruct the raw transcript exactly and the assembled result passes the literal check. A mixed result uses `ok` when it contains a valid edit. If the check fails or no edit survives the rejection, the client receives raw text with `protected_value`. The progressive `final` event and `end` trace count blocks kept verbatim for this reason in `protected_fallback_blocks`.
+When the proofreader changes a protected value, Lexis keeps that confirmed block verbatim. It retains independent edits only if the original blocks reconstruct the raw transcript exactly and the assembled result passes the literal and replacement checks. A mixed result uses `ok` when it contains a valid edit. If the check fails or no edit survives the rejection, the client receives raw text with `protected_value`. The progressive `final` event and `end` trace count blocks kept verbatim for this reason in `protected_fallback_blocks`.
 
 The progressive `final` event counts all background jobs in `early_jobs`. It reports speculative attempts in `prefix_attempts` and those used in the final correction in `prefix_reused`. The difference is `prefix_rejected`, which includes superseded attempts and all attempts on fallback.
 
 For example, set `export LEXIS_TRACE_UNTIL=$(($(date +%s) + 3600))` for one hour. Inspect with `docker logs lexis-server 2>&1 | grep lexis_trace`, substituting your container name. Events contain segment offsets, boundary reason, decode duration, token and dictionary match counts and review flags. They omit audio, text, terms and client identifiers. A match counts a spelling present in the output. A new match since the previous preview can be correct or incorrect. A suspected broken join means a stop followed by lowercase text in the next segment. These signals need manual validation. Expiration stops collection. Docker keeps earlier records according to its log retention settings.
 
-Each `correction` trace describes one proofreading attempt. It records whether the call ran in the background (`early`), its elapsed time, an estimated input size, prompt and output counts, and the output budget. The `cause` field separates an answer that used its whole allowance (`output_budget`), one cut by the context window (`length`), the shared release deadline (`deadline`), insufficient context (`context_too_long`) and rejected edits to numbers or slash commands (`protected_value`). A superseded draft can still lead to a successful final result. The `end` trace reports the final `status` and counts successful empty-dictionary retries in `retries`.
+Each `correction` trace describes one proofreading attempt. It records whether the call ran in the background (`early`), its elapsed time, an estimated input size, prompt and output counts, and the output budget. The `cause` field separates an answer that used its whole allowance (`output_budget`), one cut by the context window (`length`), the shared release deadline (`deadline`), insufficient context (`context_too_long`) and rejected edits to protected values or written replacement forms (`protected_value`). A superseded draft can still lead to a successful final result. The `end` trace reports the final `status` and counts successful empty-dictionary retries in `retries`.
 
-In a mode that enables profile terms, a nonempty client dictionary can receive additional spellings from the selected profile. Lexis keeps the requested entries in order and appends missing forms case-insensitively. It skips additions that exceed the entry limit or the decoder budget. An empty dictionary stays empty. The `opened` response reports the original `dictionary_size` and a separate `profile_terms_added`. An empty-dictionary retry drops both lists. Leave profiles unset to compare with the dictionary alone.
+In a mode that enables profile terms, a nonempty client dictionary can receive additional spellings from the selected profile. Lexis keeps the requested entries in order and appends missing forms case-insensitively. If adding the missing profile terms would exceed the 512-entry limit, Lexis leaves the caller's dictionary unchanged (`profile_terms_added: 0`). An empty dictionary stays empty. The `opened` response reports the original `dictionary_size` and a separate `profile_terms_added`. An empty-dictionary retry drops both lists. Leave profiles unset to compare with the dictionary alone.
 
 ## Set up the Mac
 
@@ -347,7 +350,7 @@ processor through `DictationSession` without a separate capture thread.
 
 ## WebSocket protocol
 
-Each connection to `ws://127.0.0.1:8765/v1/dictation` carries one dictation session. The server rejects a second client while busy. Both `/health` and `/v1/dictation` require a loopback `Host` header (`localhost`, `127.0.0.1`, or `[::1]`), and the server rejects requests with a browser `Origin` header.
+Each connection to `ws://127.0.0.1:8765/v1/dictation` carries one dictation session. The server rejects a second client while busy. Up to 8 concurrent connections while loading or busy receive a JSON `error` event; excess concurrent attempts or requests during shutdown receive HTTP `503`. Both `/health` and `/v1/dictation` require a loopback `Host` header (`localhost`, `127.0.0.1`, or `[::1]`), and the server rejects requests with a browser `Origin` header.
 
 1. Open a session with a JSON text message like the example below.
 2. Wait for `opened` and check its session ID. Send binary messages containing 16 kHz mono PCM16 little-endian samples. A 20 ms packet contains 640 bytes. Each message must have an even length between 2 and 32,768 bytes.
@@ -388,7 +391,7 @@ The `final.status` field describes proofreading. The transcript stays in the lan
 | `incomplete` | Proofreading ran out of time or stopped before completing the output. Lexis kept the raw transcript. |
 | `unavailable`, `context_too_long`, `invalid`, `protected_value` | Lexis kept the raw transcript because proofreading failed, exceeded the context limit, or changed a protected value or a written replacement form. |
 
-The opening message may contain up to 64 KiB, with up to 512 dictionary entries of 256 UTF-8 bytes each. The full dictionary must fit the decoder's token budget, so a shorter list may be necessary.
+The opening message may contain up to 64 KiB, with up to 512 dictionary entries of 256 UTF-8 bytes each. Dictionary terms feed the speech decoder's term-bias trie rather than its prompt context; with proofreading enabled, a large dictionary still counts against `proofreading.context_tokens`.
 
 The optional `replacements` array holds up to 512 objects such as `{"heard":"Zorka","written":"Zorca"}`, with up to 256 UTF-8 bytes per form. A heard form needs a letter or digit and must be unique once case and spacing are ignored. With at least one pair, `opened.replacement_count` returns the number accepted. Servers older than this field reject it, so the CLI omits it when no pair is given.
 

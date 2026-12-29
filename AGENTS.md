@@ -9,7 +9,7 @@ Write code, comments, diagnostics, CLI help, file names and documentation in
 English.
 
 The Cargo workspace contains the Mac client, the WebSocket server, the
-inference engine and the protocol constants they share. The server process
+inference engine and the protocol constants and wire types they share. The server process
 owns transcription, segmentation and optional correction.
 
 Keep the code free of any particular language, model or machine:
@@ -32,8 +32,10 @@ worker, then delete the container and image of the release it replaced.
 
 Check Rust with `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`,
 `cargo test --locked --workspace` and `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`.
-Run `./scripts/check-cpu` for the full gate, including Cargo deny and the
-isolated launcher checks. It builds the engine for the CPU from the
+Run `./scripts/check-cpu` for the full gate, which enforces
+`CARGO_BUILD_WARNINGS=deny` and also runs `lexis_bias_test` (Release and
+ASan/UBSan), Cargo deny, `shellcheck`, and the isolated launcher checks. When
+`LEXIS_NATIVE_DIR` is unset, it builds the engine for the CPU from the
 `engine/llama.cpp` submodule; initialize it with `git submodule update --init
 engine/llama.cpp`.
 
