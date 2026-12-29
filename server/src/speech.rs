@@ -113,14 +113,15 @@ pub struct SpeechBackend<'a> {
     session: AsrSession<'a>,
     cancelled: &'a AtomicBool,
     language: &'a str,
-    pack: Option<&'a LanguagePack>,
-    profile: WritingProfile,
+    context: String,
     mode: Mode,
     speech: Speech,
+    pcm_bytes: Vec<u8>,
+    pcm_f32: Vec<f32>,
 }
 
 impl RawBackend for SpeechBackend<'_> {
-    type Features = Vec<f32>;
+    type Features = usize;
 
     fn check_active(&mut self) -> Result<(), StreamError> {
         let stopped = || self.cancelled.load(Ordering::Acquire);
@@ -137,20 +138,48 @@ impl RawBackend for SpeechBackend<'_> {
         if !tail.is_empty() || samples.is_empty() {
             return Err(StreamError::InvalidFrame);
         }
+        let start = if pcm.starts_with(&self.pcm_bytes) {
+            self.pcm_bytes.len() / 2
+        } else {
+            self.pcm_bytes.clear();
+            self.pcm_f32.clear();
+            0
+        };
+        if start < samples.len() {
+            let new_bytes = pcm.get(start * 2..).unwrap_or_default();
+            self.pcm_bytes.extend_from_slice(new_bytes);
+            let (new_samples, _) = new_bytes.as_chunks::<2>();
+            self.pcm_f32.reserve(new_samples.len());
+            self.pcm_f32.extend(
+                new_samples
+                    .iter()
+                    .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32768.0),
+            );
+        }
         // The engine session owns the encoder features, keyed on these samples.
-        Ok(samples
-            .iter()
-            .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32768.0)
-            .collect())
+        Ok(samples.len())
     }
 
     fn decode(
         &mut self,
-        pcm: &Self::Features,
+        len: &Self::Features,
         terms: &[String],
         draft: &[u32],
     ) -> Result<RawDecode, StreamError> {
-        let output = self.transcribe(pcm, terms, draft)?;
+        let Some(pcm) = self.pcm_f32.get(..*len) else {
+            return Err(StreamError::InvalidFrame);
+        };
+        let output = transcribe_pcm(
+            &mut self.session,
+            self.cancelled,
+            self.language,
+            &self.context,
+            self.mode,
+            self.speech,
+            pcm,
+            terms,
+            draft,
+        )?;
         Ok(RawDecode {
             text: output.text,
             eos: output.eos,
@@ -160,38 +189,66 @@ impl RawBackend for SpeechBackend<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper borrowing SpeechBackend fields directly alongside pcm"
+)]
+fn transcribe_pcm(
+    session: &mut AsrSession<'_>,
+    cancelled: &AtomicBool,
+    language: &str,
+    context: &str,
+    mode: Mode,
+    speech: Speech,
+    pcm: &[f32],
+    terms: &[String],
+    draft: &[u32],
+) -> Result<AsrOutput, StreamError> {
+    let favoured: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
+    let stopped = || cancelled.load(Ordering::Acquire);
+    session
+        .transcribe(
+            AsrRequest {
+                pcm,
+                context,
+                mode,
+                language,
+                draft,
+                max_tokens: speech.max_tokens,
+                bias: TermBias {
+                    terms: &favoured,
+                    strength: speech.bias.strength,
+                    start_score: speech.bias.start_score,
+                    depth_scaling: speech.bias.depth_scaling,
+                },
+            },
+            Control {
+                cancelled: Some(&stopped),
+                deadline: None,
+            },
+        )
+        .map_err(decode_error)
+}
+
 impl SpeechBackend<'_> {
+    #[cfg(test)]
     fn transcribe(
         &mut self,
         pcm: &[f32],
         terms: &[String],
         draft: &[u32],
     ) -> Result<AsrOutput, StreamError> {
-        let context = context_text(self.pack, self.profile);
-        let favoured: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
-        let stopped = || self.cancelled.load(Ordering::Acquire);
-        self.session
-            .transcribe(
-                AsrRequest {
-                    pcm,
-                    context: &context,
-                    mode: self.mode,
-                    language: self.language,
-                    draft,
-                    max_tokens: self.speech.max_tokens,
-                    bias: TermBias {
-                        terms: &favoured,
-                        strength: self.speech.bias.strength,
-                        start_score: self.speech.bias.start_score,
-                        depth_scaling: self.speech.bias.depth_scaling,
-                    },
-                },
-                Control {
-                    cancelled: Some(&stopped),
-                    deadline: None,
-                },
-            )
-            .map_err(decode_error)
+        transcribe_pcm(
+            &mut self.session,
+            self.cancelled,
+            self.language,
+            &self.context,
+            self.mode,
+            self.speech,
+            pcm,
+            terms,
+            draft,
+        )
     }
 }
 
@@ -288,6 +345,15 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
             let speech = config.speech;
             let context = context_text(pack, profile);
             let engine = available.as_deref_mut().ok_or(SessionError::Terminated)?;
+            let favoured: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
+            TermBias {
+                terms: &favoured,
+                strength: speech.bias.strength,
+                start_score: speech.bias.start_score,
+                depth_scaling: speech.bias.depth_scaling,
+            }
+            .validate(engine.limits())
+            .map_err(decode_error)?;
             match engine.validate_context(&context, model_mode(mode), language, speech.max_tokens) {
                 Ok(()) => {}
                 Err(EngineError::ContextTooLong) => {
@@ -304,10 +370,11 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
                     session,
                     cancelled,
                     language,
-                    pack,
-                    profile,
+                    context,
                     mode: model_mode(mode),
                     speech,
+                    pcm_bytes: Vec::new(),
+                    pcm_f32: Vec::new(),
                 },
                 terms.to_vec(),
                 config.mode(mode).reuse_drafts,
@@ -335,10 +402,11 @@ mod tests {
             session: engine.session()?,
             cancelled,
             language,
-            pack,
-            profile: WritingProfile::Terminal,
+            context: context_text(pack, WritingProfile::Terminal),
             mode: Mode::Clean,
             speech: Speech::default(),
+            pcm_bytes: Vec::new(),
+            pcm_f32: Vec::new(),
         })
     }
 
@@ -431,7 +499,12 @@ mod tests {
             } else {
                 // Fail input validation after a successful preview.
                 let invalid = vec![f32::NAN];
-                assert!(decoder.backend_mut().decode(&invalid, &[], &[]).is_err());
+                assert!(
+                    decoder
+                        .backend_mut()
+                        .transcribe(&invalid, &[], &[])
+                        .is_err()
+                );
             }
             assert!(decoder.decode(&pcm, true).is_err());
             cancelled.store(false, Ordering::Release);
@@ -447,13 +520,64 @@ mod tests {
         let mut backend = backend(&mut engine, &cancelled, None, "xx")?;
         assert_eq!(backend.encode(&[1]), Err(StreamError::InvalidFrame));
         let pcm = backend.encode(&[0, 128, 0, 0, 255, 127])?;
-        assert_eq!(pcm, [-1., 0., 32767. / 32768.]);
+        assert_eq!(&backend.pcm_f32[..pcm], &[-1., 0., 32767. / 32768.]);
         let first = backend.decode(&pcm, &[], &[])?;
         assert!(first.eos);
         cancelled.store(true, Ordering::Release);
         assert!(backend.decode(&pcm, &[], &first.tokens).is_err());
         cancelled.store(false, Ordering::Release);
         assert!(backend.decode(&pcm, &[], &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_encode_extends_prefix_and_factory_validates_bias()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine = MockAsr::new("x");
+        let cancelled = AtomicBool::new(false);
+        let mut backend = backend(&mut engine, &cancelled, None, "xx")?;
+        let first_len = backend.encode(&[0, 128, 0, 0])?;
+        let ptr_before = backend.pcm_f32.as_ptr();
+        backend.pcm_f32.reserve(1);
+        let extended_len = backend.encode(&[0, 128, 0, 0, 255, 127])?;
+        assert_eq!(first_len, 2);
+        assert_eq!(extended_len, 3);
+        assert_eq!(backend.pcm_f32.as_ptr(), ptr_before);
+        assert_eq!(
+            &backend.pcm_f32[..extended_len],
+            &[-1., 0., 32767. / 32768.]
+        );
+        // Non-prefix input replaces the cached buffer cleanly.
+        let replaced_len = backend.encode(&[0, 64])?;
+        assert_eq!(replaced_len, 1);
+        assert_eq!(&backend.pcm_f32[..replaced_len], &[0.5]);
+
+        let mut model = SpeechModel::new(
+            MockAsr::new("x"),
+            "xx",
+            None,
+            &Config::default(),
+            LoadControl::default(),
+        )?;
+        let oversized = vec!["a".repeat(MockAsr::LIMITS.max_context_bytes)];
+        let over_term_limit = vec!["a".repeat(MockAsr::LIMITS.max_context_bytes - 7)];
+        let mut factory = model.decoder_factory(&cancelled);
+        assert!(
+            factory(
+                TranscriptionMode::Clean,
+                WritingProfile::default(),
+                &oversized
+            )
+            .is_err()
+        );
+        assert!(
+            factory(
+                TranscriptionMode::Clean,
+                WritingProfile::default(),
+                &over_term_limit
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -523,7 +647,7 @@ mod tests {
             quiet_tail_ms: config.segmentation.quiet_tail_ms,
         };
         let mut processor = crate::streaming::StreamProcessor::new(stream, decoder)?;
-        let frame = [1u8, 0].repeat(FRAME);
+        let frame = 1000_i16.to_le_bytes().repeat(FRAME);
         assert_eq!(frame.len(), FRAME_BYTES);
         let mut commits = Vec::new();
         while commits.is_empty() {

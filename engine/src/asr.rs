@@ -35,13 +35,26 @@ pub struct TermBias<'a> {
     pub depth_scaling: f32,
 }
 
+const MAX_BIAS_PARAM: f32 = 100.0;
+const MAX_TERM_PREFIX_BYTES: usize = 8;
+
 impl TermBias<'_> {
-    fn validate(&self, limits: AsrLimits) -> Result<(), EngineError> {
-        let bonus = |value: f32| value.is_finite() && value >= 0.0;
+    /// Validate term bias entries and weights against `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if any weight is non-finite or out
+    /// of range, or if any term is empty, has surrounding whitespace, contains a
+    /// NUL byte, or exceeds the allowed byte length for `limits`.
+    pub fn validate(&self, limits: AsrLimits) -> Result<(), EngineError> {
+        let bonus = |value: f32| (0.0..=MAX_BIAS_PARAM).contains(&value);
+        let max_term_bytes = limits
+            .max_context_bytes
+            .saturating_sub(MAX_TERM_PREFIX_BYTES);
         let written = |term: &&str| {
             !term.is_empty()
                 && term.trim() == *term
-                && term.len() < limits.max_context_bytes
+                && term.len() <= max_term_bytes
                 && !term.contains('\0')
         };
         if [self.strength, self.start_score, self.depth_scaling]
@@ -230,6 +243,7 @@ impl<B: Backend> AsrEngine for B {
 
 /// Exclusive encoder-cache scope. Drop or close on disconnect, cancellation
 /// or end of dictation. A failed operation permanently closes this scope.
+#[must_use]
 pub struct AsrSession<'a> {
     backend: Option<&'a mut dyn Backend>,
 }
@@ -707,6 +721,7 @@ mod tests {
         let mut engine = MockAsr::new("");
         let limits = MockAsr::LIMITS;
         let oversized = vec![0.0; limits.max_samples + 1];
+        let over_term = "a".repeat(limits.max_context_bytes - 7);
         for pcm in [
             &[][..],
             &[f32::NAN],
@@ -760,6 +775,20 @@ mod tests {
                 ..request()
             },
             AsrRequest {
+                bias: TermBias {
+                    strength: 100.1,
+                    ..TermBias::default()
+                },
+                ..request()
+            },
+            AsrRequest {
+                bias: TermBias {
+                    terms: &[over_term.as_str()],
+                    ..TermBias::default()
+                },
+                ..request()
+            },
+            AsrRequest {
                 max_tokens: 0,
                 ..request()
             },
@@ -773,6 +802,23 @@ mod tests {
                 Err(EngineError::InvalidInput(_))
             ));
         }
+        let max_term = "a".repeat(limits.max_context_bytes - 8);
+        assert!(
+            engine
+                .transcribe(
+                    AsrRequest {
+                        bias: TermBias {
+                            terms: &[&max_term],
+                            strength: 100.0,
+                            start_score: 100.0,
+                            depth_scaling: 100.0,
+                        },
+                        ..request()
+                    },
+                    Control::default(),
+                )?
+                .eos
+        );
         for pcm in [&[-1.0][..], &[1.0], &oversized[..limits.max_samples]] {
             let req = AsrRequest {
                 pcm,

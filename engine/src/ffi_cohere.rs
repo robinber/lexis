@@ -204,7 +204,11 @@ impl CohereHandle {
             },
             draft_len: draft.len(),
             max_tokens: req.max_tokens,
-            terms: term_ptrs.as_ptr(),
+            terms: if term_ptrs.is_empty() {
+                ptr::null()
+            } else {
+                term_ptrs.as_ptr()
+            },
             term_count: term_ptrs.len(),
             strength: req.bias.strength,
             start_score: req.bias.start_score,

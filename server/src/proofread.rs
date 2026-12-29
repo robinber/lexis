@@ -45,88 +45,56 @@ enum State {
     Closed,
 }
 
-// Only state transitions take this lock. Loading, inference and cancellation
-// callbacks must all run outside it.
-#[derive(Default)]
-struct Availability {
-    state: Mutex<State>,
-    changed: Condvar,
-    closed: AtomicBool,
-}
-
-impl Availability {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
-    fn set(&self, next: State) {
-        if next == State::Closed {
-            // Publish closure atomically so warmup cancellation predicates
-            // observe shutdown without taking the state mutex.
-            self.closed.store(true, Ordering::Release);
-        }
-        let mut state = self.lock();
-        if *state != State::Closed {
-            *state = next;
-            self.changed.notify_all();
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    fn wait_for_retry(&self, error: EngineError) -> bool {
-        self.set(State::Failed(error));
-        let state = self
-            .changed
-            .wait_while(self.lock(), |state| matches!(state, State::Failed(_)))
-            .unwrap_or_else(|err| err.into_inner());
-        *state == State::Recovering
-    }
-}
-
 fn unavailable(error: impl std::fmt::Display) -> ProofreadError {
     ProofreadError::new(format!("Proofreading failed: {error}"))
+}
+
+fn check_state(state: State) -> Result<(), ProofreadError> {
+    match state {
+        State::Ready => Ok(()),
+        State::Recovering => Err(unavailable("model recovering")),
+        State::Failed(error) => Err(unavailable(format!("recovery failed: {error}"))),
+        State::Closed => Err(unavailable("closed")),
+    }
 }
 
 fn validated(raw: &str, output: &ProofreadOutput) -> (String, CorrectionStatus) {
     validate_correction_output(raw, &output.text, output.eos)
 }
 
-struct MailboxState {
+struct CoordinatorState {
+    availability: State,
     pending: Option<Job>,
     busy: bool,
-    ready: bool,
-    closed: bool,
     #[cfg(test)]
     waiters: usize,
     #[cfg(test)]
     wait_poll: Duration,
 }
 
-// Single-slot rendezvous backed by a condvar so back-to-back callers wake
-// immediately on completion, recovery, or shutdown without queuing behind a
-// busy or recovering model.
-struct Mailbox {
-    state: Mutex<MailboxState>,
+// Single lock and condvar for both model availability and the single-slot
+// request rendezvous. Loading, inference and cancellation callbacks always run
+// outside this lock.
+struct Coordinator {
+    state: Mutex<CoordinatorState>,
     changed: Condvar,
+    closed: AtomicBool,
 }
 
-impl Mailbox {
+impl Coordinator {
     fn new() -> Self {
         Self {
-            state: Mutex::new(MailboxState {
+            state: Mutex::new(CoordinatorState {
+                availability: State::Recovering,
                 pending: None,
                 busy: false,
-                ready: true,
-                closed: false,
                 #[cfg(test)]
                 waiters: 0,
                 #[cfg(test)]
                 wait_poll: STOP_POLL,
             }),
             changed: Condvar::new(),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -142,16 +110,52 @@ impl Mailbox {
         );
     }
 
-    fn lock(&self) -> MutexGuard<'_, MailboxState> {
+    fn lock(&self) -> MutexGuard<'_, CoordinatorState> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn set_availability(&self, next: State) {
+        if next == State::Closed {
+            // Publish closure atomically so warmup cancellation predicates
+            // observe shutdown without taking the coordinator mutex.
+            self.closed.store(true, Ordering::Release);
+        }
+        let mut state = self.lock();
+        if state.availability == State::Closed {
+            return;
+        }
+        state.availability = next;
+        match next {
+            State::Ready => state.busy = false,
+            State::Recovering | State::Failed(_) => {}
+            State::Closed => state.pending = None,
+        }
+        self.changed.notify_all();
+    }
+
+    fn wait_for_retry(&self, error: EngineError) -> bool {
+        self.set_availability(State::Failed(error));
+        let state = self
+            .changed
+            .wait_while(self.lock(), |state| {
+                matches!(state.availability, State::Failed(_))
+            })
+            .unwrap_or_else(|err| err.into_inner());
+        state.availability == State::Recovering
     }
 
     fn take(&self) -> Option<Job> {
         let mut state = self
             .changed
-            .wait_while(self.lock(), |s| !s.closed && s.pending.is_none())
+            .wait_while(self.lock(), |s| {
+                s.availability != State::Closed && s.pending.is_none()
+            })
             .unwrap_or_else(|err| err.into_inner());
-        if state.closed {
+        if state.availability == State::Closed {
             state.pending = None;
             return None;
         }
@@ -166,30 +170,14 @@ impl Mailbox {
         self.changed.notify_all();
     }
 
-    fn begin_recovery(&self) {
-        let mut state = self.lock();
-        state.ready = false;
-        self.changed.notify_all();
-    }
-
-    fn finish_recovery(&self) {
-        let mut state = self.lock();
-        state.ready = true;
-        state.busy = false;
-        self.changed.notify_all();
-    }
-
     fn close(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        state.pending = None;
-        self.changed.notify_all();
+        self.set_availability(State::Closed);
     }
 }
 
-struct MailboxOwnerGuard(Arc<Mailbox>);
+struct CoordinatorOwnerGuard(Arc<Coordinator>);
 
-impl Drop for MailboxOwnerGuard {
+impl Drop for CoordinatorOwnerGuard {
     fn drop(&mut self) {
         self.0.close();
     }
@@ -200,9 +188,8 @@ impl Drop for MailboxOwnerGuard {
 pub struct ProofreadModel {
     pack: Arc<LanguagePack>,
     settings: Proofreading,
-    mailbox: Arc<Mailbox>,
+    coordinator: Arc<Coordinator>,
     owner: Option<JoinHandle<()>>,
-    availability: Arc<Availability>,
 }
 
 impl ProofreadModel {
@@ -273,21 +260,19 @@ impl ProofreadModel {
         let owner_settings = settings.clone();
         // Single-slot rendezvous gives backpressure without parking a stale
         // transcript or dictionary behind another session or a model reload.
-        let mailbox = Arc::new(Mailbox::new());
-        let owner_mailbox = Arc::clone(&mailbox);
+        let coordinator = Arc::new(Coordinator::new());
+        let owner_coordinator = Arc::clone(&coordinator);
         let (ready, startup) = mpsc::sync_channel(1);
-        let availability = Arc::new(Availability::default());
-        let state = Arc::clone(&availability);
         let owner = thread::Builder::new()
             .name("lexis-proofread-model".into())
             .spawn(move || {
-                let _owner_guard = MailboxOwnerGuard(Arc::clone(&owner_mailbox));
+                let _owner_guard = CoordinatorOwnerGuard(Arc::clone(&owner_coordinator));
                 let system = owner_pack.correction_prompt();
                 let warmup = owner_pack.warmup();
                 let mut activate =
                     |deadline: Option<Instant>, startup_flag: Option<&AtomicBool>| {
                         let cancelled = || {
-                            state.is_closed()
+                            owner_coordinator.is_closed()
                                 || startup_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
                         };
                         if cancelled() {
@@ -329,13 +314,13 @@ impl ProofreadModel {
                         return;
                     }
                 };
-                state.set(State::Ready);
+                owner_coordinator.set_availability(State::Ready);
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some(job) = owner_mailbox.take() {
+                while let Some(job) = owner_coordinator.take() {
                     // This bit carries no other data. Request and result
-                    // visibility are synchronized by the mailbox and reply channel.
+                    // visibility are synchronized by the coordinator and reply channel.
                     let cancelled = || job.cancelled.load(Ordering::Relaxed);
                     let result = resident.proofread(
                         ProofreadRequest {
@@ -355,12 +340,11 @@ impl ProofreadModel {
                             | EngineError::SessionClosed)
                     );
                     if reload {
-                        state.set(State::Recovering);
-                        owner_mailbox.begin_recovery();
+                        owner_coordinator.set_availability(State::Recovering);
                     }
                     drop(job.user);
                     if !reload {
-                        owner_mailbox.finish_job();
+                        owner_coordinator.finish_job();
                     }
                     // The reply acknowledges that even cancelled inference has
                     // stopped and released the request. Never replay it.
@@ -372,12 +356,11 @@ impl ProofreadModel {
                         resident = loop {
                             match activate(Some(Instant::now() + owner_settings.recovery()), None) {
                                 Ok(engine) => break engine,
-                                Err(error) if state.wait_for_retry(error) => continue,
+                                Err(error) if owner_coordinator.wait_for_retry(error) => continue,
                                 Err(_) => return,
                             }
                         };
-                        state.set(State::Ready);
-                        owner_mailbox.finish_recovery();
+                        owner_coordinator.set_availability(State::Ready);
                     }
                 }
             })
@@ -385,36 +368,28 @@ impl ProofreadModel {
         let backend = Self {
             pack,
             settings,
-            mailbox,
+            coordinator,
             owner: Some(owner),
-            availability,
         };
         startup.recv().map_err(unavailable)?.map_err(unavailable)?;
         Ok(backend)
     }
 
     fn check_ready(&self) -> Result<(), ProofreadError> {
-        let state = *self.availability.lock();
-        match state {
-            State::Ready => Ok(()),
-            State::Recovering => Err(unavailable("model recovering")),
-            State::Failed(error) => Err(unavailable(format!("recovery failed: {error}"))),
-            State::Closed => Err(unavailable("closed")),
-        }
+        check_state(self.coordinator.lock().availability)
     }
 
     #[cfg(test)]
     fn set_wait_poll(&self, poll: Duration) {
-        self.mailbox.lock().wait_poll = poll;
+        self.coordinator.lock().wait_poll = poll;
     }
 }
 
 impl Drop for ProofreadModel {
     fn drop(&mut self) {
-        self.availability.set(State::Closed);
-        self.mailbox.close();
+        self.coordinator.close();
         if let Some(owner) = self.owner.take() {
-            // A panicked owner already closed the mailbox and disconnected replies.
+            // A panicked owner already closed the coordinator and disconnected replies.
             let _ = owner.join();
         }
     }
@@ -425,12 +400,12 @@ impl ProofreadBackend for ProofreadModel {
         if self.owner.as_ref().is_none_or(JoinHandle::is_finished) {
             return false;
         }
-        let mut state = self.availability.lock();
-        if matches!(*state, State::Failed(_)) {
-            *state = State::Recovering;
-            self.availability.changed.notify_one();
+        let mut state = self.coordinator.lock();
+        if matches!(state.availability, State::Failed(_)) {
+            state.availability = State::Recovering;
+            self.coordinator.changed.notify_all();
         }
-        *state == State::Ready
+        state.availability == State::Ready
     }
 
     fn apply(
@@ -467,20 +442,14 @@ impl ProofreadBackend for ProofreadModel {
             if stopped() {
                 return incomplete();
             }
-            self.check_ready()?;
-            let mut guard = self.mailbox.lock();
-            if guard.closed {
+            let mut guard = self.coordinator.lock();
+            if guard.availability == State::Closed {
                 return Err(unavailable("owner stopped"));
             }
-            if !guard.ready {
-                drop(guard);
-                self.check_ready()?;
-                thread::yield_now();
-                continue;
-            }
+            check_state(guard.availability)?;
             if !guard.busy && guard.pending.is_none() {
                 guard.pending = job.take();
-                self.mailbox.changed.notify_all();
+                self.coordinator.changed.notify_all();
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -494,13 +463,13 @@ impl ProofreadBackend for ProofreadModel {
             #[cfg(test)]
             {
                 guard.waiters += 1;
-                self.mailbox.changed.notify_all();
+                self.coordinator.changed.notify_all();
             }
             let (guard, _) = self
-                .mailbox
+                .coordinator
                 .changed
                 .wait_timeout_while(guard, remaining.min(poll), |s| {
-                    !s.closed && s.ready && (s.busy || s.pending.is_some())
+                    s.availability == State::Ready && (s.busy || s.pending.is_some())
                 })
                 .unwrap_or_else(|err| err.into_inner());
             #[cfg(test)]
@@ -602,14 +571,14 @@ mod tests {
     struct Script<F>(F);
 
     fn wait_for(backend: &ProofreadModel, expected: State) {
-        let availability = &backend.availability;
-        let (state, _) = availability
+        let coordinator = &backend.coordinator;
+        let (state, _) = coordinator
             .changed
-            .wait_timeout_while(availability.lock(), Duration::from_secs(3), |s| {
-                *s != expected
+            .wait_timeout_while(coordinator.lock(), Duration::from_secs(3), |s| {
+                s.availability != expected
             })
             .unwrap_or_else(|err| err.into_inner());
-        assert_eq!(*state, expected);
+        assert_eq!(state.availability, expected);
     }
 
     impl<F> ProofreadEngine for Script<F>
@@ -856,7 +825,10 @@ mod tests {
                 window.apply("unsubmitted", &[], WritingProfile::Codex),
                 ("unsubmitted".to_owned(), CorrectionStatus::Unavailable)
             );
-            assert_eq!(*backend.availability.lock(), State::Failed(error));
+            assert_eq!(
+                backend.coordinator.lock().availability,
+                State::Failed(error)
+            );
             assert!(!backend.prepare_session());
         }
         wait_for(&backend, State::Ready);
@@ -1002,7 +974,7 @@ mod tests {
             ("trigger".to_owned(), CorrectionStatus::Unavailable)
         );
         entered_rx.recv_timeout(Duration::from_secs(3))?;
-        assert_eq!(*backend.availability.lock(), State::Recovering);
+        assert_eq!(backend.coordinator.lock().availability, State::Recovering);
         // Drop the last reference while recovery warmup is active. Drop must
         // signal Control.cancelled promptly instead of stalling for the recovery limit.
         drop(window);
@@ -1176,7 +1148,7 @@ mod tests {
                 let t1 = scope.spawn(move || w1.apply("first", &[], WritingProfile::Codex));
                 started_first_rx.recv_timeout(Duration::from_secs(3))?;
                 let t2 = scope.spawn(move || w2.apply("second", &[], WritingProfile::Codex));
-                backend.mailbox.wait_for_waiter();
+                backend.coordinator.wait_for_waiter();
                 let t0 = Instant::now();
                 release_first_tx.send(())?;
                 started_second_rx.recv_timeout(Duration::from_secs(3))?;
@@ -1253,7 +1225,7 @@ mod tests {
                 let t1 = scope.spawn(move || w1.apply("fault", &[], WritingProfile::Codex));
                 started_fault_rx.recv_timeout(Duration::from_secs(3))?;
                 let t2 = scope.spawn(move || w2.apply("waiting", &[], WritingProfile::Codex));
-                backend.mailbox.wait_for_waiter();
+                backend.coordinator.wait_for_waiter();
                 let t0 = Instant::now();
                 release_fault_tx.send(())?;
                 // Waiting caller must wake and fail immediately while recovery is still blocked.
@@ -1307,7 +1279,7 @@ mod tests {
             let t1 = scope.spawn(move || w1.apply("boom", &[], WritingProfile::Codex));
             started_rx.recv_timeout(Duration::from_secs(3))?;
             let t2 = scope.spawn(move || w2.apply("waiting", &[], WritingProfile::Codex));
-            backend.mailbox.wait_for_waiter();
+            backend.coordinator.wait_for_waiter();
             let t0 = Instant::now();
             release_tx.send(())?;
             assert_eq!(

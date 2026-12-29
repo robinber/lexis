@@ -24,7 +24,7 @@ Use a UTF-8 dictionary file with one written form per line. Each `--term` adds o
 
 Dictionary entries are spelling hints. The proofreader may change them, including words such as `high`. Lexis checks the spelling and order of numeric literals and slash commands in each proofread block. Numeric literals include attached signs and exponents, as in `−12,5` and `1e-3`. A hyphen in `tool-2` or `1-3` is a separator. The check also protects compound commands such as `/agent:explain` and version tags such as `v1.2.3-beta.1`. A space-delimited slash command inside a sentence allows early proofreading. A path or quoted command keeps the split provisional.
 
-Replacement pairs rewrite recognized text. Pass a UTF-8 file with one `HEARD=WRITTEN` pair per line to `--replacements`, or add single pairs with `--replacement`. Lexis writes the written form wherever the recognizer produces the heard form as a whole word, ignoring case and extra spaces. The longest heard form wins. Each preview and committed segment is rewritten once before proofreading, so a heard form split by a segment cut stays unchanged. If the proofreader then changes how often a written form appears, Lexis keeps the whole raw transcript and reports `protected_value`. A pair fires on every match, including an ordinary phrase that reads the same, so keep heard forms specific.
+Replacement pairs rewrite recognized text. Pass a UTF-8 file with one `HEARD=WRITTEN` pair per line to `--replacements`, or add single pairs with `--replacement`. Lexis writes the written form wherever the recognizer produces the heard form as a whole word, ignoring case and extra spaces. The longest heard form wins. Each preview and committed segment is rewritten once before proofreading, so a heard form split by a segment cut stays unchanged. The proofreader does not receive the pairs. If it changes how often a written form appears, Lexis rejects that edit as a [protected value](#streaming-behavior). It may attach or add punctuation marks, but not remove one that a pair wrote. A pair fires on every match, including an ordinary phrase that reads the same, so keep heard forms specific.
 
 Include the full spelling of each command, such as `/doc` or `/inspect`. Test both the command and an ordinary phrase to catch accidental slashes. For example, when the speaker asks someone to send the documentation, Lexis should leave out the slash.
 
@@ -169,7 +169,7 @@ personal vocabulary are included.
 ### Build and start the server
 
 The [Dockerfile](../docker/Dockerfile) builds the Rust server in release mode
-with CUDA 13.0.1 and GPU architecture 121. It pins the image digests,
+with CUDA 13.0.1 and GPU architecture 121a-real. It pins the image digests,
 Ubuntu build package snapshot, llama.cpp revision and Cargo lockfile.
 The image carries only the three CUDA libraries the server links against.
 The driver comes from the NVIDIA container runtime.
@@ -209,7 +209,7 @@ when none is available. The proofreader must have the architecture named in
 [`proofreading.architecture`](#tuning). Keep personal profiles outside Git.
 To select another local image, set `LEXIS_SERVICE_IMAGE`. Configure a
 different build parallelism with `--build-arg BUILD_JOBS=6` or GPU
-architecture with `--build-arg LLAMA_CUDA_ARCH=...`. Only architecture 121
+architecture with `--build-arg LLAMA_CUDA_ARCH=...`. Only architecture 121a-real
 has been tested.
 
 `docker/start.sh` names the container `lexis-server` and publishes
@@ -343,7 +343,7 @@ processor through `DictationSession` without a separate capture thread.
 
 ## WebSocket protocol
 
-Each connection to `ws://127.0.0.1:8765/v1/dictation` carries one dictation session. The server rejects a second client while busy. It also rejects requests with a browser `Origin` header.
+Each connection to `ws://127.0.0.1:8765/v1/dictation` carries one dictation session. The server rejects a second client while busy. Both `/health` and `/v1/dictation` require a loopback `Host` header (`localhost`, `127.0.0.1`, or `[::1]`), and the server rejects requests with a browser `Origin` header.
 
 1. Open a session with a JSON text message like the example below.
 2. Wait for `opened` and check its session ID. Send binary messages containing 16 kHz mono PCM16 little-endian samples. A 20 ms packet contains 640 bytes. Each message must have an even length between 2 and 32,768 bytes.

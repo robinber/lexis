@@ -69,6 +69,10 @@ fn tuning() -> Config {
     config
 }
 
+fn sha256(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 struct Shared<'a> {
     pack: &'a Arc<LanguagePack>,
     tuning: &'a Config,
@@ -179,6 +183,10 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
         .and_then(|steps| steps.iter().find(|step| step["samples"] == SEGMENT))
         .and_then(|step| step["gguf_text_sha256"].as_str())
         .ok_or("missing fixed-boundary oracle")?;
+    let expected_next = oracle
+        .pointer("/clips/7/whole/gguf_text_sha256")
+        .and_then(|v| v.as_str())
+        .ok_or("missing short-clip oracle")?;
 
     let mut model = SpeechModel::load(
         &models.join("cohere-decoder-bf16.gguf"),
@@ -222,11 +230,7 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
         })
         .collect();
     assert_eq!(commits.len(), REPEATS);
-    assert!(
-        commits
-            .iter()
-            .all(|text| format!("{:x}", Sha256::digest(text.as_bytes())) == expected)
-    );
+    assert!(commits.iter().all(|text| sha256(text) == expected));
     let [
         ..,
         SessionEvent::Raw {
@@ -309,8 +313,8 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
             SessionEvent::Raw { .. } | SessionEvent::Final { .. } | SessionEvent::End { .. }
         )));
 
-        // Same resident models and ID. A new dictionary must be visible to ASR
-        // and a late correction from the cancelled session must never surface.
+        // Same resident models and ID. A late correction from the cancelled
+        // session must never surface.
         events.clear();
         let mut next = open(
             &mut model,
@@ -331,8 +335,8 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
             SessionEvent::Raw { text: raw, needs_review: false, .. },
             SessionEvent::Final { text, status: CorrectionStatus::Ok, early_jobs: 0, .. },
             SessionEvent::End { id, .. },
-        ] if id == ID && update.kind == UpdateKind::Commit && &update.text == command
-            && raw == command && text == command));
+        ] if id == ID && update.kind == UpdateKind::Commit && update.text == *raw
+            && text == raw && sha256(raw) == expected_next));
     }
     Ok(())
 }

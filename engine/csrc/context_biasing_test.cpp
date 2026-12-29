@@ -1,11 +1,14 @@
 // Term biasing on synthetic logits, without a model.
 #include "context_biasing.h"
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
 
+using lexis::ContextBiasingTree;
 using lexis::TermBias;
 constexpr int end = 0;
 int failures = 0;
@@ -68,9 +71,9 @@ void unscored_tokens_only_locate_a_term() {
     TermBias bias;
     bias.build({{{5, 1, 2}, 1}}, 2.0f, 1.0f, 1.0f);
     expect(pick(bias, {0, 0, 0, 0, 1.1f, 1.0f}) == 4, "the separator has no bonus");
-    expect(pick(bias, {0, 1.0f, 0, 0, 1.1f}) == 4, "a term needs its separator");
+    expect(pick(bias, {0, 1.0f, 0, 0, 1.1f, 0}) == 4, "a term needs its separator");
     force(bias, 5);
-    expect(pick(bias, {0, 1.0f, 0, 0, 2.9f}) == 1, "the first scored token has the start bonus");
+    expect(pick(bias, {0, 1.0f, 0, 0, 2.9f, 0}) == 1, "the first scored token has the start bonus");
 }
 
 void the_end_is_decided_on_unbiased_scores() {
@@ -84,7 +87,7 @@ void an_unbiased_choice_still_locates_a_term() {
     bias.build({{{5, 1}, 1}}, 2.0f, 1.0f, 1.0f);
     const std::vector<float> opening{0, 0, 0, 0, 0, 1.0f};
     expect(bias.select(opening.data(), 5, true) == 5, "the opening separator is kept");
-    expect(pick(bias, {0, 1.0f, 0, 0, 2.9f}) == 1, "the term follows its separator");
+    expect(pick(bias, {0, 1.0f, 0, 0, 2.9f, 0}) == 1, "the term follows its separator");
 }
 
 void a_failed_match_falls_back_to_its_longest_suffix() {
@@ -104,6 +107,108 @@ void a_finished_term_leaves_no_partial_match() {
     expect(pick(bias, {0, 0, 0, 0, 1.0f, 0, 2.1f}) == 6, "a longer term starts over");
     for (const int token : {1, 2}) force(bias, token);
     expect(pick(bias, {0, 0, 0, 0, 1.0f, 0, 1.9f}) == 4, "a longer term can still follow");
+    // Advancing into the continuation must not pick up a pre-reset suffix from [2, 3].
+    ContextBiasingTree tree;
+    tree.build({{{1, 2}}, {{2, 3}}, {{1, 2, 4, 5}}}, 0.5f, 1.0f);
+    int state = ContextBiasingTree::kRoot;
+    for (const int token : {1, 2, 4}) state = tree.advance(state, token);
+    expect(tree.step_boost(state).base <= 0.0f, "continuation base is non-positive");
+}
+
+void descendant_of_finished_term_keeps_positive_continuation_boost() {
+    // P1=[1,2,3], P2=[1,2,3,4,5], P3=[2,3,4], P4=[2,3,4,6]
+    const std::vector<ContextBiasingTree::Phrase> phrases{
+        {{1, 2, 3}}, {{1, 2, 3, 4, 5}}, {{2, 3, 4}}, {{2, 3, 4, 6}}};
+    constexpr float strength = 2.0f;
+    constexpr float start_score = 1.0f;
+    constexpr float depth_scaling = 1.0f;
+
+    ContextBiasingTree tree;
+    tree.build(phrases, start_score, depth_scaling);
+    int state = ContextBiasingTree::kRoot;
+    for (const int token : {1, 2, 3, 4}) state = tree.advance(state, token);
+    const auto boost = tree.step_boost(state);
+    expect(boost.base <= 0.0f, "descendant backoff base is non-positive");
+
+    bool saw_five = false;
+    bool saw_six = false;
+    float five_delta = 0.0f;
+    for (const auto& kv : boost.specials) {
+        if (kv.first == 5) {
+            saw_five = true;
+            five_delta = strength * (kv.second - boost.base);
+        }
+        if (kv.first == 6) {
+            saw_six = true;
+        }
+    }
+    const float expected_five = strength * ((depth_scaling + std::log(2.0f)) + start_score);
+    expect(saw_five, "token 5 keeps its continuation entry");
+    expect(std::fabs(five_delta - expected_five) < 1e-4f, "token 5 boost matches ~+5.386");
+    expect(!saw_six, "token 6 gets no phantom continuation credit from P4");
+
+    TermBias bias;
+    bias.build(phrases, strength, start_score, depth_scaling);
+    for (const int token : {1, 2, 3, 4}) force(bias, token);
+    expect(pick(bias, {0, 0, 0, 0, 0, 1.0f, 0, 6.2f}) == 5, "token 5 wins within ~+5.386 boost");
+    bias.restart();
+    for (const int token : {1, 2, 3, 4}) force(bias, token);
+    // Keep 7 above token 5's boosted score (~5.386) so only a phantom boost on 6 could beat 7.
+    expect(pick(bias, {0, 0, 0, 0, 0, 0, 9.99f, 10.0f}) == 7, "token 6 has no phantom boost");
+}
+
+void root_boost_and_deterministic_tie_breaking() {
+    ContextBiasingTree tree;
+    tree.build({{{5, 1}}, {{2, 3}}, {{4, 6}}, {{2, 7}}}, 1.5f, 0.5f);
+    const auto& cached = tree.root_boost();
+    const auto fresh = tree.step_boost(ContextBiasingTree::kRoot);
+    expect(cached.base == fresh.base && cached.base == 0.0f, "root boost base matches");
+    expect(cached.specials == fresh.specials, "root boost specials match step_boost(kRoot)");
+    expect(cached.specials.size() == 3 &&
+               cached.specials[0].first == 2 &&
+               cached.specials[1].first == 4 &&
+               cached.specials[2].first == 5,
+           "root boost entries are sorted");
+
+    TermBias bias;
+    bias.build({{{5, 1}}, {{2, 3}}, {{4, 6}}}, 1.0f, 1.5f, 0.5f);
+    // Equal scores on tokens 2, 4, 5 with an off-trie best (6): sorted order
+    // deterministically picks the lowest tied boosted token (2).
+    const std::vector<float> scores{0, 0, 1.0f, 0, 1.0f, 1.0f, 1.0f};
+    expect(bias.select(scores.data(), 6, false) == 2, "tie breaks deterministically to token 2");
+
+    // Mixed unscored/scored prefixes: backoff_w must remain <= 0.
+    ContextBiasingTree mixed;
+    mixed.build({{{6, 5, 1}, 2}, {{5, 9}, 0}}, 1.0f, 1.0f);
+    const int s = mixed.advance(mixed.advance(ContextBiasingTree::kRoot, 6), 5);
+    expect(mixed.step_boost(s).base <= 0.0f, "mixed unscored/scored backoff is non-positive");
+}
+
+void extreme_and_non_finite_parameters_are_rejected() {
+    const std::vector<ContextBiasingTree::Phrase> phrases{{{1, 2, 3}}};
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float max_f = std::numeric_limits<float>::max();
+
+    for (const float bad : {nan, inf, -inf, -0.1f, max_f, 100.1f}) {
+        TermBias bias;
+        bias.build(phrases, bad, 1.0f, 1.0f);
+        expect(!bias.active(), "bad strength rejected");
+        bias.build(phrases, 1.0f, bad, 1.0f);
+        expect(!bias.active(), "bad start_score rejected");
+        bias.build(phrases, 1.0f, 1.0f, bad);
+        expect(!bias.active(), "bad depth_scaling rejected");
+
+        ContextBiasingTree tree;
+        tree.build(phrases, bad, 1.0f);
+        expect(tree.empty(), "tree rejects bad start_score");
+        tree.build(phrases, 1.0f, bad);
+        expect(tree.empty(), "tree rejects bad depth_scaling");
+    }
+
+    TermBias boundary;
+    boundary.build(phrases, 100.0f, 100.0f, 100.0f);
+    expect(boundary.active(), "boundary finite parameter 100.0 is accepted");
 }
 
 } // namespace
@@ -116,5 +221,8 @@ int main() {
     an_unbiased_choice_still_locates_a_term();
     a_failed_match_falls_back_to_its_longest_suffix();
     a_finished_term_leaves_no_partial_match();
+    descendant_of_finished_term_keeps_positive_continuation_boost();
+    root_boost_and_deterministic_tie_breaking();
+    extreme_and_non_finite_parameters_are_rejected();
     return failures == 0 ? 0 : 1;
 }

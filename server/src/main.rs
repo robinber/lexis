@@ -19,6 +19,8 @@ fn parse_language(value: &str) -> std::result::Result<String, &'static str> {
 #[derive(Parser)]
 #[command(about)]
 struct Args {
+    /// Address to bind. `/health` and `/v1/dictation` require a loopback `Host`
+    /// header (`localhost`, `127.0.0.1`, `[::1]`) and reject any `Origin` header.
     #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], lexis_protocol::DEFAULT_PORT)))]
     listen: SocketAddr,
     /// Speech decoder GGUF.

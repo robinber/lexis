@@ -253,6 +253,12 @@ fn only_a_finished_answer_that_keeps_every_literal_is_used() {
         ("\u{1f}", true, "Keep 42", CorrectionStatus::Invalid),
         ("\0 \u{7f}", true, "Keep 42", CorrectionStatus::Invalid),
         (
+            "Keep \x1b[31m42\x1b[0m.",
+            true,
+            "Keep 42",
+            CorrectionStatus::Invalid,
+        ),
+        (
             "\u{1c}Keep 42.\u{1f}\n",
             true,
             "Keep 42.",
@@ -1368,5 +1374,132 @@ fn replacements_rewrite_every_update_and_guard_the_proofread() -> Result<(), Ses
             ReplacementError::InvalidForm
         ))
     ));
+    Ok(())
+}
+
+#[test]
+fn failed_crossing_skips_subsequent_speculative_prefix_job() -> Result<(), SessionError> {
+    let backend = Arc::new(FnBackend(
+        |raw: &str, _terms: &[String], _profile: WritingProfile, _ctx: &CorrectionContext<'_>| {
+            if raw == "First sentence." {
+                return Ok((String::new(), CorrectionStatus::Invalid));
+            }
+            Ok((raw.to_owned(), CorrectionStatus::Ok))
+        },
+    ));
+    let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex)?;
+    reader.observe(&Update::commit(
+        0,
+        320,
+        "First sentence.",
+        Some(BoundaryReason::Pause),
+        SegmentStatus::Normal,
+    ));
+    reader.observe(&Update::preview(320, 640, "Second sentence. Third part"));
+    assert_eq!(reader.sent_early(), 1);
+    assert!(reader.wait_active(Duration::from_secs(2)));
+    // Crossing failed with Invalid; preview 2 must not speculate on a prefix.
+    reader.observe(&Update::preview(
+        320,
+        960,
+        "Second sentence. Third part grows.",
+    ));
+    assert_eq!(reader.sent_early(), 1);
+    reader.close()?;
+    Ok(())
+}
+
+#[test]
+fn session_trims_terms_keeps_replacements_out_of_them_and_counts_retries_without_tracer()
+-> Result<(), SessionError> {
+    use crate::replacements::Replacement;
+
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    let captured_decoder_terms = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_proofread_terms = Arc::new(Mutex::new(Vec::<String>::new()));
+    let proofread_terms_ref = Arc::clone(&captured_proofread_terms);
+    let backend = Arc::new(FnBackend(
+        move |raw: &str,
+              terms: &[String],
+              _profile: WritingProfile,
+              _ctx: &CorrectionContext<'_>| {
+            if let Ok(mut guard) = proofread_terms_ref.lock() {
+                *guard = terms.to_vec();
+            }
+            Ok((raw.to_owned(), CorrectionStatus::Ok))
+        },
+    ));
+    let mut cfg = SessionConfig::new("trimmed-terms");
+    cfg.mode = TranscriptionMode::Verbatim;
+    cfg.correction = true;
+    cfg.dictionary = vec!["  alpha  ".to_owned(), "Zorca".to_owned()];
+    cfg.replacements = vec![
+        Replacement {
+            heard: "zorka".to_owned(),
+            written: "Zorca".to_owned(),
+        },
+        Replacement {
+            heard: "tango".to_owned(),
+            written: "TangoDelta".to_owned(),
+        },
+    ];
+    let mut events = Vec::new();
+    let clock = Arc::new(FakeClock::new(1000));
+    let sink = Arc::new(VecSink::new());
+    let tracer = Arc::new(Tracer::new(
+        TraceConfig::until(200),
+        Arc::clone(&clock) as Arc<dyn TraceClock>,
+        Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
+    ));
+    let decoder_terms_ref = Arc::clone(&captured_decoder_terms);
+    let mut session = open_session(
+        cfg,
+        &BTreeMap::new(),
+        |_m, _p, terms| {
+            if let Ok(mut guard) = decoder_terms_ref.lock() {
+                *guard = terms.to_vec();
+            }
+            Ok(ConstDecoder(DecodedSegment {
+                text: "see zorka tango".to_owned(),
+                valid: true,
+                status: SegmentStatus::RetriedEmpty,
+                verified_tokens: 1,
+            }))
+        },
+        Some(backend as Arc<dyn ProofreadBackend>),
+        clock as Arc<dyn Clock>,
+        tracer,
+        |ev| events.push(ev),
+    )?;
+    assert_eq!(session.effective_terms(), &["alpha", "Zorca"]);
+    session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+    session.finish(None, |ev| events.push(ev))?;
+
+    assert_eq!(
+        captured_decoder_terms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_slice(),
+        &["alpha", "Zorca"]
+    );
+    assert_eq!(
+        captured_proofread_terms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_slice(),
+        &["alpha", "Zorca"]
+    );
+    let trace_events = sink.events().unwrap_or_default();
+    let seg = trace_events
+        .iter()
+        .find(|ev| ev["lexis_trace"] == "segment")
+        .expect("segment event");
+    // Pre-replacement ASR text is "see zorka tango" (no "Zorca" hit).
+    assert_eq!(seg["dictionary_hits"], 0);
+    let end = trace_events
+        .iter()
+        .find(|ev| ev["lexis_trace"] == "end")
+        .expect("end event");
+    assert_eq!(end["retries"], 1);
     Ok(())
 }

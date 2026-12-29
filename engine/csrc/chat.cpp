@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -33,7 +34,11 @@ size_t bounded_len(const char * text, size_t limit) {
     return len;
 }
 
-void check_logits(llama_context * ctx, const llama_vocab * vocab, int32_t row) {
+bool no_progress(float, void *) {
+    return true;
+}
+
+llama_token greedy(llama_context * ctx, const llama_vocab * vocab, int32_t row) {
     const auto * scores = llama_get_logits_ith(ctx, row);
     if (!scores || !vocab) {
         lexis::fail(LEXIS_ERROR, "Missing chat logits");
@@ -42,11 +47,22 @@ void check_logits(llama_context * ctx, const llama_vocab * vocab, int32_t row) {
     if (count <= 0) {
         lexis::fail(LEXIS_ERROR, "Missing chat logits");
     }
-    for (int32_t i = 0; i < count; ++i) {
-        if (!std::isfinite(scores[i])) {
+    if (!std::isfinite(scores[0])) {
+        lexis::fail(LEXIS_ERROR, "Non-finite chat logits");
+    }
+    llama_token best = 0;
+    float best_score = scores[0];
+    for (int32_t i = 1; i < count; ++i) {
+        const float score = scores[i];
+        if (!std::isfinite(score)) {
             lexis::fail(LEXIS_ERROR, "Non-finite chat logits");
         }
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
     }
+    return best;
 }
 
 common_chat_session render(const common_chat_templates * templates, const llama_vocab * vocab,
@@ -105,17 +121,21 @@ struct lexis_chat {
     lexis_chat(const char * path, std::string_view expected, size_t context_size, bool use_drafts)
         : capacity(context_size), speculative(use_drafts) {
         auto mp = llama_model_default_params();
-        mp.n_gpu_layers = 99;
+        mp.n_gpu_layers = -1;
+        mp.progress_callback = no_progress;
         model.reset(llama_model_load_from_file(path, mp));
         if (!model) {
             lexis::fail(LEXIS_ERROR, "Cannot load chat GGUF model");
         }
         char architecture[64]{};
-        if (llama_model_meta_val_str(model.get(), "general.architecture", architecture,
-                                     sizeof(architecture)) < 0 ||
-            std::string_view(architecture) != expected ||
+        const auto arch_len = llama_model_meta_val_str(model.get(), "general.architecture",
+                                                       architecture, sizeof(architecture));
+        const auto ctx_train = llama_model_n_ctx_train(model.get());
+        if (arch_len < 0 || static_cast<size_t>(arch_len) >= sizeof(architecture) ||
+            std::string_view(architecture, static_cast<size_t>(arch_len)) != expected ||
+            ctx_train < 0 || static_cast<size_t>(ctx_train) < capacity ||
             !llama_model_chat_template(model.get(), nullptr)) {
-            lexis::fail(LEXIS_INVALID, "Unexpected architecture or missing embedded chat template");
+            lexis::fail(LEXIS_INVALID, "Unexpected architecture, context limit, or missing embedded chat template");
         }
         templates = common_chat_templates_init(model.get(), "");
         if (!templates || !common_chat_templates_was_explicit(templates.get())) {
@@ -131,8 +151,10 @@ struct lexis_chat {
         cp.n_rs_seq = speculative ? ngram.size_mgram : 0;
         cp.n_outputs_max = cp.n_outputs_max_per_seq = 1 + cp.n_rs_seq;
         context.reset(llama_init_from_model(model.get(), cp));
+        const bool needs_rs = llama_model_is_recurrent(model.get()) || llama_model_is_hybrid(model.get());
         if (!context || !llama_get_memory(context.get()) || llama_n_ctx(context.get()) < capacity ||
-            llama_n_rs_seq(context.get()) < cp.n_rs_seq || llama_n_ubatch(context.get()) < cp.n_outputs_max) {
+            (needs_rs && llama_n_rs_seq(context.get()) < cp.n_rs_seq) ||
+            llama_n_ubatch(context.get()) < cp.n_outputs_max) {
             lexis::fail(LEXIS_ERROR, "Chat context cannot support the requested batch");
         }
     }
@@ -155,29 +177,55 @@ struct lexis_chat {
                               std::string_view(user, user_len));
         common_params_sampling sampling;
         session.apply_sampling(sampling);
-        const auto prompt = session.prompt().str();
-        if (prompt.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max() - 2)) {
-            lexis::fail(LEXIS_CONTEXT, "Chat prompt exceeds tokenizer limits");
+        const auto & prompt = session.prompt();
+        size_t total_prompt_bytes = 0;
+        for (const auto & part : prompt.parts) {
+            if (part.text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max() - 2) - total_prompt_bytes) {
+                lexis::fail(LEXIS_CONTEXT, "Chat prompt exceeds tokenizer limits");
+            }
+            total_prompt_bytes += part.text.size();
         }
         lexis::check(control);
-        // As in the pinned server's default chat_input_special mode, add
-        // vocabulary BOS/EOS once and parse the template's control tokens.
-        auto history = common_tokenize(vocab, prompt, true, true);
+        // Match llama.cpp tools/server/server-common.cpp: BOS and EOS wrap the
+        // whole sequence, and special tokens are parsed only in template parts.
+        llama_tokens history;
+        if (llama_vocab_get_add_bos(vocab)) {
+            history.push_back(llama_vocab_bos(vocab));
+        }
+        for (const auto & part : prompt.parts) {
+            if (part.text.empty()) {
+                continue;
+            }
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false,
+                                       /* parse_special */ !part.is_input());
+            history.insert(history.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            history.push_back(llama_vocab_eos(vocab));
+        }
         if (history.empty() || history.size() >= capacity) {
             lexis::fail(LEXIS_CONTEXT, "Chat prompt leaves no generation space");
         }
         result.prompt_tokens = history.size();
         history.reserve(capacity);
+        // Declare AbortGuard before RequestMemory so ~RequestMemory synchronizes
+        // and clears memory while the abort callback is still installed.
+        lexis::AbortGuard abort_guard(ctx, control);
         RequestMemory memory{ctx};
         common_batch batch(ctx);
-        llama_sampler_ptr greedy(llama_sampler_init_greedy());
-        if (!batch.batch || !greedy) {
+        if (!batch.batch) {
             lexis::fail(LEXIS_ERROR, "Cannot initialize chat generation");
         }
 
         auto evaluate = [&] {
             lexis::check(control);
-            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 0) {
+                // llama_process returns 2 when aborted via the abort callback.
+                if (rc == 2) {
+                    lexis::check(control);
+                    lexis::fail(LEXIS_CANCELLED, "Request cancelled");
+                }
                 lexis::fail(LEXIS_ERROR, "Chat decode failed");
             }
             lexis::check(control);
@@ -188,14 +236,16 @@ struct lexis_chat {
         // between requests. The template supplies the user boundary.
         const auto user_start = session.message_delimiters().split(history).last_user_message_pos();
         constexpr size_t tail = 4;
+        const size_t n_batch = llama_n_batch(ctx);
         const size_t ubatch = llama_n_ubatch(ctx);
+        const size_t split_offset = tail + std::min<size_t>(n_batch, ubatch);
         for (size_t i = 0; i < history.size(); ++i) {
             const size_t remaining = history.size() - (i + 1);
             const bool last = remaining == 0;
             batch.add(history[i], static_cast<llama_pos>(i), 0, last);
             if (last || static_cast<llama_pos>(i + 1) == user_start ||
-                remaining == tail || remaining == tail + ubatch ||
-                static_cast<uint32_t>(batch.size()) == llama_n_batch(ctx)) {
+                remaining == tail || remaining == split_offset ||
+                static_cast<uint32_t>(batch.size()) == n_batch) {
                 evaluate();
                 batch.clear();
             }
@@ -206,8 +256,7 @@ struct lexis_chat {
         llama_tokens draft;
         for (;;) {
             lexis::check(control);
-            check_logits(ctx, vocab, row);
-            const auto token = llama_sampler_sample(greedy.get(), ctx, row);
+            const auto token = greedy(ctx, vocab, row);
             lexis::check(control);
             ++result.output_tokens;
             const bool eos = llama_vocab_is_eog(vocab, token);
@@ -243,6 +292,12 @@ struct lexis_chat {
                 draft = common_ngram_simple_draft(ngram, history, token);
                 const size_t remaining = std::min(capacity - history.size() - 1, budget - result.output_tokens);
                 draft.resize(std::min(draft.size(), remaining - 1));
+                const auto eog = std::find_if(draft.begin(), draft.end(), [vocab](llama_token tok) {
+                    return llama_vocab_is_eog(vocab, tok);
+                });
+                if (eog != draft.end()) {
+                    draft.erase(eog, draft.end());
+                }
                 result.drafted += draft.size();
             }
             batch.clear();

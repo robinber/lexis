@@ -1,6 +1,7 @@
 //! HTTP routing and WebSocket input validation.
 
 use std::{
+    borrow::Cow,
     fmt, io,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -18,7 +19,8 @@ use axum::{
     serve::ListenerExt,
 };
 use lexis_protocol::{
-    DICTATION_PATH, HEALTH_PATH, MAX_AUDIO_MESSAGE_BYTES, MAX_ID_BYTES, MAX_TEXT_MESSAGE_BYTES,
+    DICTATION_PATH, HEALTH_PATH, MAX_AUDIO_MESSAGE_BYTES, MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS,
+    ServerEvent, is_valid_id,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,12 +31,16 @@ use tokio::{
 };
 
 use crate::{
-    config::{MIN_PREVIEW_MS, Preview},
+    config::Preview,
     input::object,
     progressive::SessionConfig,
     prompts::{TranscriptionMode, WritingProfile, is_valid_dictionary},
     replacements::{Replacement, Replacements},
 };
+
+/// Upper bound on concurrent upgraded connections waiting only to receive a
+/// busy/loading/offline error frame.
+const MAX_REJECT_TASKS: usize = 8;
 
 pub(super) type Client = (WebSocket, OwnedSemaphorePermit);
 
@@ -63,12 +69,54 @@ pub(super) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 struct Service {
     ready: Arc<OnceLock<Value>>,
     slot: Arc<Semaphore>,
+    reject_slots: Arc<Semaphore>,
     clients: mpsc::Sender<Client>,
     shutdown: watch::Receiver<bool>,
     write: Duration,
 }
 
-async fn health(State(service): State<Service>) -> Response {
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_loopback_host_header(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let (Some(raw), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Ok(value) = raw.to_str() else {
+        return false;
+    };
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(is_valid_port) {
+            return false;
+        }
+        return addr == "::1";
+    } else if let Some((name, port)) = value.rsplit_once(':') {
+        if !is_valid_port(port) {
+            return false;
+        }
+        name
+    } else {
+        value
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn is_allowed_loopback_request(headers: &HeaderMap) -> bool {
+    // Unauthenticated loopback endpoints never serve browser pages or non-loopback hosts.
+    !headers.contains_key(header::ORIGIN) && is_loopback_host_header(headers)
+}
+
+async fn health(State(service): State<Service>, headers: HeaderMap) -> Response {
+    if !is_allowed_loopback_request(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(mut status) = service.ready.get().cloned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -86,13 +134,21 @@ async fn dictation(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // This unauthenticated loopback endpoint never serves a browser page.
-    if headers.contains_key(header::ORIGIN) {
+    if !is_allowed_loopback_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if *service.shutdown.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    let mut reject_permit =
+        if service.ready.get().is_none() || service.slot.available_permits() == 0 {
+            let Ok(permit) = Arc::clone(&service.reject_slots).try_acquire_owned() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            Some(permit)
+        } else {
+            None
+        };
     ws.max_message_size(MAX_TEXT_MESSAGE_BYTES)
         .max_frame_size(MAX_TEXT_MESSAGE_BYTES)
         .write_buffer_size(0)
@@ -102,14 +158,52 @@ async fn dictation(
                 biased;
                 () = wait_shutdown(&mut shutdown) => {}
                 () = async {
+                    async fn reject_bounded(
+                        socket: &mut WebSocket,
+                        message: &str,
+                        permit: &mut Option<OwnedSemaphorePermit>,
+                        slots: &Arc<Semaphore>,
+                        write: Duration,
+                    ) {
+                        if permit.is_none() {
+                            *permit = Arc::clone(slots).try_acquire_owned().ok();
+                            if permit.is_none() {
+                                return;
+                            }
+                        }
+                        reject(socket, None, message, write).await;
+                    }
                     if service.ready.get().is_none() {
-                        reject(&mut socket, None, "worker loading", service.write).await;
+                        reject_bounded(
+                            &mut socket,
+                            "worker loading",
+                            &mut reject_permit,
+                            &service.reject_slots,
+                            service.write,
+                        )
+                        .await;
                     } else if let Ok(permit) = service.slot.try_acquire_owned() {
+                        // Do not occupy a rejection slot while waiting for the transport queue.
+                        drop(reject_permit.take());
                         if let Err(mut err) = service.clients.send((socket, permit)).await {
-                            reject(&mut err.0.0, None, "worker offline", service.write).await;
+                            reject_bounded(
+                                &mut err.0.0,
+                                "worker offline",
+                                &mut reject_permit,
+                                &service.reject_slots,
+                                service.write,
+                            )
+                            .await;
                         }
                     } else {
-                        reject(&mut socket, None, "worker busy", service.write).await;
+                        reject_bounded(
+                            &mut socket,
+                            "worker busy",
+                            &mut reject_permit,
+                            &service.reject_slots,
+                            service.write,
+                        )
+                        .await;
                     }
                 } => {}
             }
@@ -122,8 +216,12 @@ pub(super) async fn reject(
     message: &str,
     limit: Duration,
 ) {
-    let event = json!({"kind":"error", "id":id, "message":message});
-    let send = socket.send(Message::Text(event.to_string().into()));
+    let event = ServerEvent::error(id.map(str::to_owned), message);
+    let Ok(text) = serde_json::to_string(&event) else {
+        log_stderr(format_args!("could not serialize error event"));
+        return;
+    };
+    let send = socket.send(Message::Text(text.into()));
     // A disconnected client has no further error channel.
     if timeout(limit, send).await.is_err() {
         log_stderr(format_args!("client write timed out"));
@@ -139,6 +237,7 @@ pub(super) fn router(
     let service = Service {
         ready,
         slot: Arc::new(Semaphore::new(1)),
+        reject_slots: Arc::new(Semaphore::new(MAX_REJECT_TASKS)),
         clients,
         shutdown,
         write,
@@ -196,10 +295,6 @@ pub(super) struct Open {
 #[serde(transparent)]
 struct Pair(#[serde(deserialize_with = "object")] Replacement);
 
-fn valid_id(id: &str) -> bool {
-    !id.trim().is_empty() && id.len() <= MAX_ID_BYTES && !id.contains(char::is_control)
-}
-
 #[derive(Deserialize)]
 struct OpenObject(#[serde(deserialize_with = "object")] Open);
 
@@ -222,23 +317,26 @@ impl Open {
         }
     }
 
-    pub(super) fn parse(text: &str) -> Result<Self, &'static str> {
-        let OpenObject(request) = serde_json::from_str(text).map_err(|_| "invalid open request")?;
-        if !valid_id(&request.id) {
-            return Err("invalid session id");
+    pub(super) fn parse(text: &str) -> Result<Self, Cow<'static, str>> {
+        let OpenObject(request) =
+            serde_json::from_str(text).map_err(|_| Cow::Borrowed("invalid open request"))?;
+        if !is_valid_id(&request.id) {
+            return Err(Cow::Borrowed("invalid session id"));
         }
         if !is_valid_dictionary(&request.dictionary) {
-            return Err("invalid dictionary");
+            return Err(Cow::Borrowed("invalid dictionary"));
         }
         if Replacements::new(request.replacements.iter().map(|Pair(pair)| pair)).is_err() {
-            return Err("invalid replacements");
+            return Err(Cow::Borrowed("invalid replacements"));
         }
         if [request.first_preview_ms, request.preview_ms]
             .into_iter()
             .flatten()
             .any(|ms| u32::from(ms) < MIN_PREVIEW_MS)
         {
-            return Err("preview intervals must be at least 20 ms");
+            return Err(Cow::Owned(format!(
+                "preview intervals must be at least {MIN_PREVIEW_MS} ms"
+            )));
         }
         Ok(request)
     }
@@ -258,11 +356,11 @@ pub(super) enum Input {
 }
 
 impl Input {
-    pub(super) fn parse(msg: Message) -> Result<Self, &'static str> {
+    pub(super) fn parse(msg: Message) -> Result<Self, Cow<'static, str>> {
         match msg {
             Message::Text(json) => serde_json::from_str(&json)
                 .map(Self::Stop)
-                .map_err(|_| "expected finish or cancel"),
+                .map_err(|_| Cow::Borrowed("expected finish or cancel")),
             Message::Binary(bytes)
                 if !bytes.is_empty()
                     && bytes.len() <= MAX_AUDIO_MESSAGE_BYTES
@@ -270,7 +368,9 @@ impl Input {
             {
                 Ok(Self::Audio(bytes))
             }
-            Message::Binary(_) => Err("expected 2 to 32768 bytes of PCM16 in whole samples"),
+            Message::Binary(_) => Err(Cow::Owned(format!(
+                "expected 2 to {MAX_AUDIO_MESSAGE_BYTES} bytes of PCM16 in whole samples"
+            ))),
             Message::Ping(_) | Message::Pong(_) => Ok(Self::Control),
             Message::Close(_) => Ok(Self::Stop(Stop::Cancel {})),
         }
@@ -282,7 +382,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_server_cadence_fills_intervals_the_client_leaves_out() -> Result<(), &'static str> {
+    fn the_server_cadence_fills_intervals_the_client_leaves_out() -> Result<(), Cow<'static, str>> {
         let preview = Preview::default();
         let wire = Open::parse(r#"{"op":"open","id":"a"}"#)?.into_config(&preview);
         let direct = SessionConfig::new("a");
@@ -383,13 +483,14 @@ mod tests {
         let service = Service {
             ready,
             slot: Arc::clone(&slot),
+            reject_slots: Arc::new(Semaphore::new(MAX_REJECT_TASKS)),
             clients,
             shutdown: shutdown_rx.clone(),
             write: Duration::from_secs(5),
         };
         let app = Router::new()
-            .route("/health", get(health))
-            .route("/v1/dictation", get(dictation))
+            .route(HEALTH_PATH, get(health))
+            .route(DICTATION_PATH, get(dictation))
             .with_state(service);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -438,5 +539,168 @@ mod tests {
             .expect("axum serve ok");
         drop(incoming);
         assert_eq!(slot.available_permits(), 2);
+    }
+
+    #[test]
+    fn host_header_validation_allows_only_loopback_literals() {
+        let with_host = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, value.parse().expect("valid header value"));
+            headers
+        };
+        for valid in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:8765",
+            "LocalHost:80",
+            "127.0.0.1",
+            "127.0.0.1:8765",
+            "[::1]",
+            "[::1]:8765",
+        ] {
+            assert!(is_loopback_host_header(&with_host(valid)), "{valid}");
+        }
+        for invalid in [
+            "",
+            "evil.example",
+            "evil.example:8765",
+            "localhost.evil.example:8765",
+            "127.0.0.1.evil.example:8765",
+            "127.0.0.2:8765",
+            "::1",
+            "[::1",
+            "[::1]extra",
+            "[::1]:0",
+            "[::1]:99999",
+            "localhost:",
+            "localhost:0",
+            "localhost:abc",
+            "localhost:99999",
+            "127.0.0.1:80:90",
+            "user@localhost",
+        ] {
+            assert!(!is_loopback_host_header(&with_host(invalid)), "{invalid}");
+        }
+        assert!(!is_loopback_host_header(&HeaderMap::new()));
+        let mut dup = HeaderMap::new();
+        dup.append(header::HOST, "127.0.0.1:8765".parse().expect("header"));
+        dup.append(header::HOST, "127.0.0.1:8765".parse().expect("header"));
+        assert!(!is_loopback_host_header(&dup));
+    }
+
+    async fn raw_http_status(addr: std::net::SocketAddr, request: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut buf = [0_u8; 256];
+        let n = stream.read(&mut buf).await.expect("read");
+        let line = std::str::from_utf8(&buf[..n])
+            .expect("utf8")
+            .lines()
+            .next()
+            .expect("status line");
+        line.split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("u16 status")
+    }
+
+    #[tokio::test]
+    async fn health_and_dictation_enforce_origin_host_and_reject_bound() {
+        use std::future::IntoFuture as _;
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{Error, client::IntoClientRequest},
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ready = Arc::new(OnceLock::new());
+        let _ = ready.set(json!({"proofreader": false}));
+        let reject_slots = Arc::new(Semaphore::new(MAX_REJECT_TASKS));
+        let (clients, mut incoming) = mpsc::channel(1);
+        let service = Service {
+            ready: Arc::clone(&ready),
+            slot: Arc::new(Semaphore::new(1)),
+            reject_slots: Arc::clone(&reject_slots),
+            clients,
+            shutdown: shutdown_rx.clone(),
+            write: Duration::from_secs(5),
+        };
+        let app = Router::new()
+            .route(HEALTH_PATH, get(health))
+            .route(DICTATION_PATH, get(dictation))
+            .with_state(service);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut server_shutdown = shutdown_rx;
+        let server = tokio::spawn(
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    wait_shutdown(&mut server_shutdown).await;
+                })
+                .into_future(),
+        );
+
+        // /health rejects Origin and non-loopback or missing Host.
+        assert_eq!(
+            raw_http_status(
+                addr,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n",
+            )
+            .await,
+            403
+        );
+        assert_eq!(
+            raw_http_status(
+                addr,
+                "GET /health HTTP/1.1\r\nHost: evil.example:8765\r\nConnection: close\r\n\r\n",
+            )
+            .await,
+            403
+        );
+        assert_eq!(
+            raw_http_status(addr, "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n").await,
+            403
+        );
+        for host in ["127.0.0.1:8765", "localhost:8765", "[::1]:8765"] {
+            let req = format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            assert_eq!(raw_http_status(addr, &req).await, 200, "{host}");
+        }
+
+        // /v1/dictation rejects non-loopback Host.
+        let mut bad_ws = format!("ws://{addr}{DICTATION_PATH}")
+            .into_client_request()
+            .expect("ws req");
+        bad_ws
+            .headers_mut()
+            .insert(header::HOST, "evil.example:8765".parse().expect("host"));
+        assert!(matches!(
+            connect_async(bad_ws).await,
+            Err(Error::Http(r)) if r.status() == 403
+        ));
+
+        // Exhausting reject_slots while busy returns 503 immediately without upgrading.
+        let _held_rejects = reject_slots
+            .acquire_many(MAX_REJECT_TASKS as u32)
+            .await
+            .expect("acquire reject permits");
+        let ws_url = format!("ws://{addr}{DICTATION_PATH}");
+        let _first = connect_async(&ws_url).await.expect("first connect");
+        let _active = timeout(Duration::from_secs(3), incoming.recv())
+            .await
+            .expect("first client queued")
+            .expect("client item");
+        assert!(matches!(
+            connect_async(&ws_url).await,
+            Err(Error::Http(r)) if r.status() == 503
+        ));
+
+        let _ = shutdown_tx.send(true);
+        timeout(Duration::from_secs(3), server)
+            .await
+            .expect("server stopped")
+            .expect("server task")
+            .expect("axum serve ok");
     }
 }

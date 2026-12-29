@@ -19,7 +19,7 @@ use crate::{
     streaming::{
         DecodedSegment, RATE, SegmentRecognizer, SegmentStatus, StreamError, Update, UpdateKind,
     },
-    text::{casefold, is_lowercase, is_word},
+    text::{casefold, is_lowercase, is_mark, is_word},
 };
 
 /// Maximum valid trace window duration in seconds (24 hours).
@@ -509,11 +509,11 @@ pub fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
         let left_ok = haystack
             .get(..start)
             .and_then(|prefix| prefix.chars().next_back())
-            .is_none_or(|ch| !is_word(ch));
+            .is_none_or(|ch| !is_word(ch) && !is_mark(ch));
         let right_ok = haystack
             .get(end..)
             .and_then(|suffix| suffix.chars().next())
-            .is_none_or(|ch| !is_word(ch));
+            .is_none_or(|ch| !is_word(ch) && !is_mark(ch));
         if left_ok && right_ok {
             return true;
         }
@@ -817,6 +817,13 @@ mod tests {
         assert_eq!(events[1]["cause"], "length");
         assert_eq!(events[1]["early"], true);
         Ok(())
+    }
+
+    #[test]
+    fn contains_word_bounded_respects_combining_marks() {
+        assert!(!contains_word_bounded("cafe\u{0301}", "cafe"));
+        assert!(!contains_word_bounded("e\u{0301}cafe", "cafe"));
+        assert!(contains_word_bounded("cafe, next", "cafe"));
     }
 
     #[test]

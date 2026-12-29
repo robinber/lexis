@@ -1,12 +1,12 @@
 //! Validate the launcher's health response on stdin without echoing its contents.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
+use lexis_protocol::MAX_HEALTH_BYTES;
 use serde_json::Value;
-
-const MAX_HEALTH_BYTES: usize = 64 * 1024;
 
 #[derive(Parser)]
 struct Checks {
@@ -18,30 +18,39 @@ struct Checks {
     proofreader: bool,
 }
 
-fn verify_reader(checks: &Checks, reader: impl Read) -> Result<(), &'static str> {
+fn verify_reader(checks: &Checks, reader: impl Read) -> Result<(), Cow<'static, str>> {
     let mut buf = Vec::new();
     reader
         .take(MAX_HEALTH_BYTES as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| "Invalid Lexis health response.")?;
+        .map_err(|_| Cow::Borrowed("Invalid Lexis health response."))?;
     if buf.len() > MAX_HEALTH_BYTES {
-        return Err("Lexis health response exceeds 64 KiB.");
+        return Err(Cow::Owned(format!(
+            "Lexis health response exceeds {} KiB.",
+            MAX_HEALTH_BYTES / 1024
+        )));
     }
-    let state: Value =
-        serde_json::from_slice(&buf).map_err(|_| "Invalid Lexis health response.")?;
+    let state: Value = serde_json::from_slice(&buf)
+        .map_err(|_| Cow::Borrowed("Invalid Lexis health response."))?;
     let (Some(true), Some(busy)) = (state["ready"].as_bool(), state["busy"].as_bool()) else {
-        return Err("Cannot verify Lexis worker state.");
+        return Err(Cow::Borrowed("Cannot verify Lexis worker state."));
     };
     if let Some(expected) = checks.language.as_deref()
         && state["language"].as_str() != Some(expected)
     {
-        return Err("The Lexis worker reports an incompatible language.");
+        return Err(Cow::Borrowed(
+            "The Lexis worker reports an incompatible language.",
+        ));
     }
     if checks.proofreader && state["proofreader"] != true {
-        return Err("Start a Lexis worker with a proofreader before requesting proofreading.");
+        return Err(Cow::Borrowed(
+            "Start a Lexis worker with a proofreader before requesting proofreading.",
+        ));
     }
     if checks.stop && busy {
-        return Err("Finish the active dictation before stopping Lexis.");
+        return Err(Cow::Borrowed(
+            "Finish the active dictation before stopping Lexis.",
+        ));
     }
     Ok(())
 }
@@ -87,29 +96,39 @@ mod tests {
         payload.extend_from_slice(base);
         assert_eq!(payload.len(), MAX_HEALTH_BYTES + 1);
         assert_eq!(
-            verify_reader(&default_checks(), payload.as_slice()),
-            Err("Lexis health response exceeds 64 KiB.")
+            verify_reader(&default_checks(), payload.as_slice())
+                .err()
+                .as_deref(),
+            Some("Lexis health response exceeds 64 KiB.")
         );
         // An infinite stream must stop immediately after MAX_HEALTH_BYTES + 1 bytes.
         assert_eq!(
-            verify_reader(&default_checks(), io::repeat(b' ')),
-            Err("Lexis health response exceeds 64 KiB.")
+            verify_reader(&default_checks(), io::repeat(b' '))
+                .err()
+                .as_deref(),
+            Some("Lexis health response exceeds 64 KiB.")
         );
     }
 
     #[test]
     fn verify_reader_enforces_ready_stop_language_and_proofreader_flags() {
         assert_eq!(
-            verify_reader(&default_checks(), &b"not json"[..]),
-            Err("Invalid Lexis health response.")
+            verify_reader(&default_checks(), &b"not json"[..])
+                .err()
+                .as_deref(),
+            Some("Invalid Lexis health response.")
         );
         assert_eq!(
-            verify_reader(&default_checks(), &br#"{"ready":false,"busy":false}"#[..]),
-            Err("Cannot verify Lexis worker state.")
+            verify_reader(&default_checks(), &br#"{"ready":false,"busy":false}"#[..])
+                .err()
+                .as_deref(),
+            Some("Cannot verify Lexis worker state.")
         );
         assert_eq!(
-            verify_reader(&default_checks(), &br#"{"ready":true}"#[..]),
-            Err("Cannot verify Lexis worker state.")
+            verify_reader(&default_checks(), &br#"{"ready":true}"#[..])
+                .err()
+                .as_deref(),
+            Some("Cannot verify Lexis worker state.")
         );
 
         let stop = Checks {
@@ -117,8 +136,10 @@ mod tests {
             ..default_checks()
         };
         assert_eq!(
-            verify_reader(&stop, &br#"{"ready":true,"busy":true}"#[..]),
-            Err("Finish the active dictation before stopping Lexis.")
+            verify_reader(&stop, &br#"{"ready":true,"busy":true}"#[..])
+                .err()
+                .as_deref(),
+            Some("Finish the active dictation before stopping Lexis.")
         );
         assert_eq!(
             verify_reader(&stop, &br#"{"ready":true,"busy":false}"#[..]),
@@ -130,8 +151,10 @@ mod tests {
             ..default_checks()
         };
         assert_eq!(
-            verify_reader(&lang, &br#"{"ready":true,"busy":false}"#[..]),
-            Err("The Lexis worker reports an incompatible language.")
+            verify_reader(&lang, &br#"{"ready":true,"busy":false}"#[..])
+                .err()
+                .as_deref(),
+            Some("The Lexis worker reports an incompatible language.")
         );
         assert_eq!(
             verify_reader(
@@ -144,15 +167,19 @@ mod tests {
             verify_reader(
                 &lang,
                 &br#"{"ready":true,"busy":false,"language":"en"}"#[..]
-            ),
-            Err("The Lexis worker reports an incompatible language.")
+            )
+            .err()
+            .as_deref(),
+            Some("The Lexis worker reports an incompatible language.")
         );
         assert_eq!(
             verify_reader(
                 &lang,
                 &br#"{"ready":true,"busy":false,"language":null}"#[..]
-            ),
-            Err("The Lexis worker reports an incompatible language.")
+            )
+            .err()
+            .as_deref(),
+            Some("The Lexis worker reports an incompatible language.")
         );
 
         let proofreader = Checks {
@@ -163,8 +190,10 @@ mod tests {
             verify_reader(
                 &proofreader,
                 &br#"{"ready":true,"busy":false,"proofreader":false}"#[..]
-            ),
-            Err("Start a Lexis worker with a proofreader before requesting proofreading.")
+            )
+            .err()
+            .as_deref(),
+            Some("Start a Lexis worker with a proofreader before requesting proofreading.")
         );
         assert_eq!(
             verify_reader(

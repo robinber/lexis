@@ -83,7 +83,7 @@ a separate build directory per checkout. The
 ```bash
 export LEXIS_NATIVE_DIR="$PWD/target/native"
 cmake -S engine -B "$LEXIS_NATIVE_DIR" -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_CPP_DIR="$PWD/engine/llama.cpp" -DCMAKE_CUDA_ARCHITECTURES=121
+  -DLLAMA_CPP_DIR="$PWD/engine/llama.cpp" -DCMAKE_CUDA_ARCHITECTURES=121a-real
 cargo build --locked -p lexis-server
 ```
 

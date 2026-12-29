@@ -14,6 +14,7 @@ use crate::{
     config::Proofreading,
     diagnostics::{Generation, Tracer},
     prompts::WritingProfile,
+    replacements::Replacements,
 };
 
 use super::{CorrectionStatus, StopReason, validate_completed_text};
@@ -224,6 +225,7 @@ pub struct CorrectionWindow {
     backend: Arc<dyn ProofreadBackend>,
     clock: Arc<dyn Clock>,
     tracer: Option<Arc<Tracer>>,
+    replacements: Arc<Replacements>,
     release: Duration,
     cancelled: Arc<CancelGate>,
     deadline: Mutex<Option<Duration>>,
@@ -243,10 +245,19 @@ impl CorrectionWindow {
             backend,
             clock,
             tracer,
+            replacements: Arc::new(Replacements::default()),
             release,
             cancelled: Arc::new(CancelGate::default()),
             deadline: Mutex::new(None),
         }
+    }
+
+    /// Attach session replacement pairs so preservation is checked per block
+    /// alongside protected literals.
+    #[must_use]
+    pub fn with_replacements(mut self, replacements: Arc<Replacements>) -> Self {
+        self.replacements = replacements;
+        self
     }
 
     /// Return the lightweight cancellation gate without retaining the proofreading backend.
@@ -385,7 +396,16 @@ impl CorrectionWindow {
                     Ok((raw.to_owned(), CorrectionStatus::Incomplete))
                 } else {
                     let (validated_text, validated_status) = if status == CorrectionStatus::Ok {
-                        validate_completed_text(raw, &text)
+                        let (validated_text, validated_status) =
+                            validate_completed_text(raw, &text);
+                        if validated_status == CorrectionStatus::Ok
+                            && validated_text != raw
+                            && !self.replacements.preserved(raw, &validated_text)
+                        {
+                            (raw.to_owned(), CorrectionStatus::ProtectedValue)
+                        } else {
+                            (validated_text, validated_status)
+                        }
                     } else {
                         (raw.to_owned(), status)
                     };

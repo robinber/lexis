@@ -43,7 +43,9 @@ struct Launcher {
 
 fn sandbox() -> Result<impl std::ops::Deref<Target = Launcher>> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let root = std::env::temp_dir().canonicalize()?.join(format!(
+    // Keep the sandbox path short enough that `.local/lexis-ssh` stays within
+    // OpenSSH's 86-byte macOS sun_path limit (macOS temp_dir is ~56 bytes).
+    let root = PathBuf::from("/tmp").canonicalize()?.join(format!(
         "lexis launcher {}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -101,6 +103,8 @@ fn sandbox() -> Result<impl std::ops::Deref<Target = Launcher>> {
 const SSH: &str = r#"
 while test "$1" != -S; do shift; done
 socket=$2
+len=$(LC_ALL=C; printf '%s' "${#socket}")
+test "$len" -le 86 || exit 1
 case "$socket" in
     "$PWD/.local/lexis-ssh") ;;
     *) exit 1 ;;
@@ -529,5 +533,288 @@ async fn bloop_checks_the_reported_language_and_proofreader_before_launch() -> R
             }
         }
     }
+
+    // Reject unknown and extra arguments instead of silently launching unproofread.
+    for bad_args in [&["--proofreading"][..], &["--proofread", "extra"][..]] {
+        let mut command = Command::new(app.root.join(examples).join(plain));
+        command
+            .current_dir(&app.root)
+            .env_clear()
+            .env("PATH", &app.root)
+            .env(
+                "HEALTH",
+                r#"{"ready":true,"busy":false,"language":"fr","proofreader":true}"#,
+            )
+            .args(bad_args);
+        let output = finish(&mut command).await?;
+        assert_eq!(output.status.code(), Some(1), "{bad_args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{bad_args:?}");
+        assert!(!output.stderr.is_empty(), "{bad_args:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn help_and_version_flags_skip_host_and_tunnel_setup() -> Result<()> {
+    let app = sandbox()?;
+    for flag in ["-h", "--help", "-V", "--version"] {
+        let log = app.root.join("calls");
+        fs::write(&log, "")?;
+        let mut command = Command::new(app.root.join("scripts/lexis"));
+        command
+            .current_dir(&app.root)
+            .env_clear()
+            .env("PATH", std::env::join_paths([&app.root])?)
+            .arg(flag);
+        let output = finish(&mut command).await?;
+        assert!(output.status.success(), "{flag}: {output:?}");
+        if matches!(flag, "-h" | "--help") {
+            assert!(!output.stdout.is_empty(), "{flag}");
+        }
+        let calls = fs::read_to_string(&log)?;
+        assert!(
+            !calls.contains("ssh ") && !calls.contains("docker ") && !calls.contains("curl "),
+            "{flag}: {calls}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_file_accepts_no_trailing_newline_and_rejects_multiline() -> Result<()> {
+    let app = sandbox()?;
+    // Single line without trailing newline succeeds.
+    fs::write(app.state.join("service"), "lexis-test 18768")?;
+    fs::write(app.state.join("connected"), "gpuhost:18768/lexis-test\n")?;
+    app.run(
+        &["status"],
+        &[("NAME", "lexis-test"), ("BINDING", "127.0.0.1:18768")],
+        Success,
+    )
+    .await?;
+
+    // Multi-line service files (including trailing blank lines) are rejected.
+    for invalid in [
+        "lexis-test 18768\nother 1234",
+        "lexis-test 18768\nother 1234\n",
+        "lexis-test 18768\n\n",
+        "",
+    ] {
+        fs::write(app.state.join("service"), invalid)?;
+        let calls = app
+            .run(
+                &["status"],
+                &[("NAME", "lexis-test"), ("BINDING", "127.0.0.1:18768")],
+                Refused,
+            )
+            .await?;
+        assert!(calls.is_empty(), "{invalid:?}: {calls}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_root_uses_short_socket_path_under_macos_sun_path_limit() -> Result<()> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp_base = PathBuf::from("/tmp").join(format!("lx-{}-{seq}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&tmp_base)?;
+    let _tmp_guard = DropGuard::new(tmp_base.clone(), |dir| {
+        let _ = fs::remove_dir_all(dir);
+    });
+
+    // Build a root whose `.local/lexis-ssh` path is exactly 88 bytes (above OpenSSH's 86-byte
+    // macOS limit but below the old 100-byte threshold).
+    let suffix = "/.local/lexis-ssh";
+    let pad_len = 88_usize.saturating_sub(tmp_base.as_os_str().len() + 1 + suffix.len());
+    let root = tmp_base.join("a".repeat(pad_len));
+    let expected_raw_sock = format!("{}{suffix}", root.display());
+    assert_eq!(expected_raw_sock.len(), 88);
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let state = root.join(".local");
+    fs::create_dir(&state)?;
+    fs::create_dir(root.join("scripts"))?;
+    support::copy_executable(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/lexis"),
+        &root.join("scripts/lexis"),
+    )?;
+    fs::create_dir_all(root.join("target/release"))?;
+    symlink(env!("CARGO_BIN_EXE_lexis-health"), root.join(CHECKER))?;
+
+    for path in [
+        "/bin/bash",
+        "/bin/cat",
+        "/bin/chmod",
+        "/bin/mkdir",
+        "/bin/rm",
+        "/usr/bin/dirname",
+        "/usr/bin/id",
+        "/usr/bin/touch",
+        "/usr/bin/shasum",
+        "/usr/bin/cksum",
+    ] {
+        if Path::new(path).exists() {
+            symlink(
+                path,
+                root.join(Path::new(path).file_name().context("name")?),
+            )?;
+        }
+    }
+
+    let sock_record = root.join("sock_path");
+    let ssh_mock = format!(
+        "#!/bin/bash\nset -eu\nwhile test \"$1\" != -S; do shift; done\nsocket=$2\nlen=$(LC_ALL=C; printf '%s' \"${{#socket}}\")\ntest \"$len\" -le 86 || exit 1\nprintf '%s' \"$socket\" > \"{}\"\ncase \" $* \" in\n  *\" -O check \"*) test -f \"$socket\" ;;\n  *\" -O exit \"*) rm -f \"$socket\" ;;\n  *\" -fNM \"*) touch \"$socket\" ;;\n  *) while test \"$1\" != gpuhost; do shift; done; shift; exec bash -c \"$*\" ;;\nesac\n",
+        sock_record.display()
+    );
+    support::write_executable(&root.join("ssh"), &ssh_mock)?;
+    support::write_executable(
+        &root.join("docker"),
+        &format!("#!/bin/bash\necho \"{ID} running 127.0.0.1:8765\"\n"),
+    )?;
+    support::write_executable(
+        &root.join("curl"),
+        &format!("#!/bin/bash\necho '{READY}'\n"),
+    )?;
+
+    // Case 1: 88-byte `.local/lexis-ssh` falls back to short TMPDIR socket <= 86 bytes.
+    let mut command = Command::new(root.join("scripts/lexis"));
+    command
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::join_paths([&root])?)
+        .env("TMPDIR", &tmp_base)
+        .env("LEXIS_HOST", "gpuhost")
+        .arg("start");
+    let output = finish(&mut command).await?;
+    assert!(output.status.success(), "{output:?}");
+
+    let sock_path = fs::read_to_string(&sock_record)?;
+    assert!(
+        sock_path.len() <= 86,
+        "socket path exceeds macOS OpenSSH 86-byte limit ({} bytes): {sock_path}",
+        sock_path.len()
+    );
+    assert!(!sock_path.starts_with(root.to_str().context("utf8 root")?));
+    let sock_parent = Path::new(&sock_path).parent().context("socket parent")?;
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(sock_parent)?.permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "socket directory must be mode 0700: {sock_parent:?}"
+    );
+
+    // Case 2: Long TMPDIR also falls back to `/tmp/lexis-<uid>` with socket <= 86 bytes.
+    let long_tmp = tmp_base.join("t".repeat(80));
+    fs::DirBuilder::new().mode(0o700).create(&long_tmp)?;
+    fs::remove_file(&sock_record)?;
+    let mut long_tmp_cmd = Command::new(root.join("scripts/lexis"));
+    long_tmp_cmd
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::join_paths([&root])?)
+        .env("TMPDIR", &long_tmp)
+        .env("LEXIS_HOST", "gpuhost")
+        .arg("start");
+    let long_tmp_output = finish(&mut long_tmp_cmd).await?;
+    assert!(long_tmp_output.status.success(), "{long_tmp_output:?}");
+
+    let fallback_sock = fs::read_to_string(&sock_record)?;
+    assert!(
+        fallback_sock.len() <= 86,
+        "fallback socket path exceeds 86 bytes ({} bytes): {fallback_sock}",
+        fallback_sock.len()
+    );
+    assert!(
+        fallback_sock.starts_with("/tmp/lexis-"),
+        "expected /tmp/lexis-<uid> fallback, got: {fallback_sock}"
+    );
+    let fallback_parent = Path::new(&fallback_sock)
+        .parent()
+        .context("fallback parent")?;
+    let fallback_mode = fs::metadata(fallback_parent)?.permissions().mode() & 0o777;
+    assert_eq!(
+        fallback_mode, 0o700,
+        "fallback socket directory must be mode 0700: {fallback_parent:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sigterm_during_cold_start_wait_closes_new_tunnel() -> Result<()> {
+    let app = sandbox()?;
+    fs::remove_file(&app.socket)?;
+    app.fake("curl", "exit 7")?;
+    app.fake("sleep", "touch sleeping; exec /bin/sleep 30")?;
+    let log = app.root.join("calls");
+    fs::write(&log, "")?;
+
+    let mut command = Command::new(app.root.join("scripts/lexis"));
+    command
+        .current_dir(&app.root)
+        .env_clear()
+        .env("PATH", std::env::join_paths([&app.root])?)
+        .envs([
+            ("LEXIS_HOST", "gpuhost"),
+            ("ID", ID),
+            ("NAME", CONTAINER),
+            ("PHASE", "running"),
+            ("FORWARD_STATUS", "0"),
+            ("START_STATUS", "0"),
+            ("AFTER_WAIT_ID", ID),
+            ("BINDING", "127.0.0.1:8765"),
+            ("PUBLISHED", "127.0.0.1:8765"),
+            ("HEALTH", READY),
+            ("CURL_STATUS", "7"),
+        ])
+        .arg("start")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = support::spawn(&mut command)?;
+    let pid = child.id().context("no pid")?;
+
+    let sleeping = app.root.join("sleeping");
+    timeout(Duration::from_secs(5), async {
+        while !sleeping.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("launcher never entered cold-start sleep")?;
+
+    let kill_status =
+        support::status(Command::new("/bin/kill").arg("-TERM").arg(pid.to_string())).await?;
+    assert!(kill_status.success());
+
+    let output = timeout(Duration::from_secs(5), child.wait_with_output()).await??;
+    assert_eq!(output.status.code(), Some(143), "{output:?}");
+    let calls = fs::read_to_string(&log)?;
+    assert_eq!(calls.matches("-O exit").count(), 1, "{calls}");
+    assert!(!app.socket.exists(), "new tunnel socket was left behind");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_start_rechecks_container_state_and_fails_fast_when_exited() -> Result<()> {
+    let app = sandbox()?;
+    fs::remove_file(&app.socket)?;
+    app.fake("curl", "exit 7")?;
+    app.fake(
+        "sleep",
+        r#"count=0; if test -f sleep_count; then count=$(cat sleep_count); fi; count=$((count + 1)); echo "$count" > sleep_count; if test "$count" -ge 10; then touch waited; fi"#,
+    )?;
+    let calls = app
+        .run(
+            &["start"],
+            &[
+                ("PUBLISHED", "127.0.0.1:8765"),
+                ("AFTER_WAIT_ID", &"b".repeat(64)),
+            ],
+            RolledBack,
+        )
+        .await?;
+    assert_eq!(calls.matches("sleep 2").count(), 10, "{calls}");
+    assert!(!app.socket.exists());
     Ok(())
 }

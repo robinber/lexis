@@ -3,7 +3,7 @@
 #[path = "../../tests/support/golden.rs"]
 mod golden;
 
-use super::{Open, event_json};
+use super::{Open, event_wire};
 use crate::{
     config::Config,
     diagnostics::Tracer,
@@ -86,12 +86,12 @@ fn full_sessions_include_previews_checked_commits_and_review() -> Result<()> {
         let open = Open::parse(&request.to_string()).map_err(anyhow::Error::msg)?;
         let groups: &[usize] = if empty { &[] } else { &[3840, 7680] };
         let config = Config::default();
-        let mut events = Vec::new();
+        let mut wire_events = Vec::new();
         let mut ended_cancelled = false;
         let mut emit = |event| {
             // The transport reports a cancelled end itself, so it has no wire form here.
             ended_cancelled |= matches!(event, SessionEvent::EndCancelled { .. });
-            events.extend(event_json(event));
+            wire_events.extend(event_wire(event));
         };
         let mut session = open_session(
             open.into_config(&config.preview),
@@ -116,6 +116,10 @@ fn full_sessions_include_previews_checked_commits_and_review() -> Result<()> {
             session.finish(None, &mut emit)?;
         }
         drop(session);
+        let events = wire_events
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         assert_eq!(ended_cancelled, cancel);
         assert_eq!(events.iter().any(|event| event["kind"] == "end"), !cancel);
         assert_eq!(

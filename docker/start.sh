@@ -74,6 +74,7 @@ fi
 exec docker run --detach --name "$container" \
     --gpus all --user "$user" -e USER=runner -e LOGNAME=runner \
     --cap-drop=ALL --security-opt=no-new-privileges \
-    --pull=never --read-only --tmpfs "/tmp:rw,nodev,nosuid,noexec,mode=1777" \
+    --pids-limit=256 \
+    --pull=never --read-only --tmpfs "/tmp:rw,nodev,nosuid,noexec,mode=1777,size=64m" \
     -e HOME=/tmp -e LEXIS_TRACE_UNTIL -p "127.0.0.1:$port:8765" \
     "${mounts[@]}" "$image" "${args[@]}"

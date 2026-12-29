@@ -807,6 +807,69 @@ fn hanging_startup_load_does_not_defeat_startup_timeout() -> Result<()> {
     Ok(())
 }
 
+async fn serve_with_wedged_shutdown_worker(release: std::sync::mpsc::Receiver<()>) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let mut entered_tx = Some(entered_tx);
+    let server = serve_with(
+        listener,
+        Timeouts::default(),
+        move |_, _| {
+            Ok((ready(), move |_job: Job| {
+                if let Some(tx) = entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                // Ignore cancellation until released after serve_with returns.
+                release.recv_timeout(GUARD)?;
+                Ok(())
+            }))
+        },
+        async { shutdown_rx.await.map_err(std::io::Error::other) },
+    );
+    let driver = async {
+        let mut socket = available(address).await?;
+        send(&mut socket, json!({"op":"open","id":ID})).await?;
+        entered_rx.await.context("worker never entered job")?;
+        drop(socket);
+        let _ = shutdown_tx.send(());
+        // Wait for HTTP shutdown to finish so serve_with is waiting on
+        // SHUTDOWN_ABORT_GRACE (5 s), then step virtual time past the grace.
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..8 {
+            advance(1).await;
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    time::timeout(GUARD + Duration::from_secs(15), async {
+        tokio::select! {
+            res = server => res,
+            res = driver => res,
+        }
+    })
+    .await?
+}
+
+#[test]
+fn wedged_worker_during_shutdown_does_not_hang_past_grace() -> Result<()> {
+    let (release_tx, release_rx) = sync_channel(1);
+    let err = runtime::run(serve_with_wedged_shutdown_worker(release_rx))
+        .err()
+        .context("wedged worker shutdown unexpectedly succeeded")?;
+    assert!(
+        format!("{err:#}").contains("shutdown grace"),
+        "unexpected error: {err:#}"
+    );
+    // Keep the worker blocked until the runtime has returned the error.
+    release_tx
+        .send(())
+        .context("runtime waited for the wedged worker")?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn primary_shutdown_error_is_not_masked_by_owner_teardown_error() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -939,7 +1002,7 @@ fn stop_signal_never_keeps_or_drops_proofread_backend() -> Result<()> {
 #[test]
 fn opened_reports_replacement_pairs_only_when_the_request_has_some() {
     let opened = |replacement_count| {
-        super::event_json(crate::progressive::SessionEvent::Opened {
+        super::event_wire(crate::progressive::SessionEvent::Opened {
             id: ID.to_owned(),
             dictionary_size: 0,
             profile_terms_added: 0,
@@ -949,6 +1012,18 @@ fn opened_reports_replacement_pairs_only_when_the_request_has_some() {
             correction_ready: false,
         })
     };
-    assert!(opened(0).is_some_and(|event| event.get("replacement_count").is_none()));
-    assert!(opened(2).is_some_and(|event| event["replacement_count"] == 2));
+    assert!(matches!(
+        opened(0),
+        Some(lexis_protocol::ServerEvent::Opened {
+            replacement_count: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        opened(2),
+        Some(lexis_protocol::ServerEvent::Opened {
+            replacement_count: Some(2),
+            ..
+        })
+    ));
 }

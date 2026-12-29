@@ -13,10 +13,25 @@ if [[ -z ${LEXIS_NATIVE_DIR:-} ]]; then
 fi
 cmake --build "$LEXIS_NATIVE_DIR" --target lexis_bias_test > /dev/null
 "$LEXIS_NATIVE_DIR/lexis_bias_test"
+bias_san_dir=$(mktemp -d)
+trap 'rm -rf -- "$bias_san_dir"' EXIT
+"${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -Iengine/csrc engine/csrc/context_biasing.cpp engine/csrc/context_biasing_test.cpp \
+    -o "$bias_san_dir/lexis_bias_test"
+"$bias_san_dir/lexis_bias_test"
 export CARGO_BUILD_WARNINGS=deny
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 cargo deny check
+shellcheck \
+    "scripts/lexis" \
+    "scripts/check-cpu" \
+    "scripts/test-docker-start" \
+    "docker/start.sh" \
+    "scripts/Dictate with Lexis.command" \
+    "examples/bloop/Bloop with Lexis.command" \
+    "examples/bloop/Bloop with Lexis Proofreading.command"
 ./scripts/test-docker-start

@@ -1,8 +1,10 @@
 //! Single-session Lexis dictation client. Only the validated transcript goes to
 //! stdout by default. JSON mode emits events with English status codes and local timings.
 
+mod mic;
 mod preview;
 mod session;
+mod terminal;
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -12,9 +14,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use clap::{ArgGroup, Parser};
 use lexis_protocol::{
-    DEFAULT_PORT, DICTATION_PATH, MAX_AUDIO_SAMPLES, MAX_DICTIONARY_TERMS, MAX_REPLACEMENTS,
-    MAX_TERM_BYTES, MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, SAMPLE_RATE, TranscriptionMode,
-    WritingProfile, is_valid_term,
+    DEFAULT_PORT, DICTATION_PATH, MAX_AUDIO_MINUTES, MAX_AUDIO_SAMPLES, MAX_DICTIONARY_TERMS,
+    MAX_REPLACEMENTS, MAX_TERM_BYTES, MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, SAMPLE_RATE,
+    TranscriptionMode, WritingProfile, is_valid_term,
 };
 use preview::PreviewDisplay;
 use serde_json::{Value, json};
@@ -22,6 +24,7 @@ use serde_json::{Value, json};
 const MAX_SAMPLES: u32 = MAX_AUDIO_SAMPLES as u32;
 /// Bound of the `open` request and of the dictionary file that feeds it.
 const MAX_OPEN: usize = MAX_TEXT_MESSAGE_BYTES;
+const MAX_OPEN_KIB: usize = MAX_OPEN / 1024;
 fn local_url() -> String {
     format!("ws://127.0.0.1:{DEFAULT_PORT}{DICTATION_PATH}")
 }
@@ -82,7 +85,7 @@ fn read_list(path: Option<&PathBuf>, kind: &str) -> Result<String> {
         .take(MAX_OPEN as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("could not read {kind} {path:?}"))?;
-    ensure!(bytes.len() <= MAX_OPEN, "{kind} exceeds 64 KiB");
+    ensure!(bytes.len() <= MAX_OPEN, "{kind} exceeds {MAX_OPEN_KIB} KiB");
     String::from_utf8(bytes).with_context(|| format!("could not read UTF-8 {kind} {path:?}"))
 }
 
@@ -97,7 +100,9 @@ fn entries<'a>(file: &'a str, flags: &'a [String]) -> impl Iterator<Item = &'a s
 impl Args {
     fn request(&self) -> Result<Value> {
         let file_terms = read_list(self.dictionary.as_ref(), "dictionary")?;
-        let terms: Vec<_> = entries(&file_terms, &self.term).collect();
+        let terms: Vec<String> = entries(&file_terms, &self.term)
+            .map(str::to_owned)
+            .collect();
         ensure!(
             terms.len() <= MAX_DICTIONARY_TERMS,
             "each dictation supports up to {MAX_DICTIONARY_TERMS} terms"
@@ -117,28 +122,39 @@ impl Args {
                     is_valid_term(heard) && is_valid_term(written),
                     "each replacement must be HEARD=WRITTEN with 1 to {MAX_TERM_BYTES} bytes per form and no control characters"
                 );
-                Ok(json!({"heard": heard, "written": written}))
+                Ok(json!({ "heard": heard, "written": written }))
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(
             pairs.len() <= MAX_REPLACEMENTS,
             "each dictation supports up to {MAX_REPLACEMENTS} replacements"
         );
+        let profile: WritingProfile = self
+            .profile
+            .parse()
+            .with_context(|| format!("invalid profile {:?}", self.profile))?;
+        let mode = match self.mode.as_str() {
+            "clean" => TranscriptionMode::Clean,
+            "verbatim" => TranscriptionMode::Verbatim,
+            other => anyhow::bail!("invalid mode {other:?}"),
+        };
         let mut request = json!({
-            "op": "open", "id": format!("cli-{}", std::process::id()),
-            "profile": self.profile, "mode": self.mode, "correction": self.correction,
+            "op": "open",
+            "id": format!("cli-{}", std::process::id()),
+            "profile": profile,
+            "mode": mode,
+            "correction": self.correction,
             "dictionary": terms,
         });
-        if let Some(interval) = self.preview_ms {
-            request["preview_ms"] = interval.into();
-        }
-        // Servers without replacement support reject the unknown field.
         if !pairs.is_empty() {
-            request["replacements"] = pairs.into();
+            request["replacements"] = json!(pairs);
+        }
+        if let Some(interval) = self.preview_ms {
+            request["preview_ms"] = json!(interval);
         }
         ensure!(
             request.to_string().len() <= MAX_OPEN,
-            "session request exceeds 64 KiB"
+            "session request exceeds {MAX_OPEN_KIB} KiB"
         );
         Ok(request)
     }
@@ -166,7 +182,7 @@ fn read_wav(path: &Path) -> Result<Vec<u8>> {
     );
     ensure!(
         (1..=MAX_SAMPLES).contains(&wav.duration()),
-        "WAV file is empty or longer than 30 minutes"
+        "WAV file is empty or longer than {MAX_AUDIO_MINUTES} minutes"
     );
     let mut pcm = Vec::with_capacity(wav_pcm_capacity(wav.duration(), file_len));
     for sample in wav.samples::<i16>() {
@@ -225,6 +241,24 @@ mod tests {
         ))
     }
 
+    struct TempFileGuard(PathBuf);
+
+    impl TempFileGuard {
+        fn new(label: &str) -> Self {
+            Self(unique_temp_path(label))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     fn wav_header_claiming(samples: u32) -> [u8; 44] {
         let data_bytes = samples * 2;
         let riff_size = data_bytes + 36;
@@ -236,8 +270,8 @@ mod tests {
         header[16..20].copy_from_slice(&16_u32.to_le_bytes());
         header[20..22].copy_from_slice(&1_u16.to_le_bytes()); // PCM
         header[22..24].copy_from_slice(&1_u16.to_le_bytes()); // mono
-        header[24..28].copy_from_slice(&16_000_u32.to_le_bytes()); // 16 kHz
-        header[28..32].copy_from_slice(&32_000_u32.to_le_bytes()); // byte rate
+        header[24..28].copy_from_slice(&(SAMPLE_RATE as u32).to_le_bytes());
+        header[28..32].copy_from_slice(&((SAMPLE_RATE * 2) as u32).to_le_bytes()); // byte rate
         header[32..34].copy_from_slice(&2_u16.to_le_bytes()); // block align
         header[34..36].copy_from_slice(&16_u16.to_le_bytes()); // 16 bits
         header[36..40].copy_from_slice(b"data");
@@ -255,26 +289,29 @@ mod tests {
 
     #[test]
     fn read_wav_rejects_truncated_44_byte_wav_claiming_max_samples() -> Result<()> {
-        let path = unique_temp_path("truncated-wav");
-        fs::write(&path, wav_header_claiming(MAX_SAMPLES))?;
-        let result = read_wav(&path);
-        fs::remove_file(&path)?;
+        let guard = TempFileGuard::new("truncated-wav");
+        fs::write(guard.path(), wav_header_claiming(MAX_SAMPLES))?;
+        let result = read_wav(guard.path());
         assert!(result.is_err(), "truncated WAV must fail to read samples");
         Ok(())
     }
 
     #[test]
     fn request_reports_size_limit_when_utf8_char_straddles_64_kib_boundary() -> Result<()> {
-        let path = unique_temp_path("utf8-split-dict");
+        let guard = TempFileGuard::new("utf8-split-dict");
         // Byte 65_536 is the leading byte of 'é' (0xC3) and byte 65_537 is 0xA9, so
         // reading 65_537 bytes splits the multi-byte character.
         let mut content = vec![b'\n'; MAX_OPEN];
         content.extend_from_slice("é".as_bytes());
         assert_eq!(content.len(), MAX_OPEN + 2);
-        fs::write(&path, &content)?;
-        let args = Args::parse_from(["lexis-cli", "--mic", "--dictionary", path.to_str().unwrap()]);
+        fs::write(guard.path(), &content)?;
+        let args = Args::parse_from([
+            "lexis-cli",
+            "--mic",
+            "--dictionary",
+            guard.path().to_str().unwrap(),
+        ]);
         let err = args.request().unwrap_err();
-        fs::remove_file(&path)?;
         assert!(
             err.to_string().contains("dictionary exceeds 64 KiB"),
             "{err:#}"
@@ -284,11 +321,15 @@ mod tests {
 
     #[test]
     fn request_rejects_invalid_utf8_within_64_kib_dictionary() -> Result<()> {
-        let path = unique_temp_path("invalid-utf8-dict");
-        fs::write(&path, [0xff_u8, 0xfe, b'\n'])?;
-        let args = Args::parse_from(["lexis-cli", "--mic", "--dictionary", path.to_str().unwrap()]);
+        let guard = TempFileGuard::new("invalid-utf8-dict");
+        fs::write(guard.path(), [0xff_u8, 0xfe, b'\n'])?;
+        let args = Args::parse_from([
+            "lexis-cli",
+            "--mic",
+            "--dictionary",
+            guard.path().to_str().unwrap(),
+        ]);
         let err = args.request().unwrap_err();
-        fs::remove_file(&path)?;
         assert!(
             err.to_string().contains("could not read UTF-8 dictionary"),
             "{err:#}"

@@ -91,8 +91,9 @@ unsafe extern "C" fn poll(data: *mut c_void) -> c_int {
         return CANCELLED;
     }
     // SAFETY: NativeControl::new supplies the aligned, initialized Run for
-    // this call. It remains borrowed through the last callback. No mutation
-    // through this pointer, pointer retention, or parallel calls are allowed.
+    // this call. It remains borrowed through the last callback. Run uses
+    // single-threaded Cell interior mutability (no &mut aliasing, no pointer
+    // retention, and no parallel calls are allowed).
     let run = unsafe { &*data.cast::<Run<'_>>() };
     // Run::check catches panics and defers dropping the payload until Rust
     // regains control. A callback panic requests immediate cancellation.
@@ -118,7 +119,7 @@ unsafe fn copy_output<T: Copy>(
     if data.is_null()
         || !data.is_aligned()
         || len > limit
-        || len.saturating_mul(size_of::<T>()) > isize::MAX as usize
+        || len.saturating_mul(size_of::<T>()) > isize::MAX.cast_unsigned()
     {
         return Err(EngineError::InvalidOutput);
     }

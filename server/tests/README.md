@@ -35,6 +35,10 @@ ignored by default and never run in the CPU gate.
 | `LEXIS_PROOFREADER` | Chat GGUF used for proofreading |
 | `LEXIS_REPLAY` | Prepared recordings and expected digests (`0.pcm`, `7.pcm`, `cohere.json`, `qwen.json`) |
 
+`cohere.json` holds SHA-256 digests of transcripts from the same models without
+an adapter. Clip 7 must be a short sentence that proofreading leaves unchanged.
+Record its digests again after changing the speech model or its biasing.
+
 ```bash
 cargo test --locked -p lexis-server --test gpu_dictation --test gpu_proofreader \
     --test gpu_websocket -- --ignored --test-threads=1

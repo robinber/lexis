@@ -6,12 +6,21 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cli="$root/target/release/lexis-cli"
 fail() { echo "$1" >&2; exit 1; }
 
-if [[ "${1:-}" == "--help" || $# == 0 ]]; then
-    echo "Usage: scripts/lexis start | status | stop | --mic [options] | --wav PATH [options]"
-    echo "LEXIS_HOST must name your SSH host, or save it in .local/host."
-    if [[ -x "$cli" ]]; then "$cli" --help; fi
-    exit 0
-fi
+case "${1:-}" in
+    ""|-h|--help)
+        echo "Usage: scripts/lexis start | status | stop | --mic [options] | --wav PATH [options]"
+        echo "LEXIS_HOST must name your SSH host, or save it in .local/host."
+        if [[ -x "$cli" ]]; then "$cli" --help; fi
+        exit 0
+        ;;
+    -V|--version)
+        if [[ -x "$cli" ]]; then
+            exec "$cli" "$1"
+        fi
+        echo "lexis launcher (build target/release/lexis-cli for CLI version)"
+        exit 0
+        ;;
+esac
 umask 077
 state="$root/.local"
 host="${LEXIS_HOST:-}"
@@ -24,7 +33,15 @@ case "$1" in
     start|status|stop) [[ $# == 1 ]] || fail "Unexpected arguments after $1." ;;
 esac
 if [[ -f "$state/service" ]]; then
-    read -r container port extra < "$state/service" || { echo "Invalid service file." >&2; exit 1; }
+    service_line=""
+    service_extra=""
+    {
+        IFS= read -r service_line || [[ -n "$service_line" ]] || fail "Invalid service file."
+        if IFS= read -r service_extra || [[ -n "$service_extra" ]]; then
+            fail "Invalid service file."
+        fi
+    } < "$state/service"
+    read -r container port extra <<<"$service_line" || true
     if [[ ! "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ || ! "$port" =~ ^[1-9][0-9]{0,4}$ || -n "$extra" ]] || ((port > 65535)); then
         echo "Expected a container name and a remote TCP port." >&2
         exit 1
@@ -40,12 +57,48 @@ if [[ ! -x "${check[0]}" ]]; then
 fi
 if [[ "$1" == stop ]]; then check+=(--stop); fi
 mkdir -p "$state"
+byte_len() {
+    local LC_ALL=C
+    printf '%s' "${#1}"
+}
 sock="$state/lexis-ssh"
+# Keep Unix socket paths within macOS OpenSSH's 86-byte limit:
+# macOS sun_path holds 103 non-NUL bytes and OpenSSH appends a 17-byte suffix.
+if (( $(byte_len "$sock") > 86 )); then
+    if command -v shasum >/dev/null 2>&1; then
+        sock_hash="$(printf '%s' "$root" | shasum -a 256)"
+        sock_hash="${sock_hash%% *}"
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sock_hash="$(printf '%s' "$root" | sha256sum)"
+        sock_hash="${sock_hash%% *}"
+    else
+        sock_hash="$(printf '%s' "$root" | cksum)"
+        sock_hash="${sock_hash// /-}"
+    fi
+    tmp_base="${TMPDIR:-/tmp}"
+    tmp_base="${tmp_base%/}"
+    uid="$(id -u)"
+    sock_dir="$tmp_base/lexis-$uid"
+    sock="$sock_dir/s-${sock_hash:0:16}"
+    if (( $(byte_len "$sock") > 86 )); then
+        sock_dir="/tmp/lexis-$uid"
+        sock="$sock_dir/s-${sock_hash:0:16}"
+    fi
+    [[ ! -L "$sock_dir" ]] || fail "Refusing symlinked socket directory: $sock_dir"
+    if [[ ! -d "$sock_dir" ]]; then mkdir -p "$sock_dir"; fi
+    [[ -O "$sock_dir" ]] || fail "Socket directory is not owned by the current user: $sock_dir"
+    chmod 700 "$sock_dir"
+fi
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=8 -o ControlPersist=no -S "$sock")
+sleep_pid=""
+cleanup_tunnel() {
+    if [[ -n "$sleep_pid" ]]; then kill "$sleep_pid" 2>/dev/null || true; fi
+    ssh "${ssh_opts[@]}" -O exit "$host" 2>/dev/null || true
+}
 # Reuse an existing socket, but only the explicit forward may create it.
 remote() { ssh "${ssh_opts[@]}" -n -o ControlMaster=no "$host" "$@"; }
 tunnel() { ssh "${ssh_opts[@]}" -O check "$host" 2>/dev/null; }
-health() { curl -q --noproxy '*' -sf --max-time 2 "http://127.0.0.1:$local_port/health"; }
+health() { curl -q --noproxy '*' -sf --max-time 2 --max-filesize 65536 "http://127.0.0.1:$local_port/health"; }
 
 # Stopped containers only have configured bindings. Check the effective
 # publication on running containers, including immediately after a cold start.
@@ -95,7 +148,9 @@ else
     if ! "$connected"; then
         ssh "${ssh_opts[@]}" -fNM -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
             -L "127.0.0.1:$local_port:127.0.0.1:$port" "$host"
-        trap 'ssh "${ssh_opts[@]}" -O exit "$host"' EXIT
+        trap cleanup_tunnel EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
     fi
     if [[ "$phase" != running ]]; then
         control start >&2
@@ -104,8 +159,14 @@ else
     if ! response="$(health)"; then
         echo "Loading Lexis on $host..." >&2
         for ((i=0; i<180; ++i)); do
-            sleep 2
+            sleep 2 &
+            sleep_pid=$!
+            wait "$sleep_pid"
+            sleep_pid=""
             if response="$(health)"; then break; fi
+            if (( (i + 1) % 10 == 0 )); then
+                verify_running
+            fi
         done
         ((i < 180)) || fail "Lexis is unavailable. Run docker logs $container on $host."
         verify_running
@@ -115,7 +176,7 @@ fi
 
 if ! "$connected"; then
     printf '%s\n' "$destination" > "$state/connected"
-    trap - EXIT
+    trap - EXIT INT TERM
 fi
 
 case "$1" in

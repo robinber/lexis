@@ -18,6 +18,27 @@ mod support;
 
 const CLI: &str = env!("CARGO_BIN_EXE_lexis-cli");
 
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn create(label: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("lexis-cli-{}-{label}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Case {
     Replay,
@@ -305,11 +326,8 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
 }
 
 async fn exercise(case: Case) -> Result<Output> {
-    let dir = std::env::temp_dir().join(format!("lexis-cli-{}-{case:?}", std::process::id()));
-    fs::create_dir(&dir)?;
-    let result = timeout(Duration::from_secs(8), exchange(case, &dir)).await;
-    fs::remove_dir_all(&dir)?;
-    result?
+    let dir = TempDirGuard::create(&format!("{case:?}"))?;
+    timeout(Duration::from_secs(8), exchange(case, dir.path())).await?
 }
 
 #[tokio::test]
@@ -585,12 +603,10 @@ async fn help_describes_dictation_and_replay_in_english() -> Result<()> {
 
 #[tokio::test]
 async fn invalid_input_fails_before_network_or_capture() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("lexis-bad-wav-{}", std::process::id()));
-    fs::create_dir(&path)?;
-    let input = path.join("speech");
+    let path = TempDirGuard::create("bad-wav")?;
+    let input = path.path().join("speech");
     wav(&input, 44_100)?;
     let invalid = support::output(Command::new(CLI).arg("--wav").arg(&input)).await?;
-    fs::remove_dir_all(path)?;
     assert_eq!(invalid.status.code(), Some(1));
     let stderr = String::from_utf8(invalid.stderr)?;
     assert!(stderr.contains("Lexis —"));
@@ -605,9 +621,7 @@ async fn invalid_input_fails_before_network_or_capture() -> Result<()> {
 async fn backpressured_json_stdout_pipe_stays_interruptible() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-    let dir = std::env::temp_dir().join(format!("lexis-cli-slow-stdout-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir(&dir)?;
+    let dir = TempDirGuard::create("slow-stdout")?;
 
     let outcome = timeout(Duration::from_secs(8), async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -619,7 +633,7 @@ async fn backpressured_json_stdout_pipe_stays_interruptible() -> Result<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        fake_mic(&dir, &mut command, 640)?;
+        fake_mic(dir.path(), &mut command, 640)?;
         let mut child = support::spawn(&mut command)?;
         let pid = child.id().context("no pid")?;
         let stdout = child.stdout.take().context("missing stdout")?;
@@ -689,7 +703,6 @@ async fn backpressured_json_stdout_pipe_stays_interruptible() -> Result<()> {
     })
     .await;
 
-    let _ = fs::remove_dir_all(&dir);
     let (status, elapsed, stderr) = outcome??;
     assert!(
         elapsed < Duration::from_secs(2),
@@ -705,9 +718,7 @@ async fn backpressured_json_stdout_pipe_stays_interruptible() -> Result<()> {
 async fn mic_json_broken_stdout_pipe_during_capture_exits_with_success() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-    let dir = std::env::temp_dir().join(format!("lexis-cli-mic-epipe-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir(&dir)?;
+    let dir = TempDirGuard::create("mic-epipe")?;
 
     let outcome = timeout(Duration::from_secs(8), async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -719,7 +730,7 @@ async fn mic_json_broken_stdout_pipe_during_capture_exits_with_success() -> Resu
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        fake_mic(&dir, &mut command, 640)?;
+        fake_mic(dir.path(), &mut command, 640)?;
         let mut child = support::spawn(&mut command)?;
         let stdout = child.stdout.take().context("missing stdout")?;
         let mut stderr_pipe = child.stderr.take().context("missing stderr")?;
@@ -774,7 +785,6 @@ async fn mic_json_broken_stdout_pipe_during_capture_exits_with_success() -> Resu
     })
     .await;
 
-    let _ = fs::remove_dir_all(&dir);
     let (status, stderr) = outcome??;
     assert_eq!(status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("Lexis —"), "{stderr}");
@@ -783,16 +793,13 @@ async fn mic_json_broken_stdout_pipe_during_capture_exits_with_success() -> Resu
 
 #[tokio::test]
 async fn oversized_utf8_split_dictionary_reports_size_limit() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("lexis-cli-dict-utf8-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir(&dir)?;
-    let dict = dir.join("terms.txt");
-    let mut content = vec![b'\n'; 64 * 1024];
+    let dir = TempDirGuard::create("dict-utf8")?;
+    let dict = dir.path().join("terms.txt");
+    let mut content = vec![b'\n'; lexis_protocol::MAX_TEXT_MESSAGE_BYTES];
     content.extend_from_slice("é".as_bytes());
     fs::write(&dict, &content)?;
     let output =
         support::output(Command::new(CLI).args(["--mic", "--dictionary"]).arg(&dict)).await?;
-    let _ = fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("dictionary exceeds 64 KiB"), "{stderr}");
@@ -802,12 +809,10 @@ async fn oversized_utf8_split_dictionary_reports_size_limit() -> Result<()> {
 
 #[tokio::test]
 async fn replacement_pairs_reach_the_server_and_must_be_acknowledged() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("lexis-cli-pairs-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir(&dir)?;
-    wav(&dir.join("speech"), 16_000)?;
+    let dir = TempDirGuard::create("pairs")?;
+    wav(&dir.path().join("speech"), 16_000)?;
     fs::write(
-        dir.join("pairs"),
+        dir.path().join("pairs"),
         "\u{feff} Zorka = Zorca \r\n\ntango delta=TangoDelta\n",
     )?;
 
@@ -815,7 +820,7 @@ async fn replacement_pairs_reach_the_server_and_must_be_acknowledged() -> Result
     let malformed = support::output(
         Command::new(CLI)
             .args(["--url", "ws://127.0.0.1:9/v1/dictation", "--wav"])
-            .arg(dir.join("speech"))
+            .arg(dir.path().join("speech"))
             .args(["--replacement", "Zorka"]),
     )
     .await?;
@@ -829,9 +834,9 @@ async fn replacement_pairs_reach_the_server_and_must_be_acknowledged() -> Result
         .arg("--url")
         .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
         .arg("--wav")
-        .arg(dir.join("speech"))
+        .arg(dir.path().join("speech"))
         .arg("--replacements")
-        .arg(dir.join("pairs"))
+        .arg(dir.path().join("pairs"))
         .args(["--replacement", "a=b=c"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -863,7 +868,6 @@ async fn replacement_pairs_reach_the_server_and_must_be_acknowledged() -> Result
         tokio::join!(server, child.wait_with_output())
     })
     .await?;
-    let _ = fs::remove_dir_all(&dir);
     served?;
     let output = output?;
     assert_eq!(output.status.code(), Some(1));
@@ -872,5 +876,196 @@ async fn replacement_pairs_reach_the_server_and_must_be_acknowledged() -> Result
         stderr.contains("session settings differ from the request"),
         "{stderr}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mic_with_missing_ffmpeg_fails_before_opening_websocket() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut command = Command::new(CLI);
+    command
+        .env("PATH", "")
+        .args(["--mic", "--json", "--url"])
+        .arg(format!("ws://{addr}/v1/dictation"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+    let output = timeout(Duration::from_secs(5), support::output(&mut command)).await??;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("FFmpeg"), "{stderr}");
+    assert!(
+        !accept_task.is_finished(),
+        "server should never receive a WebSocket connection when FFmpeg is missing"
+    );
+    accept_task.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_on_microphone_terminates_ffmpeg_child() -> Result<()> {
+    let dir = TempDirGuard::create("sigterm")?;
+    let pid_file = dir.path().join("ffmpeg.pid");
+
+    let outcome = timeout(Duration::from_secs(8), async {
+        support::write_executable(
+            &dir.path().join("ffmpeg"),
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\n/bin/dd if=/dev/zero bs=640 count=1 2>/dev/null\nexec /bin/sleep 30\n",
+                pid_file.display()
+            ),
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .env("PATH", dir.path())
+            .args(["--mic", "--device", "2"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = support::spawn(&mut command)?;
+        let cli_pid = child.id().context("no cli pid")?;
+
+        let server = async {
+            let mut ws = accept_async(listener.accept().await?.0).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            ws.send(Message::text(
+                json!({
+                    "kind": "opened",
+                    "id": open["id"],
+                    "mode": "clean",
+                    "correction": false,
+                    "dictionary_size": 0,
+                })
+                .to_string(),
+            ))
+            .await?;
+            // Wait for the first audio frame so fake ffmpeg is definitely running.
+            let first = ws.next().await.context("audio")??;
+            assert_eq!(first, Message::binary(vec![0; 640]));
+            let status =
+                support::status(Command::new("/bin/kill").arg("-TERM").arg(cli_pid.to_string()))
+                    .await?;
+            assert!(status.success());
+            let _ = ws.next().await;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let started = std::time::Instant::now();
+        let (server_res, output) = tokio::join!(server, child.wait_with_output());
+        let elapsed = started.elapsed();
+        server_res?;
+        Ok::<_, anyhow::Error>((elapsed, output?))
+    })
+    .await;
+
+    let ffmpeg_pid = fs::read_to_string(&pid_file)
+        .ok()
+        .map(|s| s.trim().to_owned());
+    let (elapsed, output) = outcome??;
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "CLI took {elapsed:?} to exit on SIGTERM"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("interrupted"), "{stderr}");
+
+    let ffmpeg_pid = ffmpeg_pid.context("fake ffmpeg never wrote its pid")?;
+    let alive = support::status(Command::new("/bin/kill").arg("-0").arg(&ffmpeg_pid)).await?;
+    assert!(
+        !alive.success(),
+        "fake ffmpeg pid {ffmpeg_pid} is still alive after SIGTERM"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigint_during_wav_replay_exits_promptly() -> Result<()> {
+    let dir = TempDirGuard::create("sigint-wav")?;
+    let wav_path = dir.path().join("long.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&wav_path, spec)?;
+    for _ in 0..(16_000 * 5) {
+        writer.write_sample(0x0123_i16)?;
+    }
+    writer.finalize()?;
+
+    let outcome = timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .arg("--wav")
+            .arg(&wav_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = support::spawn(&mut command)?;
+        let cli_pid = child.id().context("no cli pid")?;
+
+        let server = async {
+            let mut ws = accept_async(listener.accept().await?.0).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            ws.send(Message::text(
+                json!({
+                    "kind": "opened",
+                    "id": open["id"],
+                    "mode": "clean",
+                    "correction": false,
+                    "dictionary_size": 0,
+                })
+                .to_string(),
+            ))
+            .await?;
+            let first = ws.next().await.context("audio")??;
+            assert!(matches!(first, Message::Binary(_)));
+            let status = support::status(
+                Command::new("/bin/kill")
+                    .arg("-INT")
+                    .arg(cli_pid.to_string()),
+            )
+            .await?;
+            assert!(status.success());
+            let _ = ws.next().await;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let started = std::time::Instant::now();
+        let (server_res, output) = tokio::join!(server, child.wait_with_output());
+        let elapsed = started.elapsed();
+        server_res?;
+        Ok::<_, anyhow::Error>((elapsed, output?))
+    })
+    .await;
+
+    let (elapsed, output) = outcome??;
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "CLI took {elapsed:?} to exit on SIGINT during WAV replay"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("interrupted"), "{stderr}");
     Ok(())
 }

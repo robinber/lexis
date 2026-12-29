@@ -98,7 +98,7 @@ impl Default for Modes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preview {
-    /// Delay before the first preview of a segment, in milliseconds.
+    /// Delay before the first preview of a dictation, in milliseconds.
     pub first_ms: u32,
     /// Interval between later previews, in milliseconds.
     pub interval_ms: u32,
@@ -277,27 +277,61 @@ impl Default for Timeouts {
 }
 
 /// Every tunable value of the server.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Config {
     /// Where audio is cut into segments.
-    #[serde(deserialize_with = "object")]
     pub segmentation: Segmentation,
     /// What each transcription mode enables.
-    #[serde(deserialize_with = "object")]
     pub modes: Modes,
     /// Default preview cadence.
-    #[serde(deserialize_with = "object")]
     pub preview: Preview,
     /// Speech model requests.
-    #[serde(deserialize_with = "object")]
     pub speech: Speech,
     /// Proofreading model requests.
-    #[serde(deserialize_with = "object")]
     pub proofreading: Proofreading,
     /// Connection and startup limits.
-    #[serde(deserialize_with = "object")]
     pub timeouts: Timeouts,
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawConfig = object(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    #[serde(deserialize_with = "object")]
+    segmentation: Segmentation,
+    #[serde(deserialize_with = "object")]
+    modes: Modes,
+    #[serde(deserialize_with = "object")]
+    preview: Preview,
+    #[serde(deserialize_with = "object")]
+    speech: Speech,
+    #[serde(deserialize_with = "object")]
+    proofreading: Proofreading,
+    #[serde(deserialize_with = "object")]
+    timeouts: Timeouts,
+}
+
+impl TryFrom<RawConfig> for Config {
+    type Error = ConfigError;
+
+    fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
+        let config = Self {
+            segmentation: raw.segmentation,
+            modes: raw.modes,
+            preview: raw.preview,
+            speech: raw.speech,
+            proofreading: raw.proofreading,
+            timeouts: raw.timeouts,
+        };
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 /// A configuration file that cannot be used.
@@ -440,10 +474,9 @@ impl Config {
             column: error.column(),
         };
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        let config: Self = object(&mut deserializer).map_err(json)?;
+        let raw: RawConfig = object(&mut deserializer).map_err(json)?;
         deserializer.end().map_err(json)?;
-        config.validate()?;
-        Ok(config)
+        Self::try_from(raw)
     }
 
     /// Read, parse and validate a configuration file.
@@ -468,6 +501,9 @@ impl Config {
                 return invalid("segmentation");
             }
         }
+        if self.segmentation.quiet_tail_ms > self.segmentation.max_ms {
+            return invalid("segmentation");
+        }
         if self.preview.first_ms < MIN_PREVIEW_MS || self.preview.interval_ms < MIN_PREVIEW_MS {
             return invalid("preview");
         }
@@ -485,11 +521,17 @@ impl Config {
             return invalid("speech.bias");
         }
         let budget = &self.proofreading.budget;
-        if budget.chars_per_token == 0 || budget.min == 0 || budget.min > budget.max {
+        if budget.chars_per_token == 0
+            || budget.growth == 0
+            || budget.min == 0
+            || budget.min > budget.max
+            || budget.max > self.proofreading.context_tokens
+        {
             return invalid("proofreading.budget");
         }
         let proofreading = &self.proofreading;
         if proofreading.architecture.is_empty()
+            || proofreading.architecture.trim() != proofreading.architecture
             || proofreading.architecture.contains(char::is_control)
             || proofreading.context_tokens == 0
             || proofreading.request_ms == 0
@@ -596,6 +638,7 @@ mod tests {
             br#"{"modes": {"clean": [240, false, false, false]}}"#,
             br#"{"proofreading": {"budget": [3, 2, 32, 64, 1024]}}"#,
             br#"{"segmentation": {"min_ms": 9000}}"#,
+            br#"{"segmentation": {"quiet_tail_ms": 9001}}"#,
             br#"{"modes": {"clean": {"quiet_ms": 0, "profile_terms": true,
                 "reuse_drafts": true, "progressive": true}}}"#,
             br#"{"preview": {"first_ms": 19}}"#,
@@ -604,7 +647,11 @@ mod tests {
             br#"{"speech": {"bias": {"start_score": 20.5}}}"#,
             br#"{"speech": {"bias": [2, 0]}}"#,
             br#"{"proofreading": {"budget": {"min": 2000}}}"#,
+            br#"{"proofreading": {"budget": {"growth": 0}}}"#,
+            br#"{"proofreading": {"context_tokens": 512, "budget": {"max": 513}}}"#,
             br#"{"proofreading": {"architecture": ""}}"#,
+            br#"{"proofreading": {"architecture": " qwen35"}}"#,
+            br#"{"proofreading": {"architecture": "qwen35 "}}"#,
             br#"{"proofreading": {"release_ms": 45000}}"#,
             br#"{"timeouts": {"write_ms": 0}}"#,
         ] {
@@ -613,7 +660,16 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(invalid)
             );
+            assert!(
+                serde_json::from_slice::<Config>(invalid).is_err(),
+                "serde_json bypassed validation for {}",
+                String::from_utf8_lossy(invalid)
+            );
         }
+        assert!(matches!(
+            Config::parse(br#"{"proofreading": {"budget": {"growth": 0}}}"#),
+            Err(ConfigError::Invalid("proofreading.budget"))
+        ));
         let message = Config::parse(br#"{"secret-field": 1}"#)
             .map_or_else(|error| error.to_string(), |_| String::new());
         assert!(message.starts_with("invalid configuration at line 1"));

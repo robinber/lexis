@@ -31,6 +31,26 @@ fn terminal(ch: char) -> bool {
     )
 }
 
+fn is_complete_word(word: &str) -> bool {
+    let mut letters = 0usize;
+    let mut prev_letter = false;
+    let mut chars = word.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if is_letter(ch) {
+            letters += 1;
+            prev_letter = true;
+        } else if matches!(ch, '\'' | '\u{2019}' | '-')
+            && prev_letter
+            && chars.peek().copied().is_some_and(is_letter)
+        {
+            prev_letter = false;
+        } else {
+            return false;
+        }
+    }
+    letters >= 3
+}
+
 /// Whether `text` ends with a complete sentence.
 ///
 /// The segmenter also reports a boundary at the end of an unfinished buffer,
@@ -49,7 +69,12 @@ pub fn complete(pack: &LanguagePack, text: &str) -> bool {
         return false;
     }
     let trimmed = body.trim_end_matches(char::is_whitespace);
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .next_back()
+            .is_some_and(|ch| terminal(ch) || ch == '\u{2026}')
+    {
         return false;
     }
     // ATerm covers stops that may instead introduce a decimal or abbreviation.
@@ -59,8 +84,7 @@ pub fn complete(pack: &LanguagePack, text: &str) -> bool {
     let last_word = trimmed
         .rsplit_once(char::is_whitespace)
         .map_or(trimmed, |(_, word)| word);
-    last_word.chars().count() >= 3
-        && last_word.chars().all(is_letter)
+    is_complete_word(last_word)
         && !pack
             .abbreviations()
             .contains(casefold_cow(last_word).as_ref())
@@ -148,9 +172,12 @@ fn safe_pair(pack: &LanguagePack, left: &str, right: &str, committed: bool) -> b
     } else {
         right
     };
-    match first.split_whitespace().nth(1) {
-        Some(second) => second.chars().any(is_letter),
-        None => compact_context(pack, first) || (committed && complete(pack, first)),
+    let mut words = first.split_whitespace();
+    let _first_word = words.next();
+    if words.any(|word| word.chars().any(is_letter)) {
+        true
+    } else {
+        compact_context(pack, first) || (committed && complete(pack, first))
     }
 }
 
@@ -287,16 +314,42 @@ mod tests {
         assert!(complete(&pack, "Bonjour   ."));
         assert!(complete(&pack, "Un mot?"));
         assert!(complete(&pack, "Un mot !"));
+        assert!(complete(&pack, "C'est aujourd'hui."));
+        assert!(complete(&pack, "C'est l'école."));
+        assert!(complete(&pack, "C'est peut-être."));
+        assert!(complete(&pack, "Cet après-midi."));
         assert!(!complete(&pack, "."));
         assert!(!complete(&pack, "   ."));
         assert!(!complete(&pack, " ?"));
         assert!(!complete(&pack, "Bonjour.."));
+        assert!(!complete(&pack, "Bonjour ? !"));
         assert!(!complete(&pack, "Bonjour\u{2026}."));
+        assert!(!complete(&pack, "Un instant\u{2026} !"));
         assert!(!complete(&pack, "etc."));
         assert!(!complete(&pack, "ETC."));
         assert!(!complete(&pack, "Voir ETC  ."));
         assert!(!complete(&pack, "Env."));
         assert!(!complete(&pack, "ab."));
+        assert!(!complete(&pack, "a-b."));
+        assert!(!complete(&pack, "-abc."));
+        assert!(!complete(&pack, "abc-."));
+        assert!(!complete(&pack, "a--b."));
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_accepts_numeric_second_token_and_committed_spaced_punctuation() -> anyhow::Result<()>
+    {
+        let pack = crate::language::french();
+        assert!(boundary(
+            &pack,
+            "Premier point.",
+            "Dans 5 minutes je pars.",
+            false
+        ));
+        assert!(!boundary(&pack, "Première phrase.", "Merci !", false));
+        assert!(boundary(&pack, "Première phrase.", "Merci !", true));
+        assert!(!boundary(&pack, "Bonjour ? !", "Nous partons.", true));
         Ok(())
     }
 }

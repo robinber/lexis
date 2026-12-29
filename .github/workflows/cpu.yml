@@ -66,8 +66,36 @@ jobs:
           key: ${{ steps.tools.outputs.prefix }}${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'engine/CMakeLists.txt', 'engine/csrc/**', '.github/workflows/cpu.yml') }}
           restore-keys: ${{ steps.tools.outputs.prefix }}
 
+      - name: Ensure shellcheck is available
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+
       - name: Run CPU checks
         run: ./scripts/check-cpu
 
       - name: Report cache hits
         run: sccache --stop-server
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_BUILD_WARNINGS: deny
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+
+      - name: Run macOS CLI and protocol checks
+        run: |
+          cargo clippy --locked -p lexis-cli -p lexis-protocol --all-targets -- -D warnings
+          cargo test --locked -p lexis-cli
+          cargo test --locked -p lexis-protocol
