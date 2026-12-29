@@ -193,8 +193,8 @@ pub struct ChatOptions<'a> {
     pub speculative: bool,
 }
 
-/// Thread-affine chat model. Each request gets fresh attention and recurrent
-/// state and uses the model's embedded chat template.
+/// Thread-affine chat model using the model's embedded chat template. Requests
+/// share only the evaluated system message, never each other's input or answer.
 #[derive(Debug)]
 pub struct ChatModel {
     handle: crate::ffi::ChatHandle,
