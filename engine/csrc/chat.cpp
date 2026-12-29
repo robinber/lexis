@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -25,6 +26,8 @@ constexpr size_t min_context = 64;
 constexpr size_t max_context = 4096;
 constexpr size_t max_budget = 1024;
 constexpr size_t max_prompt_bytes = 64 * 1024;
+constexpr llama_state_seq_flags state_flags =
+    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
 
 size_t bounded_len(const char * text, size_t limit) {
     size_t len = 0;
@@ -83,17 +86,6 @@ common_chat_session render(const common_chat_templates * templates, const llama_
     return common_chat_session(templates, vocab, inputs);
 }
 
-// No prefix reuse between requests. Synchronize before clearing both the
-// attention KV cache and any recurrent state, including on early exits.
-struct RequestMemory {
-    llama_context * context;
-
-    ~RequestMemory() {
-        llama_synchronize(context);
-        llama_memory_clear(llama_get_memory(context), true);
-    }
-};
-
 bool stop_at_delimiter(common_chat_input & answer, const common_chat_session & session) {
     for (const auto & stop : session.additional_stops()) {
         if (stop.empty()) {
@@ -111,11 +103,23 @@ bool stop_at_delimiter(common_chat_input & answer, const common_chat_session & s
 } // namespace
 
 struct lexis_chat {
+    // Leave only the system message in the context when a request ends, also
+    // on early exits.
+    struct RequestMemory {
+        lexis_chat & chat;
+
+        ~RequestMemory() { chat.rewind(); }
+    };
+
     llama_model_ptr model;
     common_chat_templates_ptr templates;
     llama_context_ptr context;
     const size_t capacity;
     const bool speculative;
+    // The evaluated system message, and the recurrent state right after it.
+    // Its attention cells stay in the context.
+    llama_tokens prefix;
+    std::vector<uint8_t> prefix_state;
     std::string output;
 
     lexis_chat(const char * path, std::string_view expected, size_t context_size, bool use_drafts)
@@ -157,6 +161,31 @@ struct lexis_chat {
             llama_n_ubatch(context.get()) < cp.n_outputs_max) {
             lexis::fail(LEXIS_ERROR, "Chat context cannot support the requested batch");
         }
+    }
+
+    void save_prefix(llama_tokens tokens) {
+        auto * ctx = context.get();
+        prefix_state.resize(llama_state_seq_get_size_ext(ctx, 0, state_flags));
+        if (prefix_state.empty() ||
+            llama_state_seq_get_data_ext(ctx, prefix_state.data(), prefix_state.size(), 0, state_flags) !=
+                prefix_state.size()) {
+            lexis::fail(LEXIS_ERROR, "Cannot save the chat prefix");
+        }
+        prefix = std::move(tokens);
+    }
+
+    void rewind() {
+        auto * ctx = context.get();
+        auto * memory = llama_get_memory(ctx);
+        llama_synchronize(ctx);
+        if (!prefix.empty() &&
+            llama_state_seq_set_data_ext(ctx, prefix_state.data(), prefix_state.size(), 0, state_flags) ==
+                prefix_state.size() &&
+            llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(prefix.size()), -1)) {
+            return;
+        }
+        prefix.clear();
+        llama_memory_clear(memory, true);
     }
 
     std::string complete(const char * system, const char * user, size_t budget,
@@ -209,9 +238,9 @@ struct lexis_chat {
         result.prompt_tokens = history.size();
         history.reserve(capacity);
         // Declare AbortGuard before RequestMemory so ~RequestMemory synchronizes
-        // and clears memory while the abort callback is still installed.
+        // and rewinds memory while the abort callback is still installed.
         lexis::AbortGuard abort_guard(ctx, control);
-        RequestMemory memory{ctx};
+        RequestMemory memory{*this};
         common_batch batch(ctx);
         if (!batch.batch) {
             lexis::fail(LEXIS_ERROR, "Cannot initialize chat generation");
@@ -232,14 +261,20 @@ struct lexis_chat {
         };
         // Match the recurrent-model prefill boundaries in llama-server
         // (6790357d4, server-context.cpp, checkpoint_offsets). Changing the
-        // batch shape can change greedy tokens. Keep no checkpoints or KV
-        // between requests. The template supplies the user boundary.
+        // batch shape can change greedy tokens. The template supplies the
+        // user boundary. Only the system message before it is reused.
         const auto user_start = session.message_delimiters().split(history).last_user_message_pos();
+        const auto user_begin = history.begin() + std::max(user_start, 0);
+        const bool reused = !prefix.empty() && std::equal(prefix.begin(), prefix.end(), history.begin(), user_begin);
+        if (!reused) {
+            prefix.clear();
+            llama_memory_clear(llama_get_memory(ctx), true);
+        }
         constexpr size_t tail = 4;
         const size_t n_batch = llama_n_batch(ctx);
         const size_t ubatch = llama_n_ubatch(ctx);
         const size_t split_offset = tail + std::min<size_t>(n_batch, ubatch);
-        for (size_t i = 0; i < history.size(); ++i) {
+        for (size_t i = prefix.size(); i < history.size(); ++i) {
             const size_t remaining = history.size() - (i + 1);
             const bool last = remaining == 0;
             batch.add(history[i], static_cast<llama_pos>(i), 0, last);
@@ -248,6 +283,9 @@ struct lexis_chat {
                 static_cast<uint32_t>(batch.size()) == n_batch) {
                 evaluate();
                 batch.clear();
+            }
+            if (static_cast<llama_pos>(i + 1) == user_start) {
+                save_prefix({history.begin(), user_begin});
             }
         }
 
@@ -360,7 +398,7 @@ extern "C" int lexis_chat_reset(lexis_chat * engine, lexis_error * error) noexce
         if (!engine) {
             lexis::fail(LEXIS_INVALID, "Missing chat handle");
         }
-        // RequestMemory has already cleared the context before returning.
+        // RequestMemory has already rewound the context before returning.
         engine->output.clear();
     });
 }
