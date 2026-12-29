@@ -5,7 +5,8 @@
 // Copied from NeMo-Speech.cpp v0.4.0 (src/asr/decoders/context_biasing.*,
 // https://github.com/NVIDIA/NeMo-Speech.cpp) and modified for Lexis: phrases
 // can open with unscored tokens, the first scored token has its own score, a
-// finished phrase starts afresh, and TermBias applies the tree to an encoder-decoder model.
+// finished phrase starts afresh, and TermBias applies the tree to an encoder-decoder model
+// with a capped bonus per token.
 //
 // Ported from NeMo's context_biasing.ContextGraph + GPUBoostingTreeModel:
 // boost phrases are tokenized to subword ids and compiled into a token-level trie
@@ -114,6 +115,10 @@ class TermBias {
     std::vector<std::pair<int, uint32_t>> seen_scratch_;
     uint32_t seen_epoch_ = 0;
     float strength_ = 0.0f;
+    // Leaving a match refunds all it earned, so continuing it gains more with
+    // every token. A greedy decoder cannot revisit the opening of a term: past
+    // the second token, that gain would force the rest whatever was said.
+    float max_bonus_ = 0.0f;
     int node_ = ContextBiasingTree::kRoot;
 };
 

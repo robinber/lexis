@@ -67,6 +67,19 @@ void bonuses_follow_the_position_in_the_term() {
     expect(pick(bias, {0, 0, 1.0f, 0, 1.1f}) == 4, "an abandoned match earns nothing");
 }
 
+void a_long_match_does_not_force_the_rest_of_the_term() {
+    TermBias bias;
+    bias.build({{{1, 2, 3, 4, 5}}}, 2.0f, 0.5f, 1.0f);
+    // The second token earns 2 * (0.5 + 1 + ln 2), about 4.386. Later ones earn no more.
+    for (const int token : {1, 2, 3}) force(bias, token);
+    expect(pick(bias, {0, 0, 0, 0, 1.0f, 0, 5.3f}) == 4, "the fourth token within the cap");
+    expect(pick(bias, {0, 0, 0, 0, 0, 1.0f, 5.3f}) == 5, "the fifth token within the cap");
+    for (const int token : {1, 2, 3}) force(bias, token);
+    expect(pick(bias, {0, 0, 0, 0, 1.0f, 0, 5.5f}) == 6, "the fourth token beyond the cap");
+    for (const int token : {1, 2, 3, 4}) force(bias, token);
+    expect(pick(bias, {0, 0, 0, 0, 0, 1.0f, 5.5f}) == 6, "the fifth token beyond the cap");
+}
+
 void unscored_tokens_only_locate_a_term() {
     TermBias bias;
     bias.build({{{5, 1, 2}, 1}}, 2.0f, 1.0f, 1.0f);
@@ -216,6 +229,7 @@ void extreme_and_non_finite_parameters_are_rejected() {
 int main() {
     a_zero_strength_disables_every_bonus();
     bonuses_follow_the_position_in_the_term();
+    a_long_match_does_not_force_the_rest_of_the_term();
     unscored_tokens_only_locate_a_term();
     the_end_is_decided_on_unbiased_scores();
     an_unbiased_choice_still_locates_a_term();
