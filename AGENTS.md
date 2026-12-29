@@ -27,8 +27,8 @@ paths out of Git. Separate CPU tests from measured GPU timings.
 After each experiment on the GPU host and its checks, close its temporary SSH
 forwards. Remove only its temporary containers, unused image tags and
 reproducible scratch copies. Never prune globally. Preserve active models,
-user data, results and one known-good rollback image. Verify that the Mac
-still reaches the intended live worker.
+user data and results. Verify that the Mac still reaches the intended live
+worker, then delete the container and image of the release it replaced.
 
 Check Rust with `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`,
 `cargo test --locked --workspace` and `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`.

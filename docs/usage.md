@@ -235,7 +235,7 @@ Use these commands to manage this container.
 ```
 
 Omit `--correction` without a proofreader. Do not tag a trial image with the
-name of your rollback image.
+name of the image in service.
 
 ## Streaming behavior
 
