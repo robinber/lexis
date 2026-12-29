@@ -1410,7 +1410,7 @@ fn failed_crossing_skips_subsequent_speculative_prefix_job() -> Result<(), Sessi
 }
 
 #[test]
-fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
+fn session_trims_terms_keeps_replacements_out_of_them_and_counts_retries_without_tracer()
 -> Result<(), SessionError> {
     use crate::replacements::Replacement;
 
@@ -1429,7 +1429,7 @@ fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
             Ok((raw.to_owned(), CorrectionStatus::Ok))
         },
     ));
-    let mut cfg = SessionConfig::new("trimmed-hints");
+    let mut cfg = SessionConfig::new("trimmed-terms");
     cfg.mode = TranscriptionMode::Verbatim;
     cfg.correction = true;
     cfg.dictionary = vec!["  alpha  ".to_owned(), "Zorca".to_owned()];
@@ -1441,10 +1441,6 @@ fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
         Replacement {
             heard: "tango".to_owned(),
             written: "TangoDelta".to_owned(),
-        },
-        Replacement {
-            heard: "never heard".to_owned(),
-            written: "Unused".to_owned(),
         },
     ];
     let mut events = Vec::new();
@@ -1486,13 +1482,12 @@ fn session_trims_terms_hints_replacements_and_counts_retries_without_tracer()
             .as_slice(),
         &["alpha", "Zorca"]
     );
-    // `Zorca` is already a term, `TangoDelta` is written and `Unused` is not.
     assert_eq!(
         captured_proofread_terms
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_slice(),
-        &["alpha", "Zorca", "TangoDelta"]
+        &["alpha", "Zorca"]
     );
     let trace_events = sink.events().unwrap_or_default();
     let seg = trace_events

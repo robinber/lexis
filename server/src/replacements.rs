@@ -238,20 +238,6 @@ impl Replacements {
         self.rules.is_empty()
     }
 
-    /// Spelled written forms that `text` contains, in insertion order.
-    #[must_use]
-    pub fn written_in(&self, text: &str) -> Vec<&str> {
-        if self.rules.is_empty() {
-            return Vec::new();
-        }
-        let text = composed(text);
-        self.rules
-            .iter()
-            .map(|rule| rule.written.as_str())
-            .filter(|written| is_spelled(written) && occurrences(&text, written) > 0)
-            .collect()
-    }
-
     fn match_at(&self, text: &str, units: &[Unit], at: usize) -> Option<(usize, &str)> {
         let first = units.get(at)?;
         if !first.head {
@@ -535,7 +521,6 @@ mod tests {
         let set = Replacements::new(&many).expect("valid 512-rule set");
         assert_eq!(set.len(), MAX_REPLACEMENTS);
         assert_eq!(set.apply("mot0 mot255 mot511"), "W0 W255 W511");
-        assert_eq!(set.written_in("W511, then W0"), ["W0", "W511"]);
     }
 
     #[test]
@@ -555,21 +540,5 @@ mod tests {
             assert!(rules.preserved("a b", corrected), "{written}");
             assert!(!rules.preserved(raw, "a b"), "{written}");
         }
-    }
-
-    #[test]
-    fn only_spelled_forms_found_in_the_text_are_listed() {
-        let rules = rules(&[
-            ("comma", ","),
-            ("see plus plus", "C++"),
-            ("zorka", "Zorca"),
-            ("cafe", "caf\u{e9}"),
-        ]);
-        assert_eq!(
-            rules.written_in("Zorca, cafe\u{301}, C++"),
-            ["C++", "Zorca", "caf\u{e9}"]
-        );
-        assert!(rules.written_in("zorca, Zorcas, C+++").is_empty());
-        assert!(Replacements::default().written_in("Zorca").is_empty());
     }
 }

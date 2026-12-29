@@ -1,7 +1,6 @@
 //! Cooperative release deadline, cancellation gate, and proofreading backend contract.
 
 use std::{
-    borrow::Cow,
     error::Error,
     fmt,
     sync::{
@@ -16,7 +15,6 @@ use crate::{
     diagnostics::{Generation, Tracer},
     prompts::WritingProfile,
     replacements::Replacements,
-    text::casefold_cow,
 };
 
 use super::{CorrectionStatus, StopReason, validate_completed_text};
@@ -254,24 +252,12 @@ impl CorrectionWindow {
         }
     }
 
-    /// Attach session replacement pairs. Each block then names the written
-    /// forms it holds to the backend, which must preserve them.
+    /// Attach session replacement pairs so preservation is checked per block
+    /// alongside protected literals.
     #[must_use]
     pub fn with_replacements(mut self, replacements: Arc<Replacements>) -> Self {
         self.replacements = replacements;
         self
-    }
-
-    /// The session `terms` and the replacement forms written in `raw`.
-    fn dictionary<'a>(&self, raw: &str, terms: &'a [String]) -> Cow<'a, [String]> {
-        let mut dictionary = Cow::Borrowed(terms);
-        for written in self.replacements.written_in(raw) {
-            let key = casefold_cow(written);
-            if !dictionary.iter().any(|term| casefold_cow(term) == key) {
-                dictionary.to_mut().push(written.to_owned());
-            }
-        }
-        dictionary
     }
 
     /// Return the lightweight cancellation gate without retaining the proofreading backend.
@@ -403,8 +389,7 @@ impl CorrectionWindow {
             return Ok((raw.to_owned(), CorrectionStatus::Incomplete));
         }
 
-        let dictionary = self.dictionary(raw, terms);
-        match self.backend.apply(raw, &dictionary, profile, &ctx) {
+        match self.backend.apply(raw, terms, profile, &ctx) {
             Ok((text, status)) => {
                 if let Some(reason) = ctx.stop_reason() {
                     finish_trace(Outcome::Stopped(reason));
