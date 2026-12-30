@@ -1475,6 +1475,48 @@ fn replacements_rewrite_every_update_and_guard_the_proofread() -> Result<(), Ses
 }
 
 #[test]
+fn replacements_protect_a_written_form_overlapping_the_previous_word() -> Result<(), SessionError> {
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    for mode in [TranscriptionMode::Verbatim, TranscriptionMode::Clean] {
+        let backend = Arc::new(FnBackend(
+            |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                assert_eq!(raw, "Hugo go go");
+                Ok(("Hugo go".to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+        let mut cfg = SessionConfig::new("overlap");
+        cfg.mode = mode;
+        cfg.correction = true;
+        cfg.replacements.push(crate::replacements::Replacement {
+            heard: "double go".to_owned(),
+            written: "go go".to_owned(),
+        });
+        let mut session = open_session(
+            cfg,
+            &BTreeMap::new(),
+            |_, _, _| Ok(ConstDecoder(DecodedSegment::normal("Hugo double go"))),
+            Some(backend),
+            Arc::new(FakeClock::new(0)),
+            Arc::new(Tracer::disabled()),
+            |_| {},
+        )?;
+        session.push_packet(&loud, true, None, |_| {})?;
+        let mut result = None;
+        session.finish(None, |event| {
+            if let SessionEvent::Final { text, status, .. } = event {
+                result = Some((text, status));
+            }
+        })?;
+        assert_eq!(
+            result,
+            Some(("Hugo go go".to_owned(), CorrectionStatus::ProtectedValue)),
+            "{mode:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_crossing_skips_subsequent_speculative_prefix_job() -> Result<(), SessionError> {
     let backend = Arc::new(FnBackend(
         |raw: &str, _terms: &[String], _profile: WritingProfile, _ctx: &CorrectionContext<'_>| {
