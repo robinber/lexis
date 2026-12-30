@@ -10,7 +10,7 @@ Lexis is a research prototype. The speech engine supports Cohere Transcribe 2
 and proofreading has been run with Qwen3.5-4B. Both were validated on one
 DGX Spark with French speech. Model weights are not included.
 
-[Setup, tuning & protocol](docs/usage.md) · [Inference engine](engine/README.md) · [Tests](server/tests/README.md)
+[Setup, tuning & protocol](docs/usage.md) · [Dictionary biasing: what we measured](docs/dictionary-biasing.md) · [Inference engine](engine/README.md) · [Tests](server/tests/README.md)
 
 ## Architecture
 
