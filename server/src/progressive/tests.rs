@@ -1640,5 +1640,6 @@ fn session_trims_terms_keeps_replacements_out_of_them_and_counts_retries_without
         .find(|ev| ev["lexis_trace"] == "end")
         .expect("end event");
     assert_eq!(end["retries"], 1);
+    assert_eq!(end["cleanup_ms"], 0.0);
     Ok(())
 }

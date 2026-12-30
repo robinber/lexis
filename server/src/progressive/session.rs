@@ -543,7 +543,10 @@ impl<R: SegmentRecognizer> DictationSession<R> {
 
         // Join background workers BEFORE publishing Final/end so a panicked
         // superseded draft job cannot leak a spurious Final(Ok) event.
+        let cleanup_start = self.tracer.enabled().then(|| self.tracer.now_monotonic());
         let cleanup = self.cleanup_workers();
+        let cleanup_elapsed =
+            cleanup_start.map(|start| self.tracer.now_monotonic().saturating_sub(start));
         if let Err(err) = cleanup {
             self.state = SessionState::Errored;
             self.committed.clear();
@@ -560,14 +563,17 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             progressive: counters,
         });
 
-        self.tracer.log_end(&EndTrace {
-            review: self.review,
-            status: status.as_str(),
-            correction_ms,
-            retries: self.retries,
-            early_jobs,
-            progressive: counters,
-        });
+        self.tracer.log_end_with_cleanup(
+            &EndTrace {
+                review: self.review,
+                status: status.as_str(),
+                correction_ms,
+                retries: self.retries,
+                early_jobs,
+                progressive: counters,
+            },
+            cleanup_elapsed,
+        );
 
         emit(SessionEvent::End {
             id: self.id.clone(),

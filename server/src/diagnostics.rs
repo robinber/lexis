@@ -324,6 +324,14 @@ impl Tracer {
 
     /// Emit a `segment` trace line.
     pub fn log_segment(&self, seg: &SegmentTrace<'_>) {
+        self.log_segment_with_totals(seg, None);
+    }
+
+    fn log_segment_with_totals(
+        &self,
+        seg: &SegmentTrace<'_>,
+        recognition: Option<RecognitionTotals>,
+    ) {
         if !self.enabled() {
             return;
         }
@@ -340,6 +348,8 @@ impl Tracer {
             dictionary_hits: usize,
             new_hits: Option<usize>,
             broken_join: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            recognition: Option<RecognitionTotals>,
         }
         self.emit_record(&SegmentRecord {
             lexis_trace: "segment",
@@ -353,11 +363,16 @@ impl Tracer {
             dictionary_hits: seg.dictionary_hits,
             new_hits: seg.new_hits,
             broken_join: seg.broken_join,
+            recognition,
         });
     }
 
     /// Emit an `end` trace line.
     pub fn log_end(&self, end: &EndTrace<'_>) {
+        self.log_end_with_cleanup(end, None);
+    }
+
+    pub(crate) fn log_end_with_cleanup(&self, end: &EndTrace<'_>, cleanup: Option<Duration>) {
         if !self.enabled() {
             return;
         }
@@ -367,6 +382,8 @@ impl Tracer {
             review: bool,
             status: &'a str,
             correction_ms: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cleanup_ms: Option<f64>,
             retries: usize,
             early_jobs: usize,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,6 +400,7 @@ impl Tracer {
             review: end.review,
             status: end.status,
             correction_ms: round_tenths(end.correction_ms),
+            cleanup_ms: cleanup.map(|elapsed| round_tenths(elapsed.as_secs_f64() * 1000.0)),
             retries: end.retries,
             early_jobs: end.early_jobs,
             prefix_attempts: end.progressive.map(|counters| counters.prefix_attempts),
@@ -526,6 +544,17 @@ pub fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
     false
 }
 
+// One logical call can use the cache or include a dictionary retry.
+// Accumulate before preview filtering, round only when publishing the segment.
+#[derive(Default, Serialize)]
+struct RecognitionTotals {
+    calls: usize,
+    preview_calls: usize,
+    input_samples: u64,
+    elapsed_ms: f64,
+    verified_tokens: usize,
+}
+
 /// Segment recognizer decorator recording per-session timings and hit counts.
 pub struct Timings<R: SegmentRecognizer> {
     decoder: R,
@@ -533,6 +562,7 @@ pub struct Timings<R: SegmentRecognizer> {
     folded_terms: Vec<String>,
     started: Duration,
     first_preview: bool,
+    recognition: RecognitionTotals,
     decode_ms: f64,
     verified: usize,
     retries: usize,
@@ -553,6 +583,7 @@ impl<R: SegmentRecognizer> Timings<R> {
             folded_terms,
             started,
             first_preview: true,
+            recognition: RecognitionTotals::default(),
             decode_ms: 0.0,
             verified: 0,
             retries: 0,
@@ -597,10 +628,9 @@ impl<R: SegmentRecognizer> Timings<R> {
                 } else {
                     self.preview_hits = None;
                 }
-                self.decode_ms = 0.0;
-                self.verified = 0;
             }
             UpdateKind::Commit | UpdateKind::Review => {
+                let mut totals = std::mem::take(&mut self.recognition);
                 if event.status == SegmentStatus::RetriedEmpty {
                     self.retries += 1;
                 }
@@ -613,18 +643,22 @@ impl<R: SegmentRecognizer> Timings<R> {
                         .map(|prev| hits.difference(prev).count());
                     let broken_join =
                         self.previous_stop && text.chars().next().is_some_and(is_lowercase);
-                    self.tracer.log_segment(&SegmentTrace {
-                        start_ms: samples_to_ms(event.start),
-                        end_ms: samples_to_ms(event.end),
-                        reason: event.reason.map_or("", |r| r.as_str()),
-                        status: event.status.as_str(),
-                        decode_ms: self.decode_ms,
-                        verified_tokens: self.verified,
-                        characters: text.chars().count(),
-                        dictionary_hits: hits.len(),
-                        new_hits,
-                        broken_join,
-                    });
+                    totals.elapsed_ms = round_tenths(totals.elapsed_ms);
+                    self.tracer.log_segment_with_totals(
+                        &SegmentTrace {
+                            start_ms: samples_to_ms(event.start),
+                            end_ms: samples_to_ms(event.end),
+                            reason: event.reason.map_or("", |r| r.as_str()),
+                            status: event.status.as_str(),
+                            decode_ms: self.decode_ms,
+                            verified_tokens: self.verified,
+                            characters: text.chars().count(),
+                            dictionary_hits: hits.len(),
+                            new_hits,
+                            broken_join,
+                        },
+                        Some(totals),
+                    );
                 }
                 if !text.is_empty() {
                     self.previous_stop = text.ends_with('.') || text.ends_with('\u{2026}');
@@ -648,8 +682,19 @@ impl<R: SegmentRecognizer> SegmentRecognizer for Timings<R> {
             .saturating_sub(start)
             .as_secs_f64()
             * 1000.0;
-        self.decode_ms = round_tenths(elapsed_ms);
-        self.verified = result.verified_tokens;
+        self.recognition.calls += 1;
+        self.recognition.input_samples += (pcm.len() / size_of::<i16>()) as u64;
+        self.recognition.elapsed_ms += elapsed_ms;
+        self.recognition.verified_tokens = self
+            .recognition
+            .verified_tokens
+            .saturating_add(result.verified_tokens);
+        if final_decode {
+            self.decode_ms = round_tenths(elapsed_ms);
+            self.verified = result.verified_tokens;
+        } else {
+            self.recognition.preview_calls += 1;
+        }
         Ok(result)
     }
 }
@@ -850,6 +895,77 @@ mod tests {
     }
 
     #[test]
+    fn segment_totals_include_unpublished_previews_and_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Timed(Arc<FakeClock>);
+        impl SegmentRecognizer for Timed {
+            fn decode(
+                &mut self,
+                pcm: &[u8],
+                final_decode: bool,
+            ) -> Result<DecodedSegment, StreamError> {
+                self.0.advance_mono_ms(if final_decode { 3 } else { 7 });
+                let mut result = DecodedSegment::normal("private-sentinel");
+                result.valid = pcm.len() != 4;
+                result.verified_tokens = if final_decode { 1 } else { 2 };
+                Ok(result)
+            }
+        }
+        let clock = Arc::new(FakeClock::new(100, 0));
+        let sink = Arc::new(VecSink::new());
+        let tracer = Arc::new(Tracer::new(
+            TraceConfig::until(200),
+            clock.clone(),
+            sink.clone(),
+        ));
+        let mut timings = Timings::new(Timed(clock), &[], tracer);
+        let visible = timings.decode(&[1, 0], false)?;
+        timings.observe(&Update::preview(0, 1, visible.text));
+        // The streaming processor drops invalid previews without calling observe.
+        assert!(!timings.decode(&[1; 4], false)?.valid);
+        let committed = timings.decode(&[1; 6], true)?;
+        timings.observe(&Update::commit(
+            0,
+            3,
+            committed.text,
+            Some(BoundaryReason::Pause),
+            SegmentStatus::Normal,
+        ));
+        timings.observe(&Update::commit(
+            3,
+            5,
+            "",
+            Some(BoundaryReason::Release),
+            SegmentStatus::QuietTail,
+        ));
+        let events = sink.events()?;
+        let mut segments = events.iter().filter(|e| e["lexis_trace"] == "segment");
+        let first = segments.next().ok_or("missing first segment")?;
+        assert_eq!(first["decode_ms"], 3.0);
+        assert_eq!(first["verified_tokens"], 1);
+        assert_eq!(
+            first["recognition"],
+            json!({
+                "calls": 3, "preview_calls": 2, "input_samples": 6, "elapsed_ms": 17.0, "verified_tokens": 5
+            })
+        );
+        let quiet = segments.next().ok_or("missing quiet segment")?;
+        assert_eq!(
+            quiet["recognition"],
+            json!({
+                "calls": 0, "preview_calls": 0, "input_samples": 0, "elapsed_ms": 0.0, "verified_tokens": 0
+            })
+        );
+        assert!(
+            !sink
+                .lines()
+                .iter()
+                .any(|line| line.contains("private-sentinel"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn preview_metrics_do_not_leak_into_quiet_tail_commit() -> Result<(), serde_json::Error> {
         struct AdvancingRecognizer {
             clock: Arc<FakeClock>,
@@ -906,6 +1022,8 @@ mod tests {
         assert_eq!(seg["status"], "quiet_tail");
         assert_eq!(seg["decode_ms"], 0.0);
         assert_eq!(seg["verified_tokens"], 0);
+        assert_eq!(seg["recognition"]["elapsed_ms"], 17.0);
+        assert_eq!(seg["recognition"]["preview_calls"], 1);
         Ok(())
     }
 
@@ -974,6 +1092,7 @@ mod tests {
         assert_eq!(events[0]["broken_join"], true);
         assert_eq!(events[0]["decode_ms"], 0.0);
         assert_eq!(events[0]["verified_tokens"], 0);
+        assert_eq!(events[0]["recognition"]["calls"], 0);
         Ok(())
     }
 
