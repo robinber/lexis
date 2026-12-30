@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use lexis_protocol::MAX_SERVER_EVENT_BYTES;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -187,6 +188,12 @@ impl SegmentRecognizer for Decoder {
         if self.terms == "fault" {
             return Err(StreamError::Decode("private backend diagnostic".into()));
         }
+        if self.terms == "oversized" {
+            // JSON escaping alone consumes the entire budget before the envelope.
+            return Ok(DecodedSegment::normal(
+                "\\".repeat(MAX_SERVER_EVENT_BYTES / 2),
+            ));
+        }
         Ok(DecodedSegment::normal(format!(
             "{} {}",
             self.terms,
@@ -327,6 +334,49 @@ async fn malformed_frames_and_decoder_failure_leave_the_next_session_clean() -> 
             audio(&mut socket, 640).await?;
             send(&mut socket, json!({"op":"finish"})).await?;
             error(&mut socket, Some(ID), "Transcription failed").await?;
+            reuse(address).await
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn oversized_preview_cancels_the_session_and_releases_the_slot() -> Result<()> {
+    let (release, gate) = sync_channel(1);
+    exercise(
+        Duration::ZERO,
+        move || {
+            let mut gate = Some(gate);
+            Ok((ready(), move |job: Job| {
+                let Some(gate) = gate.take() else {
+                    return normal(job);
+                };
+                let stop = Arc::clone(&job.stop);
+                // Hold the sender to simulate cleanup still running after cancellation.
+                let events = job.events.clone();
+                normal(job)?;
+                ensure!(stop.is_cancelled(), "worker missed cancellation");
+                gate.recv_timeout(GUARD)?;
+                drop(events);
+                Ok(())
+            }))
+        },
+        async move |address| {
+            let mut socket = open(address, "oversized").await?;
+            audio(&mut socket, 7680).await?;
+            let reply = socket.next().await.context("expected an error")??;
+            assert!(
+                reply.len() <= MAX_SERVER_EVENT_BYTES,
+                "sent {} bytes",
+                reply.len()
+            );
+            let value: Value = serde_json::from_str(reply.to_text()?)?;
+            assert_eq!(
+                value,
+                json!({"kind":"error", "id":ID, "message":"server event too large"})
+            );
+            busy(address).await?;
+            release.try_send(())?;
             reuse(address).await
         },
     )

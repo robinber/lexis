@@ -1,4 +1,4 @@
-//! HTTP routing and WebSocket input validation.
+//! HTTP routing, WebSocket input validation and event encoding.
 
 use std::{
     borrow::Cow,
@@ -19,8 +19,8 @@ use axum::{
     serve::ListenerExt,
 };
 use lexis_protocol::{
-    DICTATION_PATH, HEALTH_PATH, MAX_AUDIO_MESSAGE_BYTES, MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS,
-    ServerEvent, is_valid_id,
+    DICTATION_PATH, HEALTH_PATH, MAX_AUDIO_MESSAGE_BYTES, MAX_SERVER_EVENT_BYTES,
+    MAX_TEXT_MESSAGE_BYTES, MIN_PREVIEW_MS, ServerEvent, is_valid_id,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -210,6 +210,37 @@ async fn dictation(
         })
 }
 
+// Bound the complete JSON payload as it is written, including escaped strings.
+struct EventBuffer(Vec<u8>);
+
+impl io::Write for EventBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_SERVER_EVENT_BYTES - self.0.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn encode_event(event: &ServerEvent) -> Result<Message, &'static str> {
+    const INVALID: &str = "could not serialize server event";
+    let mut buffer = EventBuffer(Vec::new());
+    serde_json::to_writer(&mut buffer, event).map_err(|error| {
+        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            "server event too large"
+        } else {
+            INVALID
+        }
+    })?;
+    let text = String::from_utf8(buffer.0).map_err(|_| INVALID)?;
+    Ok(Message::Text(text.into()))
+}
+
 pub(super) async fn reject(
     socket: &mut WebSocket,
     id: Option<&str>,
@@ -217,11 +248,11 @@ pub(super) async fn reject(
     limit: Duration,
 ) {
     let event = ServerEvent::error(id.map(str::to_owned), message);
-    let Ok(text) = serde_json::to_string(&event) else {
-        log_stderr(format_args!("could not serialize error event"));
+    let Ok(reply) = encode_event(&event) else {
+        log_stderr(format_args!("could not encode error event"));
         return;
     };
-    let send = socket.send(Message::Text(text.into()));
+    let send = socket.send(reply);
     // A disconnected client has no further error channel.
     if timeout(limit, send).await.is_err() {
         log_stderr(format_args!("client write timed out"));
@@ -380,6 +411,35 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_limit_counts_utf8_escaping_and_the_envelope() -> anyhow::Result<()> {
+        let raw = |text| ServerEvent::Raw {
+            id: "s\"1".into(),
+            text,
+            needs_review: false,
+        };
+        let mut text = String::from("é\"\\\n");
+        let base = serde_json::to_vec(&raw(text.clone()))?.len();
+        text.push_str(&"x".repeat(MAX_SERVER_EVENT_BYTES - base));
+        let event = raw(text.clone());
+        let message = encode_event(&event).expect("exactly at the limit");
+        assert_eq!(message.to_text()?.len(), MAX_SERVER_EVENT_BYTES);
+        assert_eq!(message.to_text()?, serde_json::to_string(&event)?);
+
+        text.push('x');
+        assert!(text.len() < MAX_SERVER_EVENT_BYTES);
+        let oversized = raw(text);
+        assert_eq!(
+            serde_json::to_vec(&oversized)?.len(),
+            MAX_SERVER_EVENT_BYTES + 1
+        );
+        assert_eq!(
+            encode_event(&oversized).unwrap_err(),
+            "server event too large"
+        );
+        Ok(())
+    }
 
     #[test]
     fn the_server_cadence_fills_intervals_the_client_leaves_out() -> Result<(), Cow<'static, str>> {

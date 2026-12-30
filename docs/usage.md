@@ -370,6 +370,11 @@ Only `op` and `id` are required. The server fills a missing profile, mode or
 preview interval with its defaults. The limits of this protocol are the
 constants of the [`lexis-protocol`](../protocol/src/lib.rs) crate.
 
+Each server event must fit within `MAX_SERVER_EVENT_BYTES` (1 MiB), including
+all fields and JSON escaping. If an event would exceed that limit, the server
+discards it, stops the session and sends an `error` if the connection still
+allows it. Discard any text already received for that session.
+
 ### Proofreading time budget and cancellation
 
 Once final speech recognition finishes and the server emits `raw`, the proofreading release budget starts (`proofreading.release_ms`, 15 seconds by default), so a slow final decode does not consume it. Both final and progressive proofreading share this deadline. If the proofreader runs out of time, Lexis discards all edits and returns the complete raw transcript with status `incomplete`. The `correction_ms` field counts only the wait after `raw`.
