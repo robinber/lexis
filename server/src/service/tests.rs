@@ -320,6 +320,15 @@ async fn malformed_frames_and_decoder_failure_leave_the_next_session_clean() -> 
             let mut bad = available(address).await?;
             send(&mut bad, json!({"op":"open","id":ID,"dictionary":[""]})).await?;
             error(&mut bad, None, "invalid dictionary").await?;
+            let mut bad = available(address).await?;
+            send(
+                &mut bad,
+                json!({"op":"open","id":ID,"preview_ms":0,"replacements":[
+                    {"heard":"Zorka","written":"Zorca"},{"heard":"zorka","written":"Other"}
+                ]}),
+            )
+            .await?;
+            error(&mut bad, None, "invalid replacements").await?;
             for size in [0, 3, 32_770] {
                 let mut socket = open(address, "bad").await?;
                 audio(&mut socket, size).await?;

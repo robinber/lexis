@@ -15,6 +15,7 @@ use crate::literals::preserves_literals;
 
 pub use lexis_protocol::CorrectionStatus;
 pub use proofreader::{ProofreadCounters, Proofreader};
+pub(crate) use session::PreparedSession;
 pub use session::{DictationSession, SessionConfig, SessionError, SessionEvent, SessionResources};
 pub(crate) use window::CancelGate;
 pub use window::{

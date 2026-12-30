@@ -189,8 +189,7 @@ pub(super) fn run_session<R: SegmentRecognizer>(
         stop.cancel();
         return Ok(());
     }
-    let request = open.into_config(&config.preview);
-    let id = request.id.clone();
+    let id = open.id.clone();
     let send = |value| {
         if !stop.is_cancelled() && events.try_send(value).is_err() {
             // A full queue is fatal for this dictation. The transport reports
@@ -203,8 +202,8 @@ pub(super) fn run_session<R: SegmentRecognizer>(
             send(value);
         }
     };
-    let result = DictationSession::open(
-        request,
+    let result = DictationSession::open_prepared(
+        open,
         SessionResources {
             pack,
             profiles,

@@ -3,18 +3,20 @@
 #[path = "../../tests/support/golden.rs"]
 mod golden;
 
-use super::{Open, event_wire};
+use super::event_wire;
 use crate::{
     config::Config,
     diagnostics::Tracer,
     progressive::{
-        CorrectionContext, CorrectionStatus, ProofreadBackend, ProofreadError, SessionEvent,
-        SystemClock, test_support::open_session,
+        CorrectionContext, CorrectionStatus, DictationSession, ProofreadBackend, ProofreadError,
+        SessionEvent, SessionResources, SystemClock,
     },
     prompts::WritingProfile,
+    protocol::Open,
     streaming::{DecodedSegment, SegmentRecognizer, SegmentStatus, StreamError},
 };
 use anyhow::{Result, ensure};
+use lexis_protocol::ServerEvent;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -69,6 +71,53 @@ impl ProofreadBackend for Echo {
 }
 
 #[test]
+fn admitted_replacements_are_shared_by_the_session_and_proofreader() -> Result<()> {
+    let request = json!({
+        "op":"open", "id":"a", "mode":"verbatim", "correction":true,
+        "replacements":[{"heard":"zorka", "written":"Zorca"}]
+    });
+    let open = Open::parse(&request.to_string()).map_err(anyhow::Error::msg)?;
+    let rules = Arc::downgrade(&open.replacements);
+    let mut events = Vec::new();
+    let mut emit = |event| events.extend(event_wire(event));
+    let mut session = DictationSession::open_prepared(
+        open,
+        SessionResources {
+            pack: None,
+            profiles: &BTreeMap::new(),
+            corrector: Some(Arc::new(Echo { ready: true })),
+            clock: Arc::new(SystemClock::new()),
+            tracer: Arc::new(Tracer::disabled()),
+            config: &Config::default(),
+        },
+        |_, _, _| {
+            Ok(Decoder {
+                label: "Zorka".into(),
+                review: false,
+            })
+        },
+        &mut emit,
+    )?;
+    // Both owners hold the same rules compiled during admission.
+    assert_eq!(rules.strong_count(), 2);
+    session.push_packet(&[1, 0], true, None, &mut emit)?;
+    session.finish(None, &mut emit)?;
+    drop(session);
+    assert!(rules.upgrade().is_none());
+    assert!(matches!(
+        events.as_slice(),
+        [
+            ServerEvent::Opened { replacement_count: Some(1), .. },
+            ServerEvent::Commit { text: committed, .. },
+            ServerEvent::Raw { text: raw, .. },
+            ServerEvent::Final { text, status: CorrectionStatus::ProtectedValue, .. },
+            ServerEvent::End { .. }
+        ] if committed == "Zorca 2 1" && raw == committed && text == committed
+    ));
+    Ok(())
+}
+
+#[test]
 fn full_sessions_include_previews_checked_commits_and_review() -> Result<()> {
     let mut actual = Vec::new();
     let profiles = BTreeMap::from([(WritingProfile::Codex, vec!["B".to_owned()])]);
@@ -93,18 +142,22 @@ fn full_sessions_include_previews_checked_commits_and_review() -> Result<()> {
             ended_cancelled |= matches!(event, SessionEvent::EndCancelled { .. });
             wire_events.extend(event_wire(event));
         };
-        let mut session = open_session(
-            open.into_config(&config.preview),
-            &profiles,
+        let mut session = DictationSession::open_prepared(
+            open,
+            SessionResources {
+                pack: Some(crate::language::french()),
+                profiles: &profiles,
+                corrector: Some(Arc::new(Echo { ready })),
+                clock: Arc::new(SystemClock::new()),
+                tracer: Arc::new(Tracer::disabled()),
+                config: &config,
+            },
             |mode, profile, terms| {
                 Ok(Decoder {
                     label: format!("{} {profile} {}", mode.as_str(), terms.join(",")),
                     review,
                 })
             },
-            Some(Arc::new(Echo { ready })),
-            Arc::new(SystemClock::new()),
-            Arc::new(Tracer::disabled()),
             &mut emit,
         )?;
         for &samples in groups {

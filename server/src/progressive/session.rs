@@ -61,6 +61,46 @@ impl SessionConfig {
             first_preview_ms: Some(preview.first_ms),
         }
     }
+
+    fn prepare(self) -> Result<PreparedSession, SessionError> {
+        if !is_valid_dictionary(&self.dictionary) {
+            return Err(SessionError::InvalidVocabulary);
+        }
+        let replacements =
+            Replacements::new(&self.replacements).map_err(SessionError::InvalidReplacements)?;
+        Ok(PreparedSession {
+            id: self.id,
+            profile: self.profile,
+            mode: self.mode,
+            correction: self.correction,
+            dictionary: self.dictionary,
+            replacements: Arc::new(replacements),
+            preview_ms: Some(self.preview_ms),
+            first_preview_ms: Some(self.first_preview_ms.unwrap_or(self.preview_ms)),
+        })
+    }
+}
+
+/// Session input after dictionary validation and replacement compilation.
+/// Only wire requests can leave intervals for the server to fill in.
+pub(crate) struct PreparedSession {
+    pub id: String,
+    pub profile: WritingProfile,
+    pub mode: TranscriptionMode,
+    pub correction: bool,
+    pub dictionary: Vec<String>,
+    pub replacements: Arc<Replacements>,
+    pub preview_ms: Option<u32>,
+    pub first_preview_ms: Option<u32>,
+}
+
+impl PreparedSession {
+    pub(crate) fn preview(&self, defaults: Preview) -> Preview {
+        Preview {
+            first_ms: self.first_preview_ms.unwrap_or(defaults.first_ms),
+            interval_ms: self.preview_ms.unwrap_or(defaults.interval_ms),
+        }
+    }
 }
 
 /// Events emitted by [`DictationSession`] on the WebSocket protocol.
@@ -300,6 +340,18 @@ impl<R: SegmentRecognizer> DictationSession<R> {
     pub fn open<F>(
         config: SessionConfig,
         resources: SessionResources<'_>,
+        make_decoder: F,
+        emit: impl FnMut(SessionEvent),
+    ) -> Result<Self, SessionError>
+    where
+        F: FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
+    {
+        Self::open_prepared(config.prepare()?, resources, make_decoder, emit)
+    }
+
+    pub(crate) fn open_prepared<F>(
+        config: PreparedSession,
+        resources: SessionResources<'_>,
         mut make_decoder: F,
         mut emit: impl FnMut(SessionEvent),
     ) -> Result<Self, SessionError>
@@ -318,18 +370,14 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         let join = pack
             .as_deref()
             .map_or(JoinPolicy::Space, LanguagePack::join);
-        if !is_valid_dictionary(&config.dictionary) {
-            return Err(SessionError::InvalidVocabulary);
-        }
+        let preview = config.preview(tuning.preview);
+        let replacements = config.replacements;
         let caller_terms: Vec<String> = config
             .dictionary
             .iter()
             .map(|term| term.trim().to_owned())
             .collect();
-        let replacements = Arc::new(
-            Replacements::new(&config.replacements).map_err(SessionError::InvalidReplacements)?,
-        );
-        if config.preview_ms == 0 || config.first_preview_ms == Some(0) {
+        if preview.interval_ms == 0 || preview.first_ms == 0 {
             return Err(SessionError::InvalidPreviewInterval);
         }
         if config.correction && corrector.is_none() {
@@ -362,8 +410,8 @@ impl<R: SegmentRecognizer> DictationSession<R> {
 
         let stream_cfg = StreamConfig {
             segmenter: tuning.segmenter(config.mode)?,
-            preview_ms: config.preview_ms,
-            first_preview_ms: Some(config.first_preview_ms.unwrap_or(config.preview_ms)),
+            preview_ms: preview.interval_ms,
+            first_preview_ms: Some(preview.first_ms),
             quiet_tail_ms: tuning.segmentation.quiet_tail_ms,
         };
         let stream = StreamProcessor::new(stream_cfg, recognizer)?;

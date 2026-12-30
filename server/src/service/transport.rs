@@ -21,6 +21,7 @@ use tokio::{
 use super::{Command, EVENT_CAPACITY, INPUT_CAPACITY, Job, StopSignal};
 use crate::{
     config::Timeouts,
+    progressive::PreparedSession,
     protocol::{Client, Input, Open, Stop, encode_event, reject},
 };
 
@@ -50,7 +51,10 @@ pub(super) async fn run(
     }
 }
 
-async fn read_open(socket: &mut WebSocket, limit: Duration) -> Result<Open, Cow<'static, str>> {
+async fn read_open(
+    socket: &mut WebSocket,
+    limit: Duration,
+) -> Result<PreparedSession, Cow<'static, str>> {
     let deadline = Instant::now() + limit;
     loop {
         tokio::select! {

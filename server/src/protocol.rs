@@ -31,9 +31,8 @@ use tokio::{
 };
 
 use crate::{
-    config::Preview,
     input::object,
-    progressive::SessionConfig,
+    progressive::PreparedSession,
     prompts::{TranscriptionMode, WritingProfile, is_valid_dictionary},
     replacements::{Replacement, Replacements},
 };
@@ -307,7 +306,7 @@ enum Operation {
 pub(super) struct Open {
     #[expect(dead_code, reason = "The tag is only checked while parsing")]
     op: Operation,
-    pub(super) id: String,
+    id: String,
     #[serde(default)]
     profile: WritingProfile,
     #[serde(default)]
@@ -330,25 +329,7 @@ struct Pair(#[serde(deserialize_with = "object")] Replacement);
 struct OpenObject(#[serde(deserialize_with = "object")] Open);
 
 impl Open {
-    /// Use the server's preview cadence for any interval the client left out.
-    pub(super) fn into_config(self, preview: &Preview) -> SessionConfig {
-        SessionConfig {
-            id: self.id,
-            profile: self.profile,
-            mode: self.mode,
-            correction: self.correction,
-            dictionary: self.dictionary,
-            replacements: self
-                .replacements
-                .into_iter()
-                .map(|Pair(pair)| pair)
-                .collect(),
-            preview_ms: self.preview_ms.map_or(preview.interval_ms, u32::from),
-            first_preview_ms: Some(self.first_preview_ms.map_or(preview.first_ms, u32::from)),
-        }
-    }
-
-    pub(super) fn parse(text: &str) -> Result<Self, Cow<'static, str>> {
+    pub(super) fn parse(text: &str) -> Result<PreparedSession, Cow<'static, str>> {
         let OpenObject(request) =
             serde_json::from_str(text).map_err(|_| Cow::Borrowed("invalid open request"))?;
         if !is_valid_id(&request.id) {
@@ -357,9 +338,8 @@ impl Open {
         if !is_valid_dictionary(&request.dictionary) {
             return Err(Cow::Borrowed("invalid dictionary"));
         }
-        if Replacements::new(request.replacements.iter().map(|Pair(pair)| pair)).is_err() {
-            return Err(Cow::Borrowed("invalid replacements"));
-        }
+        let replacements = Replacements::new(request.replacements.iter().map(|Pair(pair)| pair))
+            .map_err(|_| Cow::Borrowed("invalid replacements"))?;
         if [request.first_preview_ms, request.preview_ms]
             .into_iter()
             .flatten()
@@ -369,7 +349,16 @@ impl Open {
                 "preview intervals must be at least {MIN_PREVIEW_MS} ms"
             )));
         }
-        Ok(request)
+        Ok(PreparedSession {
+            id: request.id,
+            profile: request.profile,
+            mode: request.mode,
+            correction: request.correction,
+            dictionary: request.dictionary,
+            replacements: Arc::new(replacements),
+            preview_ms: request.preview_ms.map(u32::from),
+            first_preview_ms: request.first_preview_ms.map(u32::from),
+        })
     }
 }
 
@@ -411,6 +400,7 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{config::Preview, progressive::SessionConfig};
 
     #[test]
     fn event_limit_counts_utf8_escaping_and_the_envelope() -> anyhow::Result<()> {
@@ -444,20 +434,26 @@ mod tests {
     #[test]
     fn the_server_cadence_fills_intervals_the_client_leaves_out() -> Result<(), Cow<'static, str>> {
         let preview = Preview::default();
-        let wire = Open::parse(r#"{"op":"open","id":"a"}"#)?.into_config(&preview);
+        let wire = Open::parse(r#"{"op":"open","id":"a"}"#)?;
         let direct = SessionConfig::new("a");
-        assert_eq!(wire, direct);
-        assert_eq!(wire.first_preview_ms, Some(preview.first_ms));
-        assert_eq!(wire.preview_ms, preview.interval_ms);
+        assert_eq!(wire.id, direct.id);
+        assert_eq!(wire.profile, direct.profile);
+        assert_eq!(wire.mode, direct.mode);
+        assert_eq!(wire.correction, direct.correction);
+        assert_eq!(wire.dictionary, direct.dictionary);
+        assert!(wire.replacements.is_empty() && direct.replacements.is_empty());
+        assert_eq!(wire.preview(preview), preview);
+        assert_eq!(direct.first_preview_ms, Some(preview.first_ms));
+        assert_eq!(direct.preview_ms, preview.interval_ms);
 
         let custom = Preview {
             first_ms: 100,
             interval_ms: 200,
         };
         let partial = Open::parse(r#"{"op":"open","id":"a","preview_ms":60}"#)?;
-        let partial = partial.into_config(&custom);
-        assert_eq!(partial.first_preview_ms, Some(100));
-        assert_eq!(partial.preview_ms, 60);
+        let partial = partial.preview(custom);
+        assert_eq!(partial.first_ms, 100);
+        assert_eq!(partial.interval_ms, 60);
         Ok(())
     }
 
@@ -491,10 +487,8 @@ mod tests {
         assert!(Open::parse(r#"{"op":"open","id":"a","id":"b"}"#).is_err());
         let pairs =
             json!({"op":"open","id":"a","replacements":[{"heard":"Zorka","written":"Zorca"}]});
-        let config =
-            Open::parse(&pairs.to_string()).map(|open| open.into_config(&Preview::default()));
-        assert!(config.is_ok_and(|config| {
-            config.replacements.len() == 1 && config.replacements[0].written == "Zorca"
+        assert!(Open::parse(&pairs.to_string()).is_ok_and(|config| {
+            config.replacements.len() == 1 && config.replacements.apply("Zorka") == "Zorca"
         }));
         assert!(Open::parse(r#"{"op":"open","id":"a"} trailing"#).is_err());
     }
