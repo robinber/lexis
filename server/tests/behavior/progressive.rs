@@ -253,28 +253,15 @@ fn boundaries_lookahead_and_progressive() -> Result<()> {
 
     // Rejected crossing recovery with dependent prefix, and protected_value per-block fallback.
     {
-        let responses = Arc::new(Mutex::new(vec![
-            (
-                "Keep all 3 records.".to_owned(),
-                CorrectionStatus::ProtectedValue,
-            ),
-            ("Edited step.".to_owned(), CorrectionStatus::Ok),
-            ("Actual ending.".to_owned(), CorrectionStatus::Ok),
-        ]));
-        let resp_ref = Arc::clone(&responses);
         let backend = Arc::new(FnBackend(
-            move |_raw: &str,
-                  _terms: &[String],
-                  _profile: WritingProfile,
-                  _ctx: &CorrectionContext<'_>| {
-                let mut guard = match resp_ref.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if guard.is_empty() {
-                    return Err(ProofreadError::new("exhausted"));
-                }
-                Ok(guard.remove(0))
+            |raw: &str,
+             _terms: &[String],
+             _profile: WritingProfile,
+             _ctx: &CorrectionContext<'_>| match raw {
+                "Keep all 3 records." => Ok((raw.to_owned(), CorrectionStatus::ProtectedValue)),
+                "Next step." => Ok(("Edited step.".to_owned(), CorrectionStatus::Ok)),
+                "Actual ending." => Ok((raw.to_owned(), CorrectionStatus::Ok)),
+                _ => Err(ProofreadError::new("unexpected block")),
             },
         ));
         let mut reader = proofreader(backend)?;
@@ -460,7 +447,8 @@ fn boundaries_lookahead_and_progressive() -> Result<()> {
 #[test]
 fn proofreader_state_machine_scenarios() -> Result<()> {
     // Each scenario defines a sequence of updates (with optional sync-wait flag after an update),
-    // scripted backend responses, and the final `raw` string passed to `apply()`.
+    // backend responses by input block, and the final `raw` string passed to `apply()`.
+    // An anticipated correction that a scenario gives no response for must stay unused.
     let scenarios = json!([
         {
             "name": "prefix_reuse_on_two_stable_previews",
@@ -470,7 +458,7 @@ fn proofreader_state_machine_scenarios() -> Result<()> {
                 {"kind": "preview", "start": 0, "end": 960, "text": "Text here. Another wrong ending.", "wait": false},
                 {"kind": "commit", "start": 0, "end": 1280, "text": "Text here. Actual ending.", "reason": "release", "wait": false}
             ],
-            "responses": [["Edited text.", "ok"], ["Actual ending.", "ok"]],
+            "responses": [["Text here.", "Edited text.", "ok"], ["Actual ending.", "Actual ending.", "ok"]],
             "raw": "Text here. Actual ending."
         },
         {
@@ -484,7 +472,7 @@ fn proofreader_state_machine_scenarios() -> Result<()> {
                 {"kind": "preview", "start": 0, "end": 1920, "text": "Third choice. Next item.", "wait": false},
                 {"kind": "commit", "start": 0, "end": 2240, "text": "Text here, now longer. Confirmed ending.", "reason": "release", "wait": false}
             ],
-            "responses": [["Text here.", "ok"], ["Text here, now longer.", "ok"], ["Confirmed ending.", "ok"]],
+            "responses": [["Text here.", "Text here.", "ok"], ["Text here, now longer.", "Text here, now longer.", "ok"], ["Confirmed ending.", "Confirmed ending.", "ok"]],
             "raw": "Text here, now longer. Confirmed ending."
         },
         {
@@ -495,7 +483,7 @@ fn proofreader_state_machine_scenarios() -> Result<()> {
                 {"kind": "preview", "start": 320, "end": 960, "text": "This continues. More text", "wait": true},
                 {"kind": "commit", "start": 320, "end": 1280, "text": "this continues. Actual ending.", "reason": "release", "wait": false}
             ],
-            "responses": [["Obsolete.", "ok"], ["Obsolete prefix.", "ok"], ["First sentence. this continues. Actual ending.", "ok"]],
+            "responses": [["First sentence.", "Obsolete.", "ok"], ["This continues.", "Obsolete prefix.", "ok"], ["First sentence. this continues. Actual ending.", "First sentence. this continues. Actual ending.", "ok"]],
             "raw": "First sentence. this continues. Actual ending."
         },
         {
@@ -506,7 +494,7 @@ fn proofreader_state_machine_scenarios() -> Result<()> {
                 {"kind": "preview", "start": 320, "end": 960, "text": "Next step. Actual ending.", "wait": true},
                 {"kind": "commit", "start": 320, "end": 1280, "text": "Next step. Actual ending.", "reason": "release", "wait": false}
             ],
-            "responses": [["Keep all 3 records.", "protected_value"], ["Edited step.", "ok"], ["Actual ending.", "ok"]],
+            "responses": [["Keep all 3 records.", "Keep all 3 records.", "protected_value"], ["Next step.", "Edited step.", "ok"], ["Actual ending.", "Actual ending.", "ok"]],
             "raw": "Keep all 3 records. Next step. Actual ending."
         },
         {
@@ -526,42 +514,38 @@ fn proofreader_state_machine_scenarios() -> Result<()> {
         let name = sc["name"].as_str().context("name")?;
         let raw = sc["raw"].as_str().context("raw")?;
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
-        let responses: Vec<(String, CorrectionStatus)> = sc["responses"]
+        let responses: BTreeMap<String, (String, CorrectionStatus)> = sc["responses"]
             .as_array()
             .context("responses")?
             .iter()
             .map(|item| {
-                let text = item[0].as_str().unwrap_or("").to_owned();
-                let status = match item[1].as_str().unwrap_or("") {
+                let source = item[0].as_str().unwrap_or("").to_owned();
+                let text = item[1].as_str().unwrap_or("").to_owned();
+                let status = match item[2].as_str().unwrap_or("") {
                     "ok" => CorrectionStatus::Ok,
                     "protected_value" => CorrectionStatus::ProtectedValue,
                     "invalid" => CorrectionStatus::Invalid,
                     "incomplete" => CorrectionStatus::Incomplete,
                     _ => CorrectionStatus::Unavailable,
                 };
-                (text, status)
+                (source, (text, status))
             })
             .collect();
-        let resp_queue = Arc::new(Mutex::new(responses));
         let calls_ref = Arc::clone(&calls);
-        let resp_ref = Arc::clone(&resp_queue);
 
         let backend = Arc::new(FnBackend(
             move |text: &str,
                   _terms: &[String],
                   _profile: WritingProfile,
                   _ctx: &CorrectionContext<'_>| {
+                let response = responses
+                    .get(text)
+                    .cloned()
+                    .ok_or_else(|| ProofreadError::new("no response"))?;
                 if let Ok(mut g) = calls_ref.lock() {
                     g.push(text.to_owned());
                 }
-                let mut q = match resp_ref.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if q.is_empty() {
-                    return Err(ProofreadError::new("no response"));
-                }
-                Ok(q.remove(0))
+                Ok(response)
             },
         ));
 

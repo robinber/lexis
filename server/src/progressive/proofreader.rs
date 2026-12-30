@@ -50,7 +50,7 @@ struct WorkerJob {
     text: String,
     terms: Arc<[String]>,
     profile: WritingProfile,
-    discard: Arc<AtomicBool>,
+    discard: Option<Arc<AtomicBool>>,
     reply: mpsc::Sender<JobOutcome>,
 }
 
@@ -107,14 +107,12 @@ impl ActiveJob {
     }
 }
 
-/// One session, one background proofreading thread, and at most one outstanding
-/// model call.
+/// One session and one background proofreading thread, which makes one model
+/// call at a time.
 ///
-/// Dropping or calling
-/// [`Self::close`] invalidates any in-flight draft job and joins the worker
-/// thread before returning.
+/// Dropping or calling [`Self::close`] invalidates any in-flight draft job and
+/// joins the worker thread before returning.
 pub struct Proofreader {
-    window: Arc<CorrectionWindow>,
     terms: Arc<[String]>,
     profile: WritingProfile,
     parts: Vec<String>,
@@ -126,6 +124,9 @@ pub struct Proofreader {
     pending_has_literal: bool,
     crossing: Option<Crossing>,
     active: Option<ActiveJob>,
+    // Correction of the block that a release right now would leave pending.
+    // It counts as no early job and yields to every other one.
+    tail: Option<ActiveJob>,
     sent_early: usize,
     failure: Option<CorrectionStatus>,
     previous: Option<(usize, Option<String>, usize)>,
@@ -153,26 +154,21 @@ impl Proofreader {
         pack: Arc<LanguagePack>,
     ) -> Result<Self, SessionError> {
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
-        let worker_window = Arc::clone(&window);
         let worker = thread::Builder::new()
             .name("lexis-proofreader".to_owned())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    let outcome = match worker_window.apply_checked(
-                        Some(job.discard),
-                        &job.text,
-                        &job.terms,
-                        job.profile,
-                    ) {
-                        Ok(result) => JobOutcome::Done(result),
-                        Err(_) => JobOutcome::BackendError,
-                    };
+                    let outcome =
+                        match window.apply_checked(job.discard, &job.text, &job.terms, job.profile)
+                        {
+                            Ok(result) => JobOutcome::Done(result),
+                            Err(_) => JobOutcome::BackendError,
+                        };
                     let _ = job.reply.send(outcome);
                 }
             })
             .map_err(|err| SessionError::ThreadSpawn(err.to_string()))?;
         Ok(Self {
-            window,
             terms: Arc::from(terms),
             profile,
             parts: Vec::new(),
@@ -183,6 +179,7 @@ impl Proofreader {
             pending_has_literal: false,
             crossing: None,
             active: None,
+            tail: None,
             sent_early: 0,
             failure: None,
             previous: None,
@@ -204,6 +201,7 @@ impl Proofreader {
     /// thread panicked.
     pub fn close(&mut self) -> Result<(), SessionError> {
         self.invalidate();
+        self.discard_tail();
         self.job_tx.take();
         let joined_panicked = self
             .worker
@@ -316,7 +314,72 @@ impl Proofreader {
         }
     }
 
+    fn discard_tail(&mut self) {
+        if let Some(tail) = self.tail.take() {
+            tail.discard.store(true, Ordering::Release);
+        }
+    }
+
+    fn keep_tail(&mut self, source: &str) -> bool {
+        let keep = self.tail.as_ref().is_some_and(|tail| tail.source == source);
+        if !keep {
+            self.discard_tail();
+        }
+        keep
+    }
+
+    fn take_tail(&mut self, source: &str) -> Option<ActiveJob> {
+        self.keep_tail(source);
+        self.tail.take()
+    }
+
+    fn pending_source(&self) -> String {
+        self.pending.join(self.pack.join().separator())
+    }
+
+    fn expected_tail(&self, event: &Update) -> String {
+        let text = match (&self.speculation, segment::split(&self.pack, &event.text)) {
+            (Some((start, prefix)), Some(split))
+                if *start == event.start && split.prefix == prefix =>
+            {
+                split.rest
+            }
+            _ => event.text.as_str(),
+        };
+        let mut blocks: Vec<&str> = match &self.crossing {
+            Some(crossing) if crossing.start == event.start => Vec::new(),
+            _ => self.pending.iter().map(String::as_str).collect(),
+        };
+        if !text.is_empty() {
+            blocks.push(text);
+        }
+        blocks.join(self.pack.join().separator())
+    }
+
+    fn anticipate(&mut self, event: &Update) {
+        if self.failure.is_some() || self.worker_panicked {
+            return;
+        }
+        let source = self.expected_tail(event);
+        if !self.keep_tail(&source) && segment::complete(&self.pack, &source) {
+            self.tail = self.send(source, false, true);
+        }
+    }
+
     fn submit(&mut self, text: String, prefix: bool) -> bool {
+        let job = match self.take_tail(&text) {
+            Some(tail) => Some(ActiveJob { prefix, ..tail }),
+            None => self.send(text, prefix, true),
+        };
+        let sent = job.is_some();
+        if sent {
+            self.active = job;
+            self.sent_early += 1;
+        }
+        sent
+    }
+
+    fn send(&mut self, text: String, prefix: bool, early: bool) -> Option<ActiveJob> {
         let discard = Arc::new(AtomicBool::new(false));
         let (reply_tx, reply_rx) = mpsc::channel();
         let sent = self.job_tx.as_ref().is_some_and(|tx| {
@@ -324,7 +387,7 @@ impl Proofreader {
                 text: text.clone(),
                 terms: Arc::clone(&self.terms),
                 profile: self.profile,
-                discard: Arc::clone(&discard),
+                discard: early.then(|| Arc::clone(&discard)),
                 reply: reply_tx,
             })
             .is_ok()
@@ -332,18 +395,16 @@ impl Proofreader {
         if !sent {
             self.worker_panicked = true;
             self.failure = Some(CorrectionStatus::Unavailable);
-            return false;
+            return None;
         }
-        self.active = Some(ActiveJob {
+        Some(ActiveJob {
             source: text,
             separator: None,
             prefix,
             discard,
             rx: reply_rx,
             finished: None,
-        });
-        self.sent_early += 1;
-        true
+        })
     }
 
     fn push_pending(&mut self, text: &str) {
@@ -369,7 +430,7 @@ impl Proofreader {
                     .is_some_and(|last| segment::boundary(&self.pack, last, text, true))
             {
                 if let Some(result) = split.result {
-                    let source = self.pending.join(self.pack.join().separator());
+                    let source = self.pending_source();
                     self.accept(source, None, result);
                     if self.failure.is_some() {
                         self.invalidate();
@@ -400,8 +461,21 @@ impl Proofreader {
     }
 
     /// Observe one streaming update, scheduling early crossing or speculative
-    /// prefix proofreading when stability and boundary guards pass.
+    /// prefix proofreading when stability and boundary guards pass. A preview
+    /// that ends a sentence is also corrected in case it is the last one.
     pub fn observe(&mut self, event: &Update) {
+        self.schedule(event);
+        match event.kind {
+            UpdateKind::Preview => self.anticipate(event),
+            UpdateKind::Commit => {
+                let source = self.pending_source();
+                self.keep_tail(&source);
+            }
+            _ => {}
+        }
+    }
+
+    fn schedule(&mut self, event: &Update) {
         if event.kind == UpdateKind::Review {
             self.invalidate();
             self.failure = Some(CorrectionStatus::NeedsReview);
@@ -463,7 +537,7 @@ impl Proofreader {
         }
 
         if submit_pending {
-            let source = self.pending.join(self.pack.join().separator());
+            let source = self.pending_source();
             if self.submit(source, false) {
                 self.crossing = Some(Crossing {
                     start: event.start,
@@ -491,6 +565,9 @@ impl Proofreader {
             self.invalidate();
         }
         self.collect();
+        if self.failure.is_some() || self.pending.is_empty() {
+            self.discard_tail();
+        }
         if self.worker_panicked {
             return (
                 raw.to_owned(),
@@ -498,13 +575,20 @@ impl Proofreader {
             );
         }
         if self.failure.is_none() && !self.pending.is_empty() {
-            let source = self.pending.join(self.pack.join().separator());
-            match self
-                .window
-                .apply_checked(None, &source, &self.terms, self.profile)
-            {
-                Ok(result) => self.accept(source, None, result),
-                Err(_) => self.failure = Some(CorrectionStatus::Unavailable),
+            let source = self.pending_source();
+            // The worker also takes this job, so a panic in a discarded one is
+            // noticed before the backend runs again.
+            let job = self
+                .take_tail(&source)
+                .or_else(|| self.send(source.clone(), false, false));
+            let outcome = job.map_or(JobOutcome::WorkerDisconnected, ActiveJob::wait);
+            match outcome {
+                JobOutcome::Done(result) => self.accept(source, None, result),
+                JobOutcome::BackendError => self.failure = Some(CorrectionStatus::Unavailable),
+                JobOutcome::WorkerDisconnected => {
+                    self.worker_panicked = true;
+                    self.failure = Some(CorrectionStatus::Unavailable);
+                }
             }
         }
         if let Some(failure) = self.failure {
