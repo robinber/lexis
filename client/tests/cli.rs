@@ -74,6 +74,8 @@ enum Case {
     #[cfg(unix)]
     MicOddByteCtrlC,
     #[cfg(unix)]
+    MicEof,
+    #[cfg(unix)]
     MicDisconnect,
     #[cfg(unix)]
     SecondCtrlCFinish,
@@ -95,13 +97,23 @@ fn wav(path: &Path, rate: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn fake_mic(dir: &Path, command: &mut Command, bytes: usize) -> Result<()> {
-    // Captured bytes followed by a blocked capture. No real device is opened.
+fn install_ffmpeg(dir: &Path, capture: &str) -> Result<()> {
+    // The executable probe must succeed without touching the capture device.
     support::write_executable(
         &dir.join("ffmpeg"),
         &format!(
-            "#!/bin/sh\n/bin/dd if=/dev/zero bs={bytes} count=1 2>/dev/null\nexec /bin/sleep 15\n"
+            "#!/bin/sh\nif [ \"$1\" = -version ]; then : > \"$0.probed\"; exit 0; fi\necho $$ > \"$0.pid\"\n{capture}\n"
         ),
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fake_mic(dir: &Path, command: &mut Command, bytes: usize) -> Result<()> {
+    // Captured bytes followed by a blocked capture. No real device is opened.
+    install_ffmpeg(
+        dir,
+        &format!("/bin/dd if=/dev/zero bs={bytes} count=1 2>/dev/null\nexec /bin/sleep 15"),
     )?;
     command.env("PATH", dir).args(["--mic", "--device", "2"]);
     Ok(())
@@ -126,7 +138,12 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
             fake_mic(dir, &mut command, 640)?;
         }
         #[cfg(unix)]
-        Case::MicOddByteCtrlC => fake_mic(dir, &mut command, 641)?,
+        Case::MicOddByteCtrlC => fake_mic(dir, &mut command, 645)?,
+        #[cfg(unix)]
+        Case::MicEof => {
+            install_ffmpeg(dir, "exec /bin/dd if=/dev/zero bs=640 count=1 2>/dev/null")?;
+            command.env("PATH", dir).arg("--mic");
+        }
         _ => {
             wav(&dir.join("speech"), 16_000)?;
             command.arg("--wav").arg(dir.join("speech"));
@@ -217,6 +234,12 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
         }
         let first = ws.next().await.context("audio")??;
         #[cfg(unix)]
+        if case == Case::MicEof {
+            assert_eq!(first, Message::binary(vec![0; 640]));
+            assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            return Ok(());
+        }
+        #[cfg(unix)]
         if case == Case::MicDisconnect {
             ws.close(None).await?;
             return Ok(());
@@ -241,7 +264,15 @@ async fn exchange(case: Case, dir: &Path) -> Result<Output> {
                     support::status(Command::new("/bin/kill").arg("-INT").arg(pid.to_string()))
                         .await?;
                 assert!(status.success());
-                320
+                if case == Case::MicOddByteCtrlC {
+                    assert_eq!(
+                        ws.next().await.context("tail")??,
+                        Message::binary(vec![0; 4])
+                    );
+                    322
+                } else {
+                    320
+                }
             }
             _ => {
                 assert_eq!(first, Message::binary([0x34, 0x12].repeat(320)));
@@ -478,6 +509,16 @@ async fn ctrl_c_on_odd_byte_pipe_read_flushes_complete_samples() -> Result<()> {
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("Microphone active."));
     assert!(!stderr.contains("incomplete PCM16 sample"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unexpected_eof_after_a_microphone_frame_never_finishes() -> Result<()> {
+    let output = exercise(Case::MicEof).await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)?.contains("FFmpeg stopped recording unexpectedly"));
     Ok(())
 }
 
@@ -912,17 +953,69 @@ async fn mic_with_missing_ffmpeg_fails_before_opening_websocket() -> Result<()> 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn capture_requires_a_valid_opened_event() -> Result<()> {
+    for reason in ["worker busy", "session settings differ", "interrupted"] {
+        let dir = TempDirGuard::create(&format!("mic-admission-{reason}"))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        fake_mic(dir.path(), &mut command, 640)?;
+        let child = support::spawn(&mut command)?;
+        let pid = child.id().context("missing pid")?;
+        let output = timeout(Duration::from_secs(8), async {
+            let mut ws = accept_async(listener.accept().await?.0).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            assert!(dir.path().join("ffmpeg.probed").try_exists()?);
+            if reason == "interrupted" {
+                let status =
+                    support::status(Command::new("/bin/kill").arg("-INT").arg(pid.to_string()))
+                        .await?;
+                assert!(status.success());
+            } else {
+                let response = if reason == "worker busy" {
+                    json!({"kind":"error", "message":"worker busy"})
+                } else {
+                    json!({"kind":"opened","id":open["id"],"mode":"clean","correction":true,"dictionary_size":0})
+                };
+                ws.send(Message::text(response.to_string())).await?;
+            }
+            Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+        })
+        .await.context(reason)??;
+        assert_eq!(output.status.code(), Some(1), "{reason}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains(reason));
+        assert!(!dir.path().join("ffmpeg.pid").try_exists()?, "{reason}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sigterm_on_microphone_terminates_ffmpeg_child() -> Result<()> {
-    let dir = TempDirGuard::create("sigterm")?;
+    terminate_microphone("-TERM").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_on_microphone_terminates_ffmpeg_child() -> Result<()> {
+    terminate_microphone("-HUP").await
+}
+
+#[cfg(unix)]
+async fn terminate_microphone(signal: &str) -> Result<()> {
+    let dir = TempDirGuard::create(signal)?;
     let pid_file = dir.path().join("ffmpeg.pid");
 
     let outcome = timeout(Duration::from_secs(8), async {
-        support::write_executable(
-            &dir.path().join("ffmpeg"),
-            &format!(
-                "#!/bin/sh\necho $$ > \"{}\"\n/bin/dd if=/dev/zero bs=640 count=1 2>/dev/null\nexec /bin/sleep 30\n",
-                pid_file.display()
-            ),
+        install_ffmpeg(
+            dir.path(),
+            "/bin/dd if=/dev/zero bs=640 count=1 2>/dev/null\nexec /bin/sleep 30",
         )?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut command = Command::new(CLI);
@@ -954,9 +1047,12 @@ async fn sigterm_on_microphone_terminates_ffmpeg_child() -> Result<()> {
             // Wait for the first audio frame so fake ffmpeg is definitely running.
             let first = ws.next().await.context("audio")??;
             assert_eq!(first, Message::binary(vec![0; 640]));
-            let status =
-                support::status(Command::new("/bin/kill").arg("-TERM").arg(cli_pid.to_string()))
-                    .await?;
+            let status = support::status(
+                Command::new("/bin/kill")
+                    .arg(signal)
+                    .arg(cli_pid.to_string()),
+            )
+            .await?;
             assert!(status.success());
             let _ = ws.next().await;
             Ok::<(), anyhow::Error>(())
@@ -976,7 +1072,7 @@ async fn sigterm_on_microphone_terminates_ffmpeg_child() -> Result<()> {
     let (elapsed, output) = outcome??;
     assert!(
         elapsed < Duration::from_secs(3),
-        "CLI took {elapsed:?} to exit on SIGTERM"
+        "CLI took {elapsed:?} to exit on {signal}"
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
@@ -987,7 +1083,7 @@ async fn sigterm_on_microphone_terminates_ffmpeg_child() -> Result<()> {
     let alive = support::status(Command::new("/bin/kill").arg("-0").arg(&ffmpeg_pid)).await?;
     assert!(
         !alive.success(),
-        "fake ffmpeg pid {ffmpeg_pid} is still alive after SIGTERM"
+        "fake ffmpeg pid {ffmpeg_pid} is still alive after {signal}"
     );
     Ok(())
 }

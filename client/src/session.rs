@@ -1,6 +1,7 @@
+use std::cell::Cell;
 use std::fmt;
 use std::io::{self, IsTerminal};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,19 +12,21 @@ use lexis_protocol::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, Sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::Args;
-use crate::mic::{MicChild, finish_child};
+use crate::mic::{MicChild, finish_child, stop_recording};
 use crate::preview::{PreviewDisplay, PreviewRenderer};
 use crate::terminal::{TerminalWriter, contains_unsafe_terminal_char, terminal_columns};
 
 const WAIT: Duration = Duration::from_secs(15);
 /// Wait for the result after `finish`. It must cover the server's drain limit.
 const FINISH_WAIT: Duration = Duration::from_secs(60);
-const STOP_GRACE: Duration = Duration::from_millis(50);
+/// A single budget for the pending write and all unread microphone bytes.
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+const MAX_DRAIN_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct StdoutBrokenPipe;
@@ -101,16 +104,9 @@ impl StopSignals {
         })
     }
 
-    async fn recv_for_capture(&mut self, replay: bool) -> io::Result<StopAction> {
+    async fn recv(&mut self) -> io::Result<StopAction> {
         tokio::select! {
-            res = self.interrupt.recv() => {
-                res.ok_or_else(|| io::Error::other("signal stream closed"))?;
-                Ok(if replay {
-                    StopAction::Terminate
-                } else {
-                    StopAction::Interrupt
-                })
-            }
+            biased;
             res = self.terminate.recv() => {
                 res.ok_or_else(|| io::Error::other("signal stream closed"))?;
                 Ok(StopAction::Terminate)
@@ -119,11 +115,11 @@ impl StopSignals {
                 res.ok_or_else(|| io::Error::other("signal stream closed"))?;
                 Ok(StopAction::Terminate)
             }
+            res = self.interrupt.recv() => {
+                res.ok_or_else(|| io::Error::other("signal stream closed"))?;
+                Ok(StopAction::Interrupt)
+            }
         }
-    }
-
-    async fn recv(&mut self) -> io::Result<StopAction> {
-        self.recv_for_capture(false).await
     }
 
     async fn recv_unit(&mut self) -> io::Result<()> {
@@ -138,16 +134,6 @@ struct StopSignals;
 impl StopSignals {
     fn new() -> Result<Self> {
         Ok(Self)
-    }
-
-    async fn recv_for_capture(&mut self, replay: bool) -> io::Result<StopAction> {
-        tokio::signal::ctrl_c().await.map(|()| {
-            if replay {
-                StopAction::Terminate
-            } else {
-                StopAction::Interrupt
-            }
-        })
     }
 
     async fn recv(&mut self) -> io::Result<StopAction> {
@@ -166,11 +152,7 @@ async fn open_session<'a>(
     json: bool,
     preview_display: PreviewDisplay,
     request: &'a Value,
-    mut mic: Option<&mut MicChild>,
 ) -> Result<Session<'a>> {
-    if let Some(mic) = mic.as_deref_mut() {
-        mic.ensure_running()?;
-    }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_EVENT_BYTES))
         .max_frame_size(Some(MAX_SERVER_EVENT_BYTES));
@@ -192,9 +174,6 @@ async fn open_session<'a>(
         last_send: None,
         first_preview: None,
     };
-    if let Some(mic) = mic {
-        mic.ensure_running()?;
-    }
     session.send(Message::text(request.to_string())).await?;
     let opened = timeout(WAIT, session.receive())
         .await
@@ -222,50 +201,39 @@ async fn open_session<'a>(
 
 pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) -> Result<()> {
     let mut signals = StopSignals::new()?;
-    // Start FFmpeg before opening the WebSocket so missing FFmpeg or an invalid
-    // device fails without claiming the server's exclusive slot.
-    let mut mic = if wav.is_none() {
-        Some(MicChild::spawn(args.device)?)
-    } else {
-        None
-    };
+    if wav.is_none() {
+        MicChild::probe(WAIT, signals.recv_unit()).await?;
+    }
 
-    let open_result = tokio::select! {
+    let mut session = tokio::select! {
         biased;
         sig = signals.recv() => {
             sig?;
-            Err(anyhow::anyhow!("dictation interrupted"))
+            bail!("dictation interrupted");
         }
-        res = open_session(
-            &args.url,
-            args.json,
-            args.preview_display,
-            request,
-            mic.as_mut(),
-        ) => res,
-    };
-    let mut session = match open_result {
-        Ok(session) => session,
-        Err(err) => {
-            if let Some(mut mic) = mic.take() {
-                drop(mic.audio);
-                return finish_child(Err(err), &mut mic.child, WAIT, signals.recv_unit()).await;
-            }
-            return Err(err);
-        }
+        res = open_session(&args.url, args.json, args.preview_display, request) => res?,
     };
 
-    match (wav, mic.take()) {
-        (Some(pcm), _) => session.capture(pcm, true, &mut signals).await?,
-        (None, Some(mut mic)) => {
-            let result = match mic.audio.take() {
-                Some(mut audio) => session.capture(&mut audio, false, &mut signals).await,
-                None => Err(anyhow::anyhow!("FFmpeg output unavailable")),
-            };
-            // `audio` is already dropped here so FFmpeg's stdout pipe closes before cleanup.
-            finish_child(result, &mut mic.child, WAIT, signals.recv_unit()).await?;
+    if let Some(pcm) = wav {
+        tokio::select! {
+            biased;
+            signal = signals.recv() => {
+                signal?;
+                bail!("dictation interrupted");
+            }
+            result = session.capture(pcm, None) => result?,
         }
-        (None, None) => bail!("FFmpeg output unavailable"),
+    } else {
+        let MicChild { mut child, audio } = MicChild::spawn(args.device)?;
+        let drain = MicDrain::default();
+        let result = drain
+            .run(
+                session.capture(audio, Some(&drain)),
+                async || signals.recv().await,
+                || stop_recording(&mut child),
+            )
+            .await;
+        finish_child(result, &mut child, WAIT, signals.recv_unit()).await?;
     }
 
     let finish = async {
@@ -347,17 +315,18 @@ impl Session<'_> {
     async fn capture(
         &mut self,
         mut audio: impl AsyncRead + Unpin,
-        replay: bool,
-        signals: &mut StopSignals,
+        mic: Option<&MicDrain>,
     ) -> Result<()> {
-        if replay {
+        if mic.is_none() {
             self.capture_start = Instant::now();
         }
         let max_samples = u64::from(crate::MAX_SAMPLES);
         loop {
-            let mut stop = pin!(signals.recv_for_capture(replay));
-            let replay_clock = replay.then_some((self.capture_start, self.samples));
-            let frame_limit = if replay {
+            let source = match mic {
+                Some(drain) => Audio::Microphone(drain),
+                None => Audio::Replay(self.capture_start, self.samples),
+            };
+            let frame_limit = if mic.is_none() {
                 FRAME_BYTES
             } else {
                 let remaining_samples = max_samples.saturating_sub(self.samples);
@@ -366,18 +335,10 @@ impl Session<'_> {
                 FRAME_BYTES.min(remaining_bytes)
             };
             let mut frame = [0; FRAME_BYTES];
-            let (length, interrupted) = read_frame(
-                &mut audio,
-                &mut frame[..frame_limit],
-                replay_clock,
-                &mut stop,
-                WAIT,
-                self,
-            )
-            .await?;
+            let length = read_frame(&mut audio, &mut frame[..frame_limit], source, self).await?;
             ensure!(length.is_multiple_of(2), "incomplete PCM16 sample");
             if length > 0 {
-                if self.samples == 0 && !replay {
+                if self.samples == 0 && mic.is_some_and(|drain| !drain.active()) {
                     self.capture_start = Instant::now();
                     self.stderr
                         .write_line(format_args!("Microphone active. Press Ctrl+C to finish."));
@@ -387,16 +348,17 @@ impl Session<'_> {
                 self.last_send = Some(Instant::now());
                 self.samples += length as u64 / 2;
             }
-            if !replay && self.samples >= max_samples {
+            if mic.is_some() && self.samples >= max_samples {
                 self.stderr.write_line(format_args!(
                     "Recording stopped at the {MAX_AUDIO_MINUTES}-minute limit."
                 ));
                 return Ok(());
             }
-            if interrupted || length < FRAME_BYTES {
+            if length < FRAME_BYTES {
                 ensure!(self.samples > 0, "no audio samples received");
                 return Ok(());
             }
+            tokio::task::consume_budget().await;
         }
     }
 
@@ -496,11 +458,63 @@ impl CaptureEvents for Session<'_> {
     }
 }
 
+/// Shared by the supervisor and the audio reader on the same task. Keeping the
+/// whole capture future alive preserves a partial sample or in-flight send.
+#[derive(Default)]
+struct MicDrain {
+    remaining: Cell<Option<usize>>,
+}
+
+impl MicDrain {
+    fn active(&self) -> bool {
+        self.remaining.get().is_some()
+    }
+
+    async fn run<T>(
+        &self,
+        capture: impl Future<Output = Result<T>>,
+        mut signal: impl AsyncFnMut() -> io::Result<StopAction>,
+        stop_recorder: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
+        let mut capture = pin!(capture);
+        tokio::select! {
+            biased;
+            action = signal() => {
+                if action? == StopAction::Terminate {
+                    bail!("dictation interrupted");
+                }
+            }
+            result = &mut capture => return result,
+        }
+
+        // Stop the producer before reading its pipe to EOF. A second signal
+        // or a timeout abandons the socket, including any unfinished write.
+        let deadline = Instant::now() + DRAIN_WAIT;
+        stop_recorder()?;
+        self.remaining.set(Some(MAX_DRAIN_BYTES));
+        tokio::select! {
+            biased;
+            action = signal() => {
+                action?;
+                bail!("dictation interrupted");
+            }
+            () = sleep_until(deadline) => bail!("dictation interrupted while draining microphone"),
+            result = &mut capture => result,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Audio<'a> {
+    Microphone(&'a MicDrain),
+    Replay(Instant, u64),
+}
+
 async fn read_audio_until_full(
     audio: &mut (impl AsyncRead + Unpin),
     frame: &mut [u8],
     filled: &mut usize,
-    replay: bool,
+    source: Audio<'_>,
 ) -> Result<()> {
     while *filled < frame.len() {
         let count = audio
@@ -508,134 +522,68 @@ async fn read_audio_until_full(
             .await
             .context("could not read audio")?;
         if count == 0 {
-            ensure!(replay, "FFmpeg stopped recording unexpectedly");
+            if let Audio::Microphone(drain) = source {
+                ensure!(drain.active(), "FFmpeg stopped recording unexpectedly");
+                // Only a trailing byte at deliberate EOF can be discarded.
+                *filled &= !1;
+            }
             break;
+        }
+        if let Audio::Microphone(drain) = source
+            && let Some(left) = drain.remaining.get()
+        {
+            let remaining = left
+                .checked_sub(count)
+                .context("microphone drain exceeded byte limit")?;
+            drain.remaining.set(Some(remaining));
         }
         *filled += count;
     }
     Ok(())
 }
 
-async fn handle_event(
-    events: &mut impl CaptureEvents,
-    event: Value,
-    mut deadline: Pin<&mut Sleep>,
-    stop: &mut (impl Future<Output = io::Result<StopAction>> + Unpin),
-) -> Result<bool> {
-    let mut handle = pin!(events.handle(event));
-    tokio::select! {
-        biased;
-        outcome = &mut handle => {
-            outcome?;
-            Ok(false)
-        }
-        () = &mut deadline => bail!("timed out writing output"),
-        signal = stop => {
-            if matches!(signal?, StopAction::Terminate) {
-                bail!("dictation interrupted");
-            }
-            // Let a healthy in-flight JSON write finish cleanly on first Ctrl+C;
-            // only abort if stdout stays genuinely backpressured past the grace window.
-            let mut grace = pin!(sleep_until(Instant::now() + STOP_GRACE));
-            tokio::select! {
-                biased;
-                outcome = &mut handle => {
-                    outcome?;
-                    Ok(true)
-                }
-                () = &mut deadline => bail!("timed out writing output"),
-                () = &mut grace => bail!("dictation interrupted"),
-            }
-        }
-    }
-}
-
 async fn read_frame(
     audio: &mut (impl AsyncRead + Unpin),
     frame: &mut [u8],
-    replay: Option<(Instant, u64)>,
-    mut stop: impl Future<Output = io::Result<StopAction>> + Unpin,
-    wait: Duration,
+    source: Audio<'_>,
     events: &mut impl CaptureEvents,
-) -> Result<(usize, bool)> {
+) -> Result<usize> {
     let mut filled = 0;
-    let mut interrupted = false;
-    let mut deadline = pin!(sleep_until(Instant::now() + wait));
-    enum FrameStep {
-        Audio(Result<()>),
-        Event(Result<Value>),
-    }
-
+    let mut deadline = pin!(sleep_until(Instant::now() + WAIT));
     while filled < frame.len() {
-        let step = tokio::select! {
-            biased;
-            signal = &mut stop => match signal? {
-                StopAction::Interrupt => {
-                    interrupted = true;
-                    filled &= !1;
-                    break;
-                }
-                StopAction::Terminate => bail!("dictation interrupted"),
-            },
-            () = &mut deadline => bail!("timed out waiting for audio"),
-            step = async {
-                tokio::select! {
-                    outcome = read_audio_until_full(audio, frame, &mut filled, replay.is_some()) => {
-                        FrameStep::Audio(outcome)
-                    }
-                    event = events.recv() => FrameStep::Event(event),
-                }
-            } => step,
-        };
-        match step {
-            FrameStep::Audio(outcome) => {
+        let event = tokio::select! {
+            outcome = read_audio_until_full(audio, frame, &mut filled, source) => {
                 outcome?;
                 break;
             }
-            FrameStep::Event(event) => {
-                if handle_event(events, event?, deadline.as_mut(), &mut stop).await? {
-                    interrupted = true;
-                    filled &= !1;
-                    break;
-                }
-            }
+            event = events.recv() => event?,
+            () = &mut deadline => bail!("timed out waiting for audio"),
+        };
+        tokio::select! {
+            result = events.handle(event) => result?,
+            () = &mut deadline => bail!("timed out writing output"),
         }
+        tokio::task::consume_budget().await;
     }
-    if let Some((start, offset)) = replay {
+    if let Audio::Replay(start, offset) = source {
         // Absolute end of this packet at the protocol sample rate, including a partial final packet.
         let due = Duration::from_nanos((offset + filled as u64 / 2) * NS_PER_SAMPLE);
         let pacing_at = start + due;
         let mut pacing = pin!(sleep_until(pacing_at));
-        enum PacingStep {
-            Done,
-            Timeout,
-            Event(Result<Value>),
-        }
         loop {
-            let step = tokio::select! {
-                biased;
-                signal = &mut stop => {
-                    let _ = signal?;
-                    bail!("dictation interrupted");
-                }
-                step = async {
-                    tokio::select! {
-                        () = &mut pacing => PacingStep::Done,
-                        () = &mut deadline, if Instant::now() < pacing_at => PacingStep::Timeout,
-                        event = events.recv() => PacingStep::Event(event),
-                    }
-                } => step,
+            let event = tokio::select! {
+                () = &mut pacing => break,
+                () = &mut deadline, if Instant::now() < pacing_at => bail!("timed out waiting for audio"),
+                event = events.recv() => event?,
             };
-            match step {
-                PacingStep::Done => break,
-                PacingStep::Timeout => bail!("timed out waiting for audio"),
-                PacingStep::Event(event) => {
-                    handle_event(events, event?, deadline.as_mut(), &mut stop).await?;
-                }
+            tokio::select! {
+                result = events.handle(event) => result?,
+                () = &mut deadline => bail!("timed out writing output"),
             }
+            tokio::task::consume_budget().await;
         }
     }
-    Ok((filled, interrupted))
+    Ok(filled)
 }
 
 async fn write_output(stdout: &mut (impl AsyncWrite + Unpin), text: &str) -> Result<()> {
@@ -698,35 +646,184 @@ mod tests {
         }
     }
 
+    fn interrupt_after(
+        trigger: impl Future<Output = io::Result<()>>,
+    ) -> impl AsyncFnMut() -> io::Result<StopAction> {
+        let mut once = Some(trigger);
+        async move || {
+            if let Some(trigger) = once.take() {
+                trigger.await?;
+                Ok(StopAction::Interrupt)
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn read_frame_truncates_odd_byte_only_when_interrupted() -> Result<()> {
-        let (mut writer, mut reader) = tokio::io::duplex(64);
+    async fn read_frame_truncates_odd_byte_only_at_deliberate_eof() -> Result<()> {
+        let (mut writer, mut reader) = tokio::io::duplex(5);
         writer.write_all(&[1, 2, 3, 4, 5]).await?;
-        let stop = pin!(async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(StopAction::Interrupt)
-        });
+        // The second write blocks until the client has read an odd prefix.
+        // Interrupt before it can read the two remaining bytes.
+        let signal = interrupt_after(async move { writer.write_all(&[6, 7]).await });
         let mut frame = [0; FRAME_BYTES];
         let mut events = PendingEvents;
-        let (length, interrupted) =
-            read_frame(&mut reader, &mut frame, None, stop, WAIT, &mut events).await?;
-        assert!(interrupted);
-        assert_eq!(length, 4);
-        assert_eq!(&frame[..length], &[1, 2, 3, 4]);
+        let drain = MicDrain::default();
+        let capture = read_frame(
+            &mut reader,
+            &mut frame,
+            Audio::Microphone(&drain),
+            &mut events,
+        );
+        let length = drain.run(capture, signal, || Ok(())).await?;
+        assert_eq!(&frame[..length], &[1, 2, 3, 4, 5, 6]);
 
         let mut replay_audio = &[1_u8, 2, 3][..];
-        let never = pin!(std::future::pending::<io::Result<StopAction>>());
-        let (length, interrupted) = read_frame(
+        let length = read_frame(
             &mut replay_audio,
             &mut frame,
-            Some((Instant::now(), 0)),
-            never,
-            WAIT,
+            Audio::Replay(Instant::now(), 0),
             &mut events,
         )
         .await?;
-        assert!(!interrupted);
         assert_eq!(length, 3);
+
+        let error = read_frame(
+            &mut &[1_u8, 2][..],
+            &mut frame,
+            Audio::Microphone(&MicDrain::default()),
+            &mut events,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FFmpeg stopped recording unexpectedly")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drain_budget_spans_frames_and_requires_eof() -> Result<()> {
+        for size in [MAX_DRAIN_BYTES, MAX_DRAIN_BYTES + 1] {
+            let drain = MicDrain::default();
+            let bytes = vec![1; size];
+            let mut reader = bytes.as_slice();
+            let capture = async {
+                let mut frame = [0; FRAME_BYTES];
+                let mut received = 0;
+                loop {
+                    let count = read_frame(
+                        &mut reader,
+                        &mut frame,
+                        Audio::Microphone(&drain),
+                        &mut PendingEvents,
+                    )
+                    .await?;
+                    received += count;
+                    if count < FRAME_BYTES {
+                        return Ok(received);
+                    }
+                }
+            };
+            let outcome = drain
+                .run(capture, interrupt_after(std::future::ready(Ok(()))), || {
+                    Ok(())
+                })
+                .await;
+            if size == MAX_DRAIN_BYTES {
+                assert_eq!(outcome?, size);
+            } else {
+                assert!(outcome.unwrap_err().to_string().contains("byte limit"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_microphone_pipe_held_open_after_stop_cannot_stall_finish() -> Result<()> {
+        let drain = MicDrain::default();
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        writer.write_all(&[1, 2]).await?;
+        let mut frame = [0; FRAME_BYTES];
+        let mut events = PendingEvents;
+        let capture = read_frame(
+            &mut reader,
+            &mut frame,
+            Audio::Microphone(&drain),
+            &mut events,
+        );
+        let signal = interrupt_after(std::future::ready(Ok(())));
+        let error = timeout(
+            Duration::from_secs(2),
+            drain.run(capture, signal, || Ok(())),
+        )
+        .await?
+        .unwrap_err();
+        assert!(error.to_string().contains("while draining"));
+        drop(writer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_websocket_write_completes_once_or_aborts() -> Result<()> {
+        use StopAction::{Interrupt, Terminate};
+        use futures_util::FutureExt;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        for (resume, actions) in [
+            (true, &[Interrupt][..]),
+            (false, &[Interrupt]),
+            (false, &[Interrupt, Interrupt]),
+            (false, &[Interrupt, Terminate]),
+            (false, &[Terminate]),
+        ] {
+            let (client, server) = tokio::io::duplex(16);
+            let mut socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let frame = Message::binary(vec![42; FRAME_BYTES]);
+            let packet = frame.clone();
+            let mut send = Box::pin(async move {
+                socket.send(packet).await?;
+                Ok(socket)
+            });
+            // A partial frame is already in the transport before the signal.
+            assert!((&mut send).now_or_never().is_none());
+            let drain = MicDrain::default();
+            let mut signals = actions.iter().copied();
+            let signal = async || match signals.next() {
+                Some(action) => Ok(action),
+                None => std::future::pending().await,
+            };
+            let capture = drain.run(send, signal, || Ok(()));
+            if resume {
+                let finish = Message::text(r#"{"op":"finish"}"#);
+                let sender = async {
+                    let mut socket = capture.await?;
+                    socket.send(finish.clone()).await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let receiver = async {
+                    assert_eq!(peer.next().await.context("missing audio")??, frame);
+                    assert_eq!(peer.next().await.context("missing finish")??, finish);
+                    Ok::<_, anyhow::Error>(())
+                };
+                timeout(Duration::from_secs(2), async {
+                    tokio::try_join!(sender, receiver)
+                })
+                .await??;
+            } else {
+                let error = timeout(Duration::from_secs(2), capture).await?.unwrap_err();
+                if actions == [Interrupt] {
+                    assert!(error.to_string().contains("while draining"));
+                } else {
+                    assert_eq!(error.to_string(), "dictation interrupted");
+                }
+            }
+            assert_eq!(drain.active(), actions[0] == Interrupt);
+        }
         Ok(())
     }
 
@@ -784,18 +881,21 @@ mod tests {
             stdout: slow_writer,
             started: Some(started_tx),
         };
-        let stop = pin!(async {
-            let _ = started_rx.read(&mut [0_u8; 1]).await;
-            tokio::task::yield_now().await;
-            Ok(StopAction::Interrupt)
+        let stop = interrupt_after(async {
+            assert_eq!(started_rx.read(&mut [0_u8; 1]).await?, 0);
+            Ok(())
         });
         let mut frame = [0; FRAME_BYTES];
-        let err = timeout(
-            Duration::from_secs(2),
-            read_frame(&mut audio_reader, &mut frame, None, stop, WAIT, &mut events),
-        )
-        .await?
-        .unwrap_err();
+        let drain = MicDrain::default();
+        let capture = read_frame(
+            &mut audio_reader,
+            &mut frame,
+            Audio::Microphone(&drain),
+            &mut events,
+        );
+        let err = timeout(Duration::from_secs(2), drain.run(capture, stop, || Ok(())))
+            .await?
+            .unwrap_err();
         assert!(err.to_string().contains("dictation interrupted"), "{err:#}");
         Ok(())
     }
@@ -814,14 +914,25 @@ mod tests {
             }
         }
 
-        let (_audio_writer, mut audio_reader) = tokio::io::duplex(64);
         let mut frame = [0; FRAME_BYTES];
         let mut events = ReadyPreviewEvents;
         for _ in 0..20 {
-            let stop = pin!(std::future::ready(Ok(StopAction::Interrupt)));
-            let outcome =
-                read_frame(&mut audio_reader, &mut frame, None, stop, WAIT, &mut events).await?;
-            assert_eq!(outcome, (0, true));
+            let (writer, mut reader) = tokio::io::duplex(64);
+            let stop = interrupt_after(std::future::ready(Ok(())));
+            let drain = MicDrain::default();
+            let capture = read_frame(
+                &mut reader,
+                &mut frame,
+                Audio::Microphone(&drain),
+                &mut events,
+            );
+            let outcome = drain
+                .run(capture, stop, || {
+                    drop(writer);
+                    Ok(())
+                })
+                .await?;
+            assert_eq!(outcome, 0);
         }
         Ok(())
     }
@@ -850,7 +961,7 @@ mod tests {
         }
 
         let (mut drain_reader, slow_writer) = tokio::io::duplex(16);
-        let (_audio_writer, mut audio_reader) = tokio::io::duplex(64);
+        let (audio_writer, mut audio_reader) = tokio::io::duplex(64);
         let (started_tx, mut started_rx) = tokio::io::duplex(1);
         let (allow_drain_tx, mut allow_drain_rx) = tokio::io::duplex(1);
         let drainer = tokio::spawn(async move {
@@ -865,20 +976,29 @@ mod tests {
             stdout: slow_writer,
             started: Some(started_tx),
         };
-        let stop = pin!(async {
-            let _ = started_rx.read(&mut [0_u8; 1]).await;
-            tokio::task::yield_now().await;
-            // Release the healthy downstream drainer right as first Ctrl+C fires.
-            drop(allow_drain_tx);
-            Ok(StopAction::Interrupt)
+        let stop = interrupt_after(async {
+            assert_eq!(started_rx.read(&mut [0_u8; 1]).await?, 0);
+            Ok(())
         });
         let mut frame = [0; FRAME_BYTES];
+        let drain = MicDrain::default();
+        let capture = read_frame(
+            &mut audio_reader,
+            &mut frame,
+            Audio::Microphone(&drain),
+            &mut events,
+        );
         let outcome = timeout(
             Duration::from_secs(2),
-            read_frame(&mut audio_reader, &mut frame, None, stop, WAIT, &mut events),
+            drain.run(capture, stop, || {
+                // Release the downstream drainer right as first Ctrl+C fires.
+                drop(allow_drain_tx);
+                drop(audio_writer);
+                Ok(())
+            }),
         )
         .await??;
-        assert_eq!(outcome, (0, true));
+        assert_eq!(outcome, 0);
         drop(events);
         let received = String::from_utf8(drainer.await?)?;
         let parsed: Value = serde_json::from_str(received.trim_end())?;
@@ -920,17 +1040,14 @@ mod tests {
         let mut empty_frame = [];
         for _ in 0..64 {
             let mut audio = &[][..];
-            let never = pin!(std::future::pending::<io::Result<StopAction>>());
-            let (len, interrupted) = read_frame(
+            let len = read_frame(
                 &mut audio,
                 &mut empty_frame,
-                Some((elapsed_start, 0)),
-                never,
-                WAIT,
+                Audio::Replay(elapsed_start, 0),
                 &mut pacing_events,
             )
             .await?;
-            assert_eq!((len, interrupted), (0, false));
+            assert_eq!(len, 0);
             if pacing_events.handled == 1 {
                 break;
             }
@@ -948,17 +1065,14 @@ mod tests {
         let mut frame = [0; FRAME_BYTES];
         for _ in 0..64 {
             let mut audio = &[0_u8; FRAME_BYTES][..];
-            let never = pin!(std::future::pending::<io::Result<StopAction>>());
-            let (len, interrupted) = read_frame(
+            let len = read_frame(
                 &mut audio,
                 &mut frame,
-                Some((elapsed_start, 0)),
-                never,
-                WAIT,
+                Audio::Replay(elapsed_start, 0),
                 &mut replay_events,
             )
             .await?;
-            assert_eq!((len, interrupted), (FRAME_BYTES, false));
+            assert_eq!(len, FRAME_BYTES);
             if replay_events.handled == 1 {
                 break;
             }
@@ -999,10 +1113,14 @@ mod tests {
         let mut completed_frames = 0_usize;
         for _ in 0..64 {
             let mut audio = &[0_u8; FRAME_BYTES][..];
-            let never = pin!(std::future::pending::<io::Result<StopAction>>());
-            let (len, interrupted) =
-                read_frame(&mut audio, &mut frame, None, never, WAIT, &mut events).await?;
-            assert_eq!((len, interrupted), (FRAME_BYTES, false));
+            let len = read_frame(
+                &mut audio,
+                &mut frame,
+                Audio::Microphone(&MicDrain::default()),
+                &mut events,
+            )
+            .await?;
+            assert_eq!(len, FRAME_BYTES);
             completed_frames += 1;
             if events.handled == 1 {
                 break;
