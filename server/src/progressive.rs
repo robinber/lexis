@@ -51,7 +51,14 @@ pub(crate) fn visible(text: &str) -> &str {
     text.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BLOCK_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn validate_completed_text(raw: &str, raw_output: &str) -> (String, CorrectionStatus) {
+    #[cfg(test)]
+    BLOCK_VALIDATIONS.set(BLOCK_VALIDATIONS.get() + 1);
     let trimmed = visible(raw_output);
     if trimmed.is_empty()
         || trimmed.contains('\u{fffd}')
