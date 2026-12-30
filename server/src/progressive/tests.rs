@@ -407,6 +407,128 @@ fn progressive_lookahead_reuses_stable_prefix_and_replaces_at_most_once() -> Res
 }
 
 #[test]
+fn busy_proofreader_promotes_the_committed_tail_and_keeps_only_the_latest_preview()
+-> Result<(), Box<dyn Error>> {
+    let (called, calls) = std::sync::mpsc::channel();
+    let (resume, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let backend = Arc::new(FnBackend(
+        move |raw: &str, _: &[String], _: WritingProfile, ctx: &CorrectionContext<'_>| {
+            called.send(raw.to_owned()).unwrap();
+            if raw == "Discard this." {
+                held.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                assert_eq!(ctx.stop_reason(), Some(StopReason::Superseded));
+            }
+            Ok((raw.to_uppercase(), CorrectionStatus::Ok))
+        },
+    ));
+    let clock = Arc::new(FakeClock::new(0));
+    let sink = Arc::new(VecSink::new());
+    let tracer = Tracer::new(TraceConfig::until(200), clock.clone(), sink.clone());
+    let window = CorrectionWindow::new(backend, clock, Some(Arc::new(tracer)), release());
+    let mut reader = Proofreader::new(
+        Arc::new(window),
+        vec![],
+        WritingProfile::Codex,
+        language::french(),
+    )?;
+    reader.observe(&Update::preview(0, FRAME, "Discard this."));
+    assert_eq!(calls.recv_timeout(Duration::from_secs(2))?, "Discard this.");
+    // The recognition thread must be able to finish both segments before the
+    // backend returns. The last preview of the first segment becomes a crossing.
+    for (start, last, reason) in [
+        (0, "First sentence.", BoundaryReason::Pause),
+        (64 * FRAME, "Next sentence.", BoundaryReason::Release),
+    ] {
+        for i in 2..63 {
+            let preview = format!("Candidate {i} here.");
+            reader.observe(&Update::preview(start, start + i * FRAME, &preview));
+        }
+        reader.observe(&Update::preview(start, start + 63 * FRAME, last));
+        reader.observe(&Update::commit(
+            start,
+            start + 64 * FRAME,
+            last,
+            Some(reason),
+            SegmentStatus::Normal,
+        ));
+    }
+    resume.send(())?;
+    assert_eq!(
+        reader.apply("First sentence. Next sentence."),
+        (
+            "FIRST SENTENCE. NEXT SENTENCE.".to_owned(),
+            CorrectionStatus::Ok
+        )
+    );
+    reader.close()?;
+    assert_eq!(
+        calls.try_iter().collect::<Vec<_>>(),
+        ["First sentence.", "Next sentence."]
+    );
+    assert_eq!(reader.sent_early(), 1);
+    // A discarded job that reaches the correction window still emits a trace,
+    // even if its stop flag prevents a call to the backend.
+    let events = sink.events()?;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["cause"], "superseded");
+    assert_eq!(events[1]["early"], true);
+    assert_eq!(events[2]["early"], true);
+    Ok(())
+}
+
+#[test]
+fn cancellation_stops_a_busy_proofreader_with_both_jobs_queued() -> Result<(), Box<dyn Error>> {
+    for panic_on_cancel in [false, true] {
+        let (called, calls) = std::sync::mpsc::channel();
+        let backend = Arc::new(FnBackend(
+            move |raw: &str, _: &[String], _: WritingProfile, ctx: &CorrectionContext<'_>| {
+                called.send(raw.to_owned()).unwrap();
+                assert!(ctx.wait_cancelled(Duration::from_secs(3)));
+                assert_eq!(ctx.stop_reason(), Some(StopReason::Cancelled));
+                if panic_on_cancel {
+                    std::panic::resume_unwind(Box::new("discarded preview panicked"));
+                }
+                Ok((raw.to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+        let window = Arc::new(CorrectionWindow::with_system_clock(backend));
+        let mut reader = Proofreader::new(
+            Arc::clone(&window),
+            vec![],
+            WritingProfile::Codex,
+            language::french(),
+        )?;
+        reader.observe(&Update::preview(0, FRAME, "Discard this."));
+        assert_eq!(calls.recv_timeout(Duration::from_secs(2))?, "Discard this.");
+        reader.observe(&Update::commit(
+            0,
+            2 * FRAME,
+            "Confirmed text.",
+            Some(BoundaryReason::Pause),
+            SegmentStatus::Normal,
+        ));
+        reader.observe(&Update::preview(2 * FRAME, 3 * FRAME, "Next sentence."));
+        assert_eq!(reader.sent_early(), 1);
+        window.cancel();
+        if panic_on_cancel {
+            // The worker died in a discarded job. The queued crossing must
+            // disconnect even though the session still owns the queue.
+            assert!(reader.wait_active(Duration::from_secs(2)));
+            assert!(matches!(reader.close(), Err(SessionError::WorkerPanicked)));
+        } else {
+            reader.close()?;
+        }
+        assert!(calls.try_recv().is_err());
+        assert!(reader.parts().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_panic_in_a_discarded_preview_correction_never_reenters_the_backend() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
