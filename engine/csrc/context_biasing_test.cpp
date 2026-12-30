@@ -1,6 +1,8 @@
 // Term biasing on synthetic logits, without a model.
 #include "context_biasing.h"
 
+#include "cohere_prefix.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -197,6 +199,51 @@ void root_boost_and_deterministic_tie_breaking() {
     expect(mixed.step_boost(s).base <= 0.0f, "mixed unscored/scored backoff is non-positive");
 }
 
+void only_a_validated_prefix_with_the_same_inputs_can_be_reused() {
+    lexis::cohere::PrefixCache cache;
+    lexis_asr_request req{};
+    std::string context = "one";
+    req.context = context.c_str();
+    req.mode = "clean";
+    req.language = "ab";
+    req.max_tokens = 1;
+
+    int builds = 0;
+    const auto get = [&]() {
+        return cache.get(req, [&] {
+            if (req.max_tokens > 2) lexis::fail(LEXIS_CONTEXT, "synthetic overflow");
+            return std::vector<int32_t>{++builds};
+        }).front();
+    };
+    expect(get() == 1, "build a prefix for the first request");
+    req.context = "one";
+    expect(get() == 1, "reuse equal input from different storage");
+    context[0] = 'd';
+    req.context = context.c_str();
+    expect(get() == 2, "the cache owns its prior context");
+    req.mode = "verbatim";
+    expect(get() == 3, "rebuild after changing mode");
+    req.language = "cd";
+    expect(get() == 4, "rebuild after changing language");
+    req.max_tokens = 2;
+    expect(get() == 5, "a different budget must be validated");
+    req.max_tokens = 3;
+    lexis_error error{};
+    expect(lexis::guard(&error, get) == LEXIS_CONTEXT, "reject overflow even on equal text");
+    req.max_tokens = 2;
+    expect(get() == 6, "a failed rebuild keeps no reusable prefix");
+
+    req.context = "other";
+    const int cancelled = lexis::guard(&error, [&] {
+        cache.get(req, []() -> std::vector<int32_t> { lexis::fail(LEXIS_CANCELLED, "cancelled"); });
+    });
+    expect(cancelled == LEXIS_CANCELLED, "propagate an interrupted preparation");
+    req.context = context.c_str();
+    expect(get() == 7, "a cancelled replacement invalidates the prior prefix");
+    cache.clear();
+    expect(get() == 8, "the next session must rebuild even an identical prefix");
+}
+
 void extreme_and_non_finite_parameters_are_rejected() {
     const std::vector<ContextBiasingTree::Phrase> phrases{{{1, 2, 3}}};
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -237,6 +284,7 @@ int main() {
     a_finished_term_leaves_no_partial_match();
     descendant_of_finished_term_keeps_positive_continuation_boost();
     root_boost_and_deterministic_tie_breaking();
+    only_a_validated_prefix_with_the_same_inputs_can_be_reused();
     extreme_and_non_finite_parameters_are_rejected();
     return failures == 0 ? 0 : 1;
 }
