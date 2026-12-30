@@ -20,7 +20,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
-use lexis_protocol::ServerEvent;
+use lexis_protocol::{FRAME_BYTES, MAX_AUDIO_SAMPLES, ServerEvent};
 use serde_json::Value;
 use tokio::{
     net::TcpListener,
@@ -34,8 +34,9 @@ use crate::{
     streaming::UpdateKind,
 };
 
-/// Audio packets a session can queue ahead of recognition.
-const INPUT_CAPACITY: usize = 64;
+/// Audio packets a session can queue ahead of recognition: the longest
+/// dictation in 20 ms frames, so a client can send a recording at once.
+const INPUT_CAPACITY: usize = MAX_AUDIO_SAMPLES * size_of::<i16>() / FRAME_BYTES;
 /// Events a session can queue ahead of the client.
 const EVENT_CAPACITY: usize = 32;
 /// Wait for a model owner that ignored its startup deadline.
