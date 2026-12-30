@@ -24,7 +24,7 @@ pub struct Split<'a> {
     pub rest: &'a str,
 }
 
-fn terminal(ch: char) -> bool {
+pub(crate) fn terminal(ch: char) -> bool {
     matches!(
         CodePointMapData::<SentenceBreak>::new().get(ch),
         SentenceBreak::ATerm | SentenceBreak::STerm
@@ -94,6 +94,17 @@ pub fn complete(pack: &LanguagePack, text: &str) -> bool {
 /// name. An apostrophe inside a word is an ordinary part of the text.
 #[must_use]
 pub fn has_boundary_literal(side: &str) -> bool {
+    has_literal(side, true)
+}
+
+/// A space between segments terminates a path, address or dotted name.
+/// A quote or backtick can still enclose later sentences. Keep the whole
+/// block together in that case, even if some delimiters appear paired.
+pub(crate) fn blocks_later_boundary(pack: &LanguagePack, side: &str) -> bool {
+    has_literal(side, pack.join() == JoinPolicy::Compact)
+}
+
+fn has_literal(side: &str, include_tokens: bool) -> bool {
     let quotes = CodePointSetData::new::<QuotationMark>();
     let mut rest = side;
     let mut prev: Option<char> = None;
@@ -105,7 +116,8 @@ pub fn has_boundary_literal(side: &str) -> bool {
         let after = iter.as_str();
         let next = iter.next();
         // Only a standalone slash command followed by whitespace is safe.
-        if ch == '/'
+        if include_tokens
+            && ch == '/'
             && prev.is_none_or(char::is_whitespace)
             && let Some(end) = match_standalone_command(rest)
             && let Some(tail) = rest.get(end..)
@@ -120,10 +132,12 @@ pub fn has_boundary_literal(side: &str) -> bool {
         let protected = match ch {
             '\'' | '\u{2019}' => !prev.is_some_and(is_word) || !next.is_some_and(is_word),
             '.' => {
-                prev.is_some_and(is_word)
+                include_tokens
+                    && prev.is_some_and(is_word)
                     && next.is_some_and(|c| is_word(c) && !is_decimal(c) && c != '_')
             }
-            '/' | '`' | '@' => true,
+            '/' | '@' => include_tokens,
+            '`' => true,
             _ => quotes.contains(ch),
         };
         if protected {
@@ -301,6 +315,32 @@ mod tests {
                 "expected protected: {protected:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_space_ends_a_token_but_cannot_close_a_quote() -> anyhow::Result<()> {
+        let spaced = crate::language::french();
+        let mut data = crate::language::test_pack();
+        data["join"] = "compact".into();
+        let compact = LanguagePack::parse(&serde_json::to_vec(&data)?)?;
+        for token in [
+            "src/main.rs",
+            "user@example.org",
+            "/team.service:sync",
+            "a/b",
+        ] {
+            assert!(has_boundary_literal(token));
+            assert!(!blocks_later_boundary(&spaced, token));
+            assert!(blocks_later_boundary(&compact, token));
+        }
+        for pack in [&*spaced, &compact] {
+            assert!(!blocks_later_boundary(pack, "l’arbre"));
+            assert!(!blocks_later_boundary(pack, "Run /cmd now."));
+            for quoted in ["'word", "a/b and `code", "a@b then «one “two”"] {
+                assert!(blocks_later_boundary(pack, quoted));
+            }
+        }
+        Ok(())
     }
 
     #[test]

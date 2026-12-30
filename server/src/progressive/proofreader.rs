@@ -41,6 +41,32 @@ struct Crossing {
     result: Option<(String, CorrectionStatus)>,
 }
 
+#[derive(Default)]
+struct PendingBlock {
+    text: String,
+    last_start: usize,
+    blocks_later_boundary: bool,
+}
+
+impl PendingBlock {
+    fn push(&mut self, pack: &LanguagePack, text: &str) {
+        if !self.text.is_empty() {
+            self.text.push_str(pack.join().separator());
+        }
+        self.last_start = self.text.len();
+        self.text.push_str(text);
+        self.blocks_later_boundary |= segment::blocks_later_boundary(pack, text);
+    }
+
+    fn can_split(&self, pack: &LanguagePack, right: &str, committed: bool) -> bool {
+        !self.blocks_later_boundary
+            && self
+                .text
+                .get(self.last_start..)
+                .is_some_and(|last| segment::boundary(pack, last, right, committed))
+    }
+}
+
 enum JobOutcome {
     Done((String, CorrectionStatus)),
     BackendError,
@@ -201,8 +227,7 @@ pub struct Proofreader {
     sources: Vec<(String, Option<String>)>,
     pack: Arc<LanguagePack>,
     pub(super) protected_fallback_blocks: usize,
-    pending: Vec<String>,
-    pending_has_literal: bool,
+    pending: PendingBlock,
     crossing: Option<Crossing>,
     active: Option<ActiveJob>,
     // Correction of the block that a release right now would leave pending.
@@ -257,8 +282,7 @@ impl Proofreader {
             sources: Vec::new(),
             pack,
             protected_fallback_blocks: 0,
-            pending: Vec::new(),
-            pending_has_literal: false,
+            pending: PendingBlock::default(),
             crossing: None,
             active: None,
             tail: None,
@@ -403,29 +427,22 @@ impl Proofreader {
         }
     }
 
-    fn keep_tail(&mut self, source: &str) -> bool {
-        let keep = self.tail.as_ref().is_some_and(|tail| tail.source == source);
-        if !keep {
-            self.discard_tail();
-        }
-        keep
-    }
-
     fn take_tail(&mut self, source: &str) -> Option<ActiveJob> {
-        if self.keep_tail(source) {
-            // A queued tail must survive the very next preview. If the worker
-            // already took it, the same reply still serves the promoted job.
-            self.jobs.promote_tail();
+        if self.tail.as_ref()?.source != source {
+            self.discard_tail();
+            return None;
         }
+        // A queued tail must survive the very next preview. If the worker
+        // already took it, the same reply still serves the promoted job.
+        self.jobs.promote_tail();
         self.tail.take()
     }
 
-    fn pending_source(&self) -> String {
-        self.pending.join(self.pack.join().separator())
-    }
-
-    fn expected_tail(&self, event: &Update) -> String {
-        let text = match (&self.speculation, segment::split(&self.pack, &event.text)) {
+    fn anticipate(&mut self, event: &Update, split: Option<segment::Split<'_>>) {
+        if self.failure.is_some() || self.worker_panicked {
+            return;
+        }
+        let text = match (&self.speculation, split) {
             (Some((start, prefix)), Some(split))
                 if *start == event.start && split.prefix == prefix =>
             {
@@ -433,22 +450,34 @@ impl Proofreader {
             }
             _ => event.text.as_str(),
         };
-        let mut blocks: Vec<&str> = match &self.crossing {
-            Some(crossing) if crossing.start == event.start => Vec::new(),
-            _ => self.pending.iter().map(String::as_str).collect(),
+        let pending = match &self.crossing {
+            Some(crossing) if crossing.start == event.start => "",
+            _ => self.pending.text.as_str(),
         };
-        if !text.is_empty() {
-            blocks.push(text);
-        }
-        blocks.join(self.pack.join().separator())
-    }
-
-    fn anticipate(&mut self, event: &Update) {
-        if self.failure.is_some() || self.worker_panicked {
+        let separator = if pending.is_empty() || text.is_empty() {
+            ""
+        } else {
+            self.pack.join().separator()
+        };
+        // Compare borrowed slices before copying a potentially long block.
+        if self.tail.as_ref().is_some_and(|tail| {
+            tail.source
+                .strip_prefix(pending)
+                .and_then(|rest| rest.strip_prefix(separator))
+                == Some(text)
+        }) {
             return;
         }
-        let source = self.expected_tail(event);
-        if !self.keep_tail(&source) && segment::complete(&self.pack, &source) {
+        let ending = if text.is_empty() { pending } else { text };
+        let source = ending
+            .chars()
+            .next_back()
+            .is_some_and(segment::terminal)
+            .then(|| [pending, separator, text].concat());
+        self.discard_tail();
+        if let Some(source) = source
+            && segment::complete(&self.pack, &source)
+        {
             self.tail = self.send(source, JobKind::Tail);
         }
     }
@@ -495,37 +524,20 @@ impl Proofreader {
         })
     }
 
-    fn push_pending(&mut self, text: &str) {
-        self.pending_has_literal |= segment::has_boundary_literal(text);
-        self.pending.push(text.to_owned());
-    }
-
-    fn clear_pending(&mut self) {
-        self.pending.clear();
-        self.pending_has_literal = false;
-    }
-
     fn commit(&mut self, event: &Update) {
         let mut text = event.text.as_str();
         self.previous = None;
         self.replaced = false;
         if let Some(split) = self.crossing.take() {
-            if split.start == event.start
-                && !self.pending_has_literal
-                && self
-                    .pending
-                    .last()
-                    .is_some_and(|last| segment::boundary(&self.pack, last, text, true))
-            {
+            if split.start == event.start && self.pending.can_split(&self.pack, text, true) {
+                let source = std::mem::take(&mut self.pending).text;
                 if let Some(result) = split.result {
-                    let source = self.pending_source();
                     self.accept(source, None, result);
                     if self.failure.is_some() {
                         self.invalidate();
                         return;
                     }
                 }
-                self.clear_pending();
             } else {
                 self.invalidate();
                 self.speculation = None;
@@ -544,7 +556,7 @@ impl Proofreader {
             }
         }
         if !text.is_empty() {
-            self.push_pending(text);
+            self.pending.push(&self.pack, text);
         }
     }
 
@@ -552,18 +564,6 @@ impl Proofreader {
     /// prefix proofreading when stability and boundary guards pass. A preview
     /// that ends a sentence is also corrected in case it is the last one.
     pub fn observe(&mut self, event: &Update) {
-        self.schedule(event);
-        match event.kind {
-            UpdateKind::Preview => self.anticipate(event),
-            UpdateKind::Commit => {
-                let source = self.pending_source();
-                self.keep_tail(&source);
-            }
-            _ => {}
-        }
-    }
-
-    fn schedule(&mut self, event: &Update) {
         if event.kind == UpdateKind::Review {
             self.invalidate();
             self.discard_tail();
@@ -574,31 +574,36 @@ impl Proofreader {
         }
         if event.kind == UpdateKind::Commit {
             self.commit(event);
+            if self
+                .tail
+                .as_ref()
+                .is_some_and(|tail| tail.source != self.pending.text)
+            {
+                self.discard_tail();
+            }
             return;
         }
-        if event.kind != UpdateKind::Preview {
-            return;
+        if event.kind == UpdateKind::Preview {
+            let split = segment::split(&self.pack, &event.text);
+            self.schedule_preview(event, split.map(|s| s.prefix));
+            self.anticipate(event, split);
         }
+    }
 
-        let prefix = segment::split(&self.pack, &event.text).map(|split| split.prefix.to_owned());
-        let candidate = match (&prefix, &self.previous) {
+    fn schedule_preview(&mut self, event: &Update, prefix: Option<&str>) {
+        let candidate = match (prefix, &self.previous) {
             (Some(curr), Some((prev_start, Some(prev_prefix), prev_end)))
                 if *prev_start == event.start && prev_prefix == curr && event.end > *prev_end =>
             {
-                Some(curr.clone())
+                Some(curr)
             }
             _ => None,
         };
-        self.previous = Some((event.start, prefix, event.end));
+        self.previous = Some((event.start, prefix.map(str::to_owned), event.end));
 
-        let submit_pending = !self.pending.is_empty() && self.crossing.is_none();
+        let submit_pending = !self.pending.text.is_empty() && self.crossing.is_none();
         if submit_pending {
-            if self.pending_has_literal
-                || !self
-                    .pending
-                    .last()
-                    .is_some_and(|last| segment::boundary(&self.pack, last, &event.text, false))
-            {
+            if !self.pending.can_split(&self.pack, &event.text, false) {
                 return;
             }
         } else if candidate.is_none() {
@@ -610,9 +615,7 @@ impl Proofreader {
                 return;
             }
             if let Some((start, spec_prefix)) = &self.speculation {
-                if self.replaced
-                    || *start != event.start
-                    || candidate.as_deref() == Some(spec_prefix.as_str())
+                if self.replaced || *start != event.start || candidate == Some(spec_prefix.as_str())
                 {
                     return;
                 }
@@ -626,8 +629,7 @@ impl Proofreader {
         }
 
         if submit_pending {
-            let source = self.pending_source();
-            if self.submit(source, JobKind::Crossing) {
+            if self.submit(self.pending.text.clone(), JobKind::Crossing) {
                 self.crossing = Some(Crossing {
                     start: event.start,
                     result: None,
@@ -639,9 +641,9 @@ impl Proofreader {
                 Some((_, status))
                     if !matches!(status, CorrectionStatus::Ok | CorrectionStatus::ProtectedValue)
             )
-        }) && self.submit(cand.clone(), JobKind::Prefix)
+        }) && self.submit(cand.to_owned(), JobKind::Prefix)
         {
-            self.speculation = Some((event.start, cand));
+            self.speculation = Some((event.start, cand.to_owned()));
             self.prefix_attempts += 1;
         }
     }
@@ -654,7 +656,7 @@ impl Proofreader {
             self.invalidate();
         }
         self.collect();
-        if self.failure.is_some() || self.pending.is_empty() {
+        if self.failure.is_some() || self.pending.text.is_empty() {
             self.discard_tail();
         }
         if self.worker_panicked {
@@ -663,8 +665,8 @@ impl Proofreader {
                 self.failure.unwrap_or(CorrectionStatus::Unavailable),
             );
         }
-        if self.failure.is_none() && !self.pending.is_empty() {
-            let source = self.pending_source();
+        if self.failure.is_none() && !self.pending.text.is_empty() {
+            let source = std::mem::take(&mut self.pending).text;
             // The worker also takes this job, so a panic in a discarded one is
             // noticed before the backend runs again.
             let job = self

@@ -573,6 +573,8 @@ fn a_preview_correction_is_used_only_for_the_identical_final_block() -> Result<(
     for (earlier, preview, last, anticipated, reused) in [
         (None, "Text here.", "Text here.", true, true),
         (Some("First part"), "ends here.", "ends here.", true, true),
+        (Some("Text here"), ".", ".", true, true),
+        (Some("Text here."), "!", "!", false, false),
         (None, "Text here.", "Text there.", true, false),
         (None, "Text here", "Text here", false, false),
     ] {
@@ -598,6 +600,7 @@ fn a_preview_correction_is_used_only_for_the_identical_final_block() -> Result<(
         if anticipated {
             let call = calls.recv_timeout(Duration::from_secs(2));
             assert_eq!(call, Ok(block(preview)), "no correction before the commit");
+            reader.observe(&Update::preview(320, 800, preview));
         }
         reader.observe(&commit(320, 960, last, BoundaryReason::Release));
         let raw = block(last);
@@ -1355,11 +1358,120 @@ fn explicit_cancel_surfaces_panicked_proofreader_without_end_cancelled_25x()
 }
 
 #[test]
+fn earlier_paths_and_addresses_allow_a_later_confirmed_boundary() -> Result<(), SessionError> {
+    for first in [
+        "Open src/main.rs",
+        "Contact user@example.org",
+        "Run /cmd",
+        "See example.org",
+    ] {
+        let (sent, calls) = std::sync::mpsc::channel();
+        let backend = Arc::new(FnBackend(
+            move |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                sent.send(raw.to_owned()).unwrap();
+                Ok((raw.to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+        let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex)?;
+        let second = "and continue here.";
+        let third = "Next sentence.";
+        let commit = |start, text| {
+            Update::commit(
+                start,
+                start + 2 * FRAME,
+                text,
+                Some(BoundaryReason::Pause),
+                SegmentStatus::Normal,
+            )
+        };
+        reader.observe(&commit(0, first));
+        reader.observe(&commit(2 * FRAME, second));
+        reader.observe(&Update::preview(4 * FRAME, 5 * FRAME, third));
+        assert_eq!(reader.sent_early(), 1, "{first}");
+        assert!(reader.wait_active(Duration::from_secs(2)));
+        reader.observe(&commit(4 * FRAME, third));
+        let raw = format!("{first} {second} {third}");
+        assert_eq!(reader.apply(&raw), (raw, CorrectionStatus::Ok));
+        reader.close()?;
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [format!("{first} {second}"), third.to_owned()]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_boundary_needs_a_preview_and_confirmation_after_a_path() -> Result<(), SessionError> {
+    for (preview, final_text) in [
+        (None, "Next sentence."),
+        (Some("Next sentence"), "next sentence."),
+        (Some("Next sentence"), "Next src/lib.rs."),
+    ] {
+        let backend = Arc::new(FnBackend(
+            |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                Ok((format!("({raw})"), CorrectionStatus::Ok))
+            },
+        ));
+        let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex)?;
+        for (start, text) in [(0, "Open src/main.rs"), (FRAME, "and continue here.")] {
+            reader.observe(&Update::commit(
+                start,
+                start + FRAME,
+                text,
+                Some(BoundaryReason::Pause),
+                SegmentStatus::Normal,
+            ));
+        }
+        if let Some(text) = preview {
+            reader.observe(&Update::preview(2 * FRAME, 3 * FRAME, text));
+            assert!(reader.wait_active(Duration::from_secs(2)));
+        }
+        assert_eq!(reader.sent_early(), usize::from(preview.is_some()));
+        reader.observe(&Update::commit(
+            2 * FRAME,
+            4 * FRAME,
+            final_text,
+            Some(BoundaryReason::Release),
+            SegmentStatus::Normal,
+        ));
+        let raw = format!("Open src/main.rs and continue here. {final_text}");
+        assert_eq!(
+            reader.apply(&raw),
+            (format!("({raw})"), CorrectionStatus::Ok)
+        );
+        reader.close()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn earlier_pending_literal_blocks_crossing_across_clean_trailing_segment()
 -> Result<(), SessionError> {
     for (first, second, third) in [
         ("He said \"hello", "and then left.", "Next sentence here."),
         ("Run `cargo", "test now.", "Next sentence here."),
+        (
+            "Read src/main.rs then «read “this”",
+            "before leaving.",
+            "Next sentence here.",
+        ),
+        (
+            "Write user@example.org and `use",
+            "this command.",
+            "Next sentence here.",
+        ),
+        (
+            "Visit example.org",
+            "and open src/main.rs now.",
+            "Next sentence here.",
+        ),
+        (
+            "Open src/main.rs",
+            "and continue here...",
+            "Next sentence here.",
+        ),
+        ("Open src/main.rs", "version 5.2.", "Next sentence here."),
     ] {
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let calls_ref = Arc::clone(&calls);
