@@ -385,12 +385,71 @@ fn progressive_lookahead_reuses_stable_prefix_and_replaces_at_most_once() -> Res
     assert_eq!(counters.prefix_reused, 1);
     assert_eq!(counters.prefix_rejected, 1);
     if let Ok(guard) = calls.lock() {
+        // The third opening sentence is never sent on its own. Corrections of
+        // whole previews, made in case of a release, are not lookahead jobs.
+        let blocks = [
+            "Text here.",
+            "Text here, now longer.",
+            "Third choice.",
+            "Confirmed ending.",
+        ];
+        let sent: Vec<_> = guard
+            .iter()
+            .filter(|call| blocks.contains(&call.as_str()))
+            .collect();
         assert_eq!(
-            *guard,
-            vec!["Text here.", "Text here, now longer.", "Confirmed ending."]
+            sent,
+            ["Text here.", "Text here, now longer.", "Confirmed ending."]
         );
     }
     reader.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_preview_correction_is_used_only_for_the_identical_final_block() -> Result<(), SessionError> {
+    // Earlier commit, last preview, last commit, whether the preview is corrected
+    // and whether its correction serves the final text.
+    for (earlier, preview, last, anticipated, reused) in [
+        (None, "Text here.", "Text here.", true, true),
+        (Some("First part"), "ends here.", "ends here.", true, true),
+        (None, "Text here.", "Text there.", true, false),
+        (None, "Text here", "Text here", false, false),
+    ] {
+        let (sent, calls) = std::sync::mpsc::channel();
+        let sent = Mutex::new(sent);
+        let backend = Arc::new(FnBackend(
+            move |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                if let Ok(sent) = sent.lock() {
+                    let _ = sent.send(raw.to_owned());
+                }
+                Ok((format!("({raw})"), CorrectionStatus::Ok))
+            },
+        ));
+        let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex)?;
+        let commit = |start, end, text, reason| {
+            Update::commit(start, end, text, Some(reason), SegmentStatus::Normal)
+        };
+        if let Some(text) = earlier {
+            reader.observe(&commit(0, 320, text, BoundaryReason::Pause));
+        }
+        reader.observe(&Update::preview(320, 640, preview));
+        let block = |text: &str| earlier.map_or(text.to_owned(), |first| format!("{first} {text}"));
+        if anticipated {
+            let call = calls.recv_timeout(Duration::from_secs(2));
+            assert_eq!(call, Ok(block(preview)), "no correction before the commit");
+        }
+        reader.observe(&commit(320, 960, last, BoundaryReason::Release));
+        let raw = block(last);
+        assert_eq!(
+            reader.apply(&raw),
+            (format!("({raw})"), CorrectionStatus::Ok)
+        );
+        assert_eq!(reader.sent_early(), 0);
+        reader.close()?;
+        let after: Vec<_> = calls.try_iter().collect();
+        assert_eq!(after, if reused { vec![] } else { vec![raw] });
+    }
     Ok(())
 }
 
