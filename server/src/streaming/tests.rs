@@ -231,6 +231,40 @@ fn preview_cadence_and_backlog_suppression() -> Result<(), StreamError> {
 }
 
 #[test]
+fn each_due_preview_uses_new_audio_and_a_cut_wins_over_the_last_preview() -> Result<(), StreamError>
+{
+    let frame = pcm_sample(800, FRAME);
+    for (interval, count, input_ms) in [(480, 20, 95_640), (720, 14, 68_280), (960, 11, 54_600)] {
+        let mut cfg = StreamConfig::new(segmenter(Policy::Fixed)?);
+        cfg.first_preview_ms = Some(240);
+        cfg.preview_ms = interval;
+        let mut calls = Vec::new();
+        let mut updates = Vec::new();
+        let mut processor = StreamProcessor::new(
+            cfg,
+            FnRecognizer(|buf: &[u8], final_decode| {
+                calls.push((buf.len() / 2, final_decode));
+                Ok(DecodedSegment::normal("same words"))
+            }),
+        )?;
+        for _ in 0..(9 * RATE / FRAME) {
+            processor.push_packet(&frame, true, None, |u| updates.push(u))?;
+            processor.push_packet(&[], true, None, |u| updates.push(u))?;
+        }
+        assert_eq!(calls.len(), count);
+        assert_eq!(updates.len(), count);
+        assert_eq!(calls.first(), Some(&(12 * FRAME, false)));
+        assert_eq!(calls.last(), Some(&(9 * RATE, true)));
+        assert!(calls.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(
+            calls.iter().map(|(n, _)| n).sum::<usize>(),
+            input_ms * RATE / 1000
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn quiet_frames_keep_the_preview_that_can_confirm_a_sentence() -> Result<(), StreamError> {
     // At 2,640 ms the proofreader can see a sentence for the first time.
     // It needs the 3,120 ms preview to confirm it before release at 3,500 ms.

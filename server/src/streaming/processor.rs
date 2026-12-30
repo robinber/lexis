@@ -60,7 +60,6 @@ pub struct StreamProcessor<R: SegmentRecognizer> {
     quiet_tail: usize,
     pending: Vec<u8>,
     last_end: Option<usize>,
-    last_text: String,
     previous_boundary: Option<BoundaryReason>,
     state: StreamState,
 }
@@ -88,7 +87,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             quiet_tail: ms_to_samples(config.quiet_tail_ms),
             pending: Vec::with_capacity(FRAME_BYTES * 2),
             last_end: None,
-            last_text: String::new(),
             previous_boundary: None,
             state: StreamState::Active,
         })
@@ -109,7 +107,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         self.pending.clear();
         self.segmenter.reset();
         self.last_end = None;
-        self.last_text.clear();
     }
 
     /// Discard all pending audio and prevent any further previews or commits.
@@ -129,9 +126,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         if !self.segmenter.nonzero() {
             return Ok(Some(String::new()));
         }
-        if self.last_end == Some(self.segmenter.end()) {
-            return Ok(Some(self.last_text.clone()));
-        }
         let decoded = self.recognizer.decode(self.segmenter.buffer(), false)?;
         if !decoded.valid {
             return Ok(None);
@@ -140,6 +134,7 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
     }
 
     fn preview_due(&self) -> bool {
+        // A positive interval guarantees new audio since the previous attempt.
         let anchor = self.last_end.unwrap_or(self.segmenter.start());
         self.segmenter.end().saturating_sub(anchor) >= self.next_interval
     }
@@ -202,7 +197,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         self.previous_boundary = Some(boundary);
         self.segmenter.reset();
         self.last_end = None;
-        self.last_text.clear();
         Ok(())
     }
 
@@ -284,7 +278,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             let end = self.segmenter.end();
             self.last_end = Some(end);
             if let Some(text) = preview {
-                self.last_text = text.clone();
                 emit(Update::preview(self.segmenter.start(), end, text));
             }
         }
