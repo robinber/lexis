@@ -1,6 +1,7 @@
 // Cohere Transcribe 2.0 using the pinned llama.cpp encoder-decoder API.
 // The prompt layout and draft verification follow the exported model.
 #include "lexis_cohere.h"
+#include "cohere_prefix.hpp"
 #include "backend.hpp"
 #include "cohere_terms.hpp"
 #include "context_biasing.h"
@@ -189,7 +190,7 @@ struct lexis_cohere {
     std::vector<std::string> bias_terms;
     std::array<float, 3> bias_scores{};
     std::vector<float> cached_pcm;
-    Tokens prefix;
+    lexis::cohere::PrefixCache prefix_cache;
     Tokens tokens;
     std::string text;
 
@@ -236,9 +237,9 @@ struct lexis_cohere {
     }
 
     void reset() {
+        prefix_cache.clear();
         clear_bias();
         cached_pcm.clear();
-        prefix.clear();
         tokens.clear();
         text.clear();
         llama_synchronize(ctx.get());
@@ -429,7 +430,9 @@ struct lexis_cohere {
             })) {
             lexis::fail(LEXIS_INVALID, "Expected normalized mono PCM");
         }
-        prefix = make_prefix(model.get(), req.context, req.mode, req.language, req.max_tokens);
+        const auto & prefix = prefix_cache.get(req, [&] {
+            return make_prefix(model.get(), req.context, req.mode, req.language, req.max_tokens);
+        });
         const auto * vocab = llama_model_get_vocab(model.get());
         const auto vocab_size = llama_vocab_n_tokens(vocab);
         if (vocab_size <= 0) lexis::fail(LEXIS_ERROR, "Empty Cohere vocabulary");

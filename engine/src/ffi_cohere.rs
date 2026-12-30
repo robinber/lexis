@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_int, c_void},
+    ffi::{CString, c_char, c_int, c_void},
     fmt,
     path::Path,
     ptr::{self, NonNull},
@@ -94,10 +94,30 @@ fn native_limits() -> Limits {
     limits
 }
 
+fn replacement_terms(
+    current: &[CString],
+    terms: &[&str],
+) -> Result<Option<Vec<CString>>, EngineError> {
+    if current.len() == terms.len()
+        && current
+            .iter()
+            .zip(terms)
+            .all(|(stored, term)| stored.as_bytes() == term.as_bytes())
+    {
+        return Ok(None);
+    }
+    terms
+        .iter()
+        .map(|term| c_string(term))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
 // NonNull is neither Send nor Sync. Only this owner releases the allocation.
 pub(crate) struct CohereHandle {
     raw: NonNull<c_void>,
     limits: Limits,
+    terms: Vec<CString>,
 }
 
 impl fmt::Debug for CohereHandle {
@@ -127,6 +147,7 @@ impl CohereHandle {
         Ok(Self {
             raw,
             limits: native_limits(),
+            terms: Vec::new(),
         })
     }
 
@@ -164,6 +185,8 @@ impl CohereHandle {
     }
 
     pub(crate) fn reset(&mut self) -> Result<(), EngineError> {
+        // Session boundaries discard vocabulary even if the native reset fails.
+        self.terms.clear();
         let mut error = ErrorBuffer::new();
         // SAFETY: Exclusive access to the live handle and distinct writable
         // error storage. No borrowed result from a previous call survives.
@@ -184,13 +207,11 @@ impl CohereHandle {
             .map(i32::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| EngineError::InvalidInput("draft"))?;
-        let terms = req
-            .bias
-            .terms
-            .iter()
-            .map(|term| c_string(term))
-            .collect::<Result<Vec<_>, _>>()?;
-        let term_ptrs: Vec<_> = terms.iter().map(|term| term.as_ptr()).collect();
+        if let Some(terms) = replacement_terms(&self.terms, req.bias.terms)? {
+            self.terms = terms;
+        }
+        // Only the owning strings are cached. Pointers stay local to this call.
+        let term_ptrs: Vec<_> = self.terms.iter().map(|term| term.as_ptr()).collect();
         let request = Request {
             pcm: req.pcm.as_ptr(),
             samples: req.pcm.len(),
@@ -284,7 +305,32 @@ impl Drop for CohereHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::native_limits;
+    use super::{EngineError, native_limits, replacement_terms};
+
+    #[test]
+    fn only_identical_ordered_terms_reuse_the_session_dictionary() -> Result<(), EngineError> {
+        let terms = ["alpha", "bé"];
+        let mut current = replacement_terms(&[], &terms)?.expect("first dictionary");
+        let same = String::from("alpha");
+        assert!(replacement_terms(&current, &[&same, "bé"])?.is_none());
+
+        for changed in [&["Alpha", "bé"][..], &["bé", "alpha"], &["alpha"], &[]] {
+            let next = replacement_terms(&current, changed)?.expect("different dictionary");
+            assert!(
+                next.iter()
+                    .map(|s| s.as_bytes())
+                    .eq(changed.iter().map(|s| s.as_bytes()))
+            );
+            assert_eq!(replacement_terms(&next, &terms)?, Some(current.clone()));
+        }
+        assert_eq!(
+            replacement_terms(&current, &["alpha", "b\0é"]),
+            Err(EngineError::InvalidInput("embedded NUL"))
+        );
+        current.clear();
+        assert!(replacement_terms(&current, &terms)?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn the_native_build_reports_usable_limits() {
