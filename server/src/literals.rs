@@ -173,13 +173,28 @@ fn match_path_or_address(text: &str, chars: &[(usize, char)], start: usize) -> O
     } else {
         start
     };
-    while char_at(chars, end).is_some_and(|ch| {
-        token_char(ch) || (scheme.is_some() && matches!(ch, ':' | '?' | '&' | '=' | '#'))
-    }) {
+    let mut parentheses = 0_usize;
+    while let Some(ch) = char_at(chars, end) {
+        if scheme.is_some() {
+            match ch {
+                '(' => parentheses += 1,
+                ')' if parentheses > 0 => parentheses -= 1,
+                ':' | '?' | '&' | '=' | '#' | '!' | '$' | '\'' | '*' | ',' | ';' => {}
+                _ if !token_char(ch) => break,
+                _ => {}
+            }
+        } else if !token_char(ch) {
+            break;
+        }
         end += 1;
     }
-    // Leave sentence punctuation free to change, including a final question mark.
-    while end > start && matches!(char_at(chars, end - 1), Some('.' | '?' | ':')) {
+    // Keep punctuation inside a URL, but leave sentence punctuation editable.
+    while end > start
+        && matches!(
+            char_at(chars, end - 1),
+            Some('.' | '?' | ':' | ',' | ';' | '!' | '\'')
+        )
+    {
         end -= 1;
     }
     let token = text.get(begin..byte_offset(text, chars, end))?;

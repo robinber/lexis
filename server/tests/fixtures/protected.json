@@ -1,5 +1,26 @@
 [
   {
+    "raw": "read (https://example.org/a_(b))",
+    "literals": ["https://example.org/a_(b)"],
+    "accepted": "Read https://example.org/a_(b).",
+    "rejected": ["Read https://example.org/a_(c)."]
+  },
+  {
+    "raw": "see https://example.org/a;b?tags=red,green.",
+    "literals": ["https://example.org/a;b?tags=red,green"],
+    "accepted": "See https://example.org/a;b?tags=red,green, then continue.",
+    "rejected": [
+      "See https://example.org/a;c?tags=red,green.",
+      "See https://example.org/a;b?tags=red,blue."
+    ]
+  },
+  {
+    "raw": "try https://example.org/path!part?q=one;two",
+    "literals": ["https://example.org/path!part?q=one;two"],
+    "accepted": "Try https://example.org/path!part?q=one;two!",
+    "rejected": ["Try https://example.org/path!part?q=one;three."]
+  },
+  {
     "raw": "open src/main.rs, then mail user+build@example.org",
     "literals": ["src/main.rs", "user+build@example.org"],
     "accepted": "Open (src/main.rs). Then mail <user+build@example.org>!",
