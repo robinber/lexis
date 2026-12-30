@@ -1,5 +1,80 @@
 [
   {
+    "raw": "open src/main.rs, then mail user+build@example.org",
+    "literals": ["src/main.rs", "user+build@example.org"],
+    "accepted": "Open (src/main.rs). Then mail <user+build@example.org>!",
+    "rejected": [
+      "Open src/lib.rs, then mail user+build@example.org.",
+      "Open src/main.rs, then mail userbuild@example.org.",
+      "Open src/main.rs, then mail user+build@example.com.",
+      "Mail user+build@example.org, then open src/main.rs.",
+      "Open src/main.rs, then mail user+build@example.org and user+build@example.org."
+    ]
+  },
+  {
+    "raw": "see ../src/a+b.rs, ./configure and ~/.config/tool",
+    "literals": ["../src/a+b.rs", "./configure", "~/.config/tool"],
+    "accepted": "See ../src/a+b.rs, ./configure and ~/.config/tool.",
+    "rejected": [
+      "See ./src/a+b.rs, ./configure and ~/.config/tool.",
+      "See ../src/ab.rs, ./configure and ~/.config/tool.",
+      "See ../src/a+b.rs, ./configure and ~/config/tool."
+    ]
+  },
+  {
+    "raw": "mail v1.2+qa@sub.example.org, read src/v2.0/main.test.rs and run /agent:sync 3",
+    "literals": ["v1.2+qa@sub.example.org", "src/v2.0/main.test.rs", "/agent:sync", "3"],
+    "accepted": "Mail v1.2+qa@sub.example.org. Read src/v2.0/main.test.rs, then run /agent:sync 3.",
+    "rejected": [
+      "Mail v1.2+qa@other.example.org, read src/v2.0/main.test.rs and run /agent:sync 3.",
+      "Mail v1.2+qa@sub.example.org, read dst/v2.0/main.test.rs and run /agent:sync 3.",
+      "Mail v1.2+qa@sub.example.org, read src/v2.0/main.test.rs and run /agent:stop 3."
+    ]
+  },
+  {
+    "raw": "try https://example.org:8080/a+b?q=one%20two&v=1#test",
+    "literals": ["https://example.org:8080/a+b?q=one%20two&v=1#test"],
+    "accepted": "Try <https://example.org:8080/a+b?q=one%20two&v=1#test>.",
+    "rejected": [
+      "Try https://example.org:8080/a+b?q=one%20two&v=1#other.",
+      "Try https://example.org:8080/ab?q=one%20two&v=1#test.",
+      "Try http://example.org:8080/a+b?q=one%20two&v=1#test."
+    ]
+  },
+  {
+    "raw": "see ../build/ and /tmp/logs/",
+    "literals": ["../build/", "/tmp/logs/"],
+    "accepted": "See ../build/ and /tmp/logs/.",
+    "rejected": ["See ./build/ and /tmp/logs/.", "See ../build/ and /tmp/logs."]
+  },
+  {
+    "raw": "open C:\\Build\\test_3.rs then /tmp/a+b.toml",
+    "literals": ["C:\\Build\\test_3.rs", "/tmp/a+b.toml"],
+    "accepted": "Open C:\\Build\\test_3.rs, then /tmp/a+b.toml?",
+    "rejected": [
+      "Open D:\\Build\\test_3.rs then /tmp/a+b.toml.",
+      "Open C:\\Build\\test_3.rs then /tmp/a+c.toml."
+    ]
+  },
+  {
+    "raw": "see re\u0301sume\u0301/été.rs and a.b+test@équipe.example",
+    "literals": ["re\u0301sume\u0301/été.rs", "a.b+test@équipe.example"],
+    "accepted": "See «re\u0301sume\u0301/été.rs» and a.b+test@équipe.example.",
+    "rejected": ["See résumé/été.rs and a.b+test@équipe.example.", "See re\u0301sume\u0301/été.rs and a+b.test@équipe.example."]
+  },
+  {
+    "raw": "5/2.5 and /a:b with v1.2 and /cmd. See HTTP://example.org/a?",
+    "literals": ["5", "2.5", "/a:b", "v1.2", "/cmd", "HTTP://example.org/a"],
+    "accepted": "5 / 2.5, /a:b, v1.2, /cmd, HTTP://example.org/a.",
+    "rejected": ["5/2.5 and /a:b with v1.3 and /cmd. See HTTP://example.org/a?"]
+  },
+  {
+    "raw": "et/ou. yes/no? @user. user@site. node.name",
+    "literals": [],
+    "accepted": "Either or neither.",
+    "rejected": ["Try src/main.rs.", "Mail user@example.org."]
+  },
+  {
     "raw": "用/doc继续",
     "literals": ["/doc"],
     "accepted": "请用/doc继续操作。",

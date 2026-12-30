@@ -1,4 +1,7 @@
 [
+  ["Open src/main.rs.", "Open src/lib.rs."],
+  ["Mail user+build@example.org.", "Mail user@example.org."],
+  ["See https://example.org/a+b?q=one.", "See https://example.org/a+b?q=two."],
   ["执行/build-東京", "执行/build-大阪"],
   ["执行/build_東京", "执行/build_大阪"],
   ["Lancer /build-東京", "Lancer /build-大阪"],

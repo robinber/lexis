@@ -1,8 +1,7 @@
 //! Ordered literal values that proofreading must leave unchanged.
 //!
-//! Numbers, versions and slash commands are compared in their original
-//! spelling and order. Classification relies on Unicode properties so the
-//! rules hold in any script.
+//! Compare numbers, versions, commands, paths and addresses in their original
+//! spelling and order.
 
 use icu_properties::{CodePointMapData, props::LineBreak};
 
@@ -12,13 +11,14 @@ use crate::text::{is_decimal, is_letter, is_mark, is_word};
 /// order.
 ///
 /// Recognized categories, in exact alternation priority order:
-/// 1. Slash commands and chained command paths
+/// 1. Explicit paths, addresses and slash commands (longest span first)
 /// 2. Pre-release or build-tagged versions
 /// 3. Versions prefixed with `v` or `V`
 /// 4. Signed, decimal, or scientific numbers, including Arabic separators
 #[must_use]
 pub fn extract_literals(text: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let has_paths_or_addresses = text.contains(['/', '\\', '@']);
     let mut results = Vec::new();
     let mut index = 0;
 
@@ -28,7 +28,13 @@ pub fn extract_literals(text: &str) -> Vec<&str> {
             .and_then(|prev| chars.get(prev))
             .is_some_and(|&(_, ch)| is_literal_neighbor(ch));
 
+        let technical = if has_paths_or_addresses {
+            match_path_or_address(text, &chars, index)
+        } else {
+            None
+        };
         let matched_end = match_command_chain(&chars, index, prev_is_word)
+            .max(technical)
             .or_else(|| match_tagged_version(&chars, index, prev_is_word))
             .or_else(|| match_prefixed_version(&chars, index, prev_is_word))
             .or_else(|| match_number(&chars, index, prev_is_word));
@@ -48,7 +54,7 @@ pub fn extract_literals(text: &str) -> Vec<&str> {
     results
 }
 
-/// Compare numbers, versions, and slash commands in their original spelling and order.
+/// Compare protected values in their original spelling and order.
 #[must_use]
 pub fn preserves_literals(raw: &str, text: &str) -> bool {
     extract_literals(raw) == extract_literals(text)
@@ -91,6 +97,94 @@ fn follows_compact_text(chars: &[(usize, char)], start: usize) -> bool {
         .checked_sub(1)
         .and_then(|i| char_at(chars, i))
         .is_some_and(compact_letter)
+}
+
+fn token_char(ch: char) -> bool {
+    is_word(ch) || is_mark(ch) || matches!(ch, '-' | '+' | '.' | '@' | '%' | '~' | '/' | '\\')
+}
+
+fn email_address(token: &str) -> bool {
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    let Some((_, suffix)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    !local.contains(['/', '\\'])
+        && local.split('.').all(|part| part.chars().any(is_word))
+        && suffix.chars().any(is_letter)
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|ch| is_letter(ch) || is_decimal(ch) || is_mark(ch) || ch == '-')
+        })
+}
+
+fn explicit_path(token: &str) -> bool {
+    // Test the final component while keeping any directory separator in the span.
+    let Some((parent, name)) = token.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']) else {
+        return false;
+    };
+    // Keep commands embedded in compact text under the existing command rules.
+    if token.starts_with(compact_letter) || token.contains("//") || !name.chars().any(is_word) {
+        return false;
+    }
+    if token.starts_with('/') || matches!(token.split(['/', '\\']).next(), Some("." | ".." | "~")) {
+        return true;
+    }
+    // A bare slash between words or digits can be ordinary prose or a ratio.
+    !parent.is_empty()
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.chars().any(is_letter))
+}
+
+// Inspect each candidate only at its left edge. Embedded numbers and versions
+// belong to a recognized token. Otherwise the ordinary matchers still see them.
+fn match_path_or_address(text: &str, chars: &[(usize, char)], start: usize) -> Option<usize> {
+    let first = char_at(chars, start)?;
+    if !token_char(first)
+        || start
+            .checked_sub(1)
+            .and_then(|i| char_at(chars, i))
+            .is_some_and(token_char)
+    {
+        return None;
+    }
+    let begin = byte_offset(text, chars, start);
+    let rest = text.get(begin..)?;
+    let scheme = ["https://", "http://"].into_iter().find(|scheme| {
+        rest.get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    });
+    let drive = first.is_ascii_alphabetic()
+        && char_at(chars, start + 1) == Some(':')
+        && matches!(char_at(chars, start + 2), Some('/' | '\\'));
+    // Both prefixes are ASCII, so their byte lengths are character counts.
+    let mut end = if let Some(scheme) = scheme {
+        let host = start + scheme.len();
+        char_at(chars, host).filter(|&ch| is_word(ch))?;
+        host
+    } else if drive {
+        start + 3
+    } else {
+        start
+    };
+    while char_at(chars, end).is_some_and(|ch| {
+        token_char(ch) || (scheme.is_some() && matches!(ch, ':' | '?' | '&' | '=' | '#'))
+    }) {
+        end += 1;
+    }
+    // Leave sentence punctuation free to change, including a final question mark.
+    while end > start && matches!(char_at(chars, end - 1), Some('.' | '?' | ':')) {
+        end -= 1;
+    }
+    let token = text.get(begin..byte_offset(text, chars, end))?;
+    (scheme.is_some() || (drive && end > start + 3) || email_address(token) || explicit_path(token))
+        .then_some(end)
 }
 
 // Keep marks attached without normalization. Only a marker embedded in
