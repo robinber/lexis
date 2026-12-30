@@ -166,11 +166,7 @@ async fn open_session<'a>(
     json: bool,
     preview_display: PreviewDisplay,
     request: &'a Value,
-    mut mic: Option<&mut MicChild>,
 ) -> Result<Session<'a>> {
-    if let Some(mic) = mic.as_deref_mut() {
-        mic.ensure_running()?;
-    }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SERVER_EVENT_BYTES))
         .max_frame_size(Some(MAX_SERVER_EVENT_BYTES));
@@ -192,9 +188,6 @@ async fn open_session<'a>(
         last_send: None,
         first_preview: None,
     };
-    if let Some(mic) = mic {
-        mic.ensure_running()?;
-    }
     session.send(Message::text(request.to_string())).await?;
     let opened = timeout(WAIT, session.receive())
         .await
@@ -222,50 +215,25 @@ async fn open_session<'a>(
 
 pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) -> Result<()> {
     let mut signals = StopSignals::new()?;
-    // Start FFmpeg before opening the WebSocket so missing FFmpeg or an invalid
-    // device fails without claiming the server's exclusive slot.
-    let mut mic = if wav.is_none() {
-        Some(MicChild::spawn(args.device)?)
-    } else {
-        None
-    };
+    if wav.is_none() {
+        MicChild::probe(WAIT, signals.recv_unit()).await?;
+    }
 
-    let open_result = tokio::select! {
+    let mut session = tokio::select! {
         biased;
         sig = signals.recv() => {
             sig?;
-            Err(anyhow::anyhow!("dictation interrupted"))
+            bail!("dictation interrupted");
         }
-        res = open_session(
-            &args.url,
-            args.json,
-            args.preview_display,
-            request,
-            mic.as_mut(),
-        ) => res,
-    };
-    let mut session = match open_result {
-        Ok(session) => session,
-        Err(err) => {
-            if let Some(mut mic) = mic.take() {
-                drop(mic.audio);
-                return finish_child(Err(err), &mut mic.child, WAIT, signals.recv_unit()).await;
-            }
-            return Err(err);
-        }
+        res = open_session(&args.url, args.json, args.preview_display, request) => res?,
     };
 
-    match (wav, mic.take()) {
-        (Some(pcm), _) => session.capture(pcm, true, &mut signals).await?,
-        (None, Some(mut mic)) => {
-            let result = match mic.audio.take() {
-                Some(mut audio) => session.capture(&mut audio, false, &mut signals).await,
-                None => Err(anyhow::anyhow!("FFmpeg output unavailable")),
-            };
-            // `audio` is already dropped here so FFmpeg's stdout pipe closes before cleanup.
-            finish_child(result, &mut mic.child, WAIT, signals.recv_unit()).await?;
-        }
-        (None, None) => bail!("FFmpeg output unavailable"),
+    if let Some(pcm) = wav {
+        session.capture(pcm, true, &mut signals).await?;
+    } else {
+        let MicChild { mut child, audio } = MicChild::spawn(args.device)?;
+        let result = session.capture(audio, false, &mut signals).await;
+        finish_child(result, &mut child, WAIT, signals.recv_unit()).await?;
     }
 
     let finish = async {

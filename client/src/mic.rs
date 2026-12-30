@@ -4,25 +4,60 @@ use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use lexis_protocol::SAMPLE_RATE;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 
 pub(crate) struct MicChild {
     pub(crate) child: Child,
-    pub(crate) audio: Option<ChildStdout>,
+    pub(crate) audio: ChildStdout,
+}
+
+fn ffmpeg() -> Command {
+    let mut command = Command::new("ffmpeg");
+    // The CLI owns Ctrl+C and stops the recorder explicitly.
+    #[cfg(unix)]
+    command.process_group(0);
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    command
 }
 
 impl MicChild {
+    /// Catch a missing executable before claiming the server's exclusive slot.
+    pub(crate) async fn probe(
+        wait: Duration,
+        interrupt: impl Future<Output = io::Result<()>>,
+    ) -> Result<()> {
+        let mut child = ffmpeg()
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("could not start FFmpeg")?;
+        let result = async {
+            tokio::select! {
+                biased;
+                signal = interrupt => {
+                    signal?;
+                    bail!("dictation interrupted");
+                }
+                waited = timeout(wait, child.wait()) => {
+                    let status = waited.context("FFmpeg check timed out")?
+                        .context("could not wait for FFmpeg")?;
+                    ensure!(status.success(), "FFmpeg check failed ({status})");
+                    Ok(())
+                }
+            }
+        }
+        .await;
+        finish_child(result, &mut child, wait, std::future::pending()).await
+    }
+
     pub(crate) fn spawn(device: Option<u16>) -> Result<Self> {
         let source = device.map_or_else(|| ":default".to_owned(), |d| format!(":{d}"));
         let sample_rate = SAMPLE_RATE.to_string();
-        let mut command = Command::new("ffmpeg");
-        // Ctrl+C belongs to the CLI. Keep ffmpeg alive until the last read completes.
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command
+        let mut child = ffmpeg()
             .args([
                 "-nostdin",
                 "-loglevel",
@@ -42,27 +77,11 @@ impl MicChild {
                 "1",
                 "pipe:1",
             ])
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .context("could not start FFmpeg for microphone capture")?;
         let audio = child.stdout.take().context("FFmpeg output unavailable")?;
-        Ok(Self {
-            child,
-            audio: Some(audio),
-        })
-    }
-
-    pub(crate) fn ensure_running(&mut self) -> Result<()> {
-        if let Some(status) = self
-            .child
-            .try_wait()
-            .context("could not check FFmpeg status")?
-        {
-            bail!("FFmpeg exited before opening session ({status})");
-        }
-        Ok(())
+        Ok(Self { child, audio })
     }
 }
 

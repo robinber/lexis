@@ -14,7 +14,12 @@ These commands use the container created by
 ./scripts/lexis --wav /path/to/dictation.wav --term Tailscale --term /doc --json
 ```
 
-The first two commands use the Mac microphone through FFmpeg and AVFoundation. Wait for “Microphone active.” Speak, then press **Ctrl+C** to finish. Microphone capture stops cleanly at the 30-minute limit. Pressing **Ctrl+C** a second time, sending `SIGTERM`/`SIGHUP`, or pressing **Ctrl+C** during `--wav` replay aborts immediately. The terminal shows previews. Once the client validates the full transcript, it prints it to standard output. The third command replays a 16 kHz mono PCM16 WAV file in real time.
+The first two commands use the Mac microphone through FFmpeg and AVFoundation.
+The CLI checks that FFmpeg runs before connecting. It opens the microphone
+only after the server accepts the session and confirms the requested settings.
+A device failure at that point closes the session.
+
+Wait for “Microphone active.” Speak, then press **Ctrl+C** to finish. Microphone capture stops cleanly at the 30-minute limit. Pressing **Ctrl+C** a second time, sending `SIGTERM`/`SIGHUP`, or pressing **Ctrl+C** during `--wav` replay aborts immediately. The terminal shows previews. Once the client validates the full transcript, it prints it to standard output. The third command replays a 16 kHz mono PCM16 WAV file in real time.
 
 You can also open [Dictate with Lexis.command](../scripts/Dictate%20with%20Lexis.command) from Finder. It uses the `codex` profile and the small example dictionary and displays the transcript in the terminal. To select a microphone by index, add `--device 0` to a microphone command. To list devices, run `ffmpeg -f avfoundation -list_devices true -i ""`.
 
