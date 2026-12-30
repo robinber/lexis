@@ -143,6 +143,231 @@ fn speculative_split_retains_committed_separator_and_utf8_tail() -> Result<(), B
 }
 
 #[test]
+fn oversized_final_block_retries_the_middle_sentence_break_once() -> Result<(), Box<dyn Error>> {
+    let mut cases: Vec<[String; 4]> =
+        serde_json::from_str(include_str!("../../tests/fixtures/assembly.json"))?;
+    cases.push([
+        "space".into(),
+        "First sentence. Second sentence.".into(),
+        " ".into(),
+        "Third sentence. Last sentence.".into(),
+    ]);
+    for [join, prefix, separator, tail] in cases {
+        let raw = format!("{prefix}{separator}{tail}");
+        let capacity = prefix.len().max(tail.len());
+        let mut data = language::test_pack();
+        data["join"] = join.into();
+        let pack = Arc::new(LanguagePack::parse(&serde_json::to_vec(&data)?)?);
+        for preview in [false, true] {
+            let (sent, calls) = std::sync::mpsc::channel();
+            let backend = Arc::new(FnBackend(
+                move |text: &str,
+                      terms: &[String],
+                      profile: WritingProfile,
+                      _: &CorrectionContext<'_>| {
+                    assert_eq!(profile, WritingProfile::Codex);
+                    assert_eq!(terms, ["term"]);
+                    assert!(sent.send(text.to_owned()).is_ok());
+                    if text.len() > capacity {
+                        return Ok((String::new(), CorrectionStatus::ContextTooLong));
+                    }
+                    Ok((format!("({text})"), CorrectionStatus::Ok))
+                },
+            ));
+            let window = Arc::new(CorrectionWindow::with_system_clock(backend));
+            let mut reader = Proofreader::new(
+                Arc::clone(&window),
+                vec!["term".into()],
+                WritingProfile::Codex,
+                Arc::clone(&pack),
+            )?;
+            if preview {
+                reader.observe(&Update::preview(0, FRAME, &raw));
+            }
+            reader.observe(&Update::commit(
+                0,
+                2 * FRAME,
+                &raw,
+                Some(BoundaryReason::Release),
+                SegmentStatus::Normal,
+            ));
+            window.release();
+            assert_eq!(
+                reader.apply(&raw),
+                (
+                    format!("({prefix}){separator}({tail})"),
+                    CorrectionStatus::Ok
+                )
+            );
+            reader.close()?;
+            assert_eq!(reader.sent_early(), 0);
+            assert_eq!(
+                calls.try_iter().collect::<Vec<_>>(),
+                [raw.as_str(), prefix.as_str(), tail.as_str()]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_final_block_respects_session_deadline_and_cancellation() -> Result<(), Box<dyn Error>>
+{
+    let raw = "First sentence. Second sentence.";
+    let release_ms = u64::try_from(release().as_millis())?;
+    for cancel in [false, true] {
+        let gate = Arc::new(std::sync::OnceLock::<Arc<CancelGate>>::new());
+        let worker_gate = Arc::clone(&gate);
+        let clock = Arc::new(FakeClock::new(0));
+        let worker_clock = Arc::clone(&clock);
+        let (sent, calls) = std::sync::mpsc::channel();
+        let backend = Arc::new(FnBackend(
+            move |text: &str, _: &[String], _: WritingProfile, ctx: &CorrectionContext<'_>| {
+                assert!(sent.send(text.to_owned()).is_ok());
+                assert_eq!(ctx.deadline(), Some(release()));
+                if text == raw {
+                    worker_clock.set_ms(1);
+                    return Ok((String::new(), CorrectionStatus::ContextTooLong));
+                }
+                if cancel {
+                    worker_gate
+                        .get()
+                        .ok_or_else(|| ProofreadError::new("missing gate"))?
+                        .cancel();
+                } else {
+                    worker_clock.set_ms(release_ms);
+                }
+                Ok((format!("({text})"), CorrectionStatus::Ok))
+            },
+        ));
+        let mut config = SessionConfig::new("budget");
+        config.correction = true;
+        let mut session = open_session(
+            config,
+            &BTreeMap::new(),
+            |_, _, _| Ok(ConstDecoder(DecodedSegment::normal(raw))),
+            Some(backend),
+            clock,
+            Arc::new(Tracer::disabled()),
+            |_| {},
+        )?;
+        assert!(
+            gate.set(session.window().ok_or("missing window")?.cancel_gate())
+                .is_ok()
+        );
+        session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), false, None, |_| {})?;
+        let mut events = Vec::new();
+        session.finish(None, |event| events.push(event))?;
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [raw, "First sentence."]
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Raw {text, ..} if text == raw))
+        );
+        if cancel {
+            assert!(matches!(
+                events.last(),
+                Some(SessionEvent::EndCancelled { .. })
+            ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::Final { .. }))
+            );
+        } else {
+            assert!(events.iter().any(|e| matches!(e,
+                SessionEvent::Final { text, status: CorrectionStatus::Incomplete, .. } if text == raw
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_final_block_keeps_the_whole_transcript_on_failure() -> Result<(), SessionError> {
+    let left = "First sentence. Second sentence.";
+    let right = "Third sentence. Last sentence.";
+    let raw = "First sentence. Second sentence. Third sentence. Last sentence.";
+    for (reject, status, count) in [
+        (raw, CorrectionStatus::Incomplete, 1),
+        (raw, CorrectionStatus::Invalid, 1),
+        (raw, CorrectionStatus::Unavailable, 1),
+        (left, CorrectionStatus::ContextTooLong, 2),
+        (right, CorrectionStatus::ContextTooLong, 3),
+        (right, CorrectionStatus::Invalid, 3),
+    ] {
+        let (sent, calls) = std::sync::mpsc::channel();
+        let backend = Arc::new(FnBackend(
+            move |text: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                assert!(sent.send(text.to_owned()).is_ok());
+                if text == reject {
+                    return Ok((String::new(), status));
+                }
+                if text == raw {
+                    return Ok((String::new(), CorrectionStatus::ContextTooLong));
+                }
+                Ok((format!("({text})"), CorrectionStatus::Ok))
+            },
+        ));
+        let mut reader = proofreader(backend, vec![], WritingProfile::Codex)?;
+        for (start, text) in [(0, left), (FRAME, right)] {
+            reader.observe(&Update::commit(
+                start,
+                start + FRAME,
+                text,
+                Some(BoundaryReason::Pause),
+                SegmentStatus::Normal,
+            ));
+        }
+        assert_eq!(reader.apply(raw), (raw.to_owned(), status));
+        reader.close()?;
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [raw, left, right][..count]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_early_block_is_never_retried() -> Result<(), SessionError> {
+    let (sent, calls) = std::sync::mpsc::channel();
+    let backend = Arc::new(FnBackend(
+        move |text: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+            assert!(sent.send(text.to_owned()).is_ok());
+            Ok((String::new(), CorrectionStatus::ContextTooLong))
+        },
+    ));
+    let mut reader = proofreader(backend, vec![], WritingProfile::Codex)?;
+    let first = "First sentence. Second sentence.";
+    let next = "Next words";
+    reader.observe(&Update::commit(
+        0,
+        FRAME,
+        first,
+        Some(BoundaryReason::Pause),
+        SegmentStatus::Normal,
+    ));
+    reader.observe(&Update::preview(FRAME, 2 * FRAME, next));
+    assert_eq!(reader.sent_early(), 1);
+    reader.observe(&Update::commit(
+        FRAME,
+        3 * FRAME,
+        next,
+        Some(BoundaryReason::Release),
+        SegmentStatus::Normal,
+    ));
+    let raw = format!("{first} {next}");
+    assert_eq!(reader.apply(&raw), (raw, CorrectionStatus::ContextTooLong));
+    reader.close()?;
+    assert_eq!(calls.try_iter().collect::<Vec<_>>(), [first]);
+    Ok(())
+}
+
+#[test]
 fn compact_commits_join_without_spaces_with_and_without_final_correction()
 -> Result<(), Box<dyn Error>> {
     let mut data = language::test_pack();
@@ -1108,6 +1333,15 @@ fn poisoned_backend_never_reentered_and_watched_abort_propagates_worker_panic_25
 
 #[test]
 fn compact_assembly_rejects_locally_valid_edits_that_merge_numbers() -> Result<(), Box<dyn Error>> {
+    check_compact_assembly(true)
+}
+
+#[test]
+fn oversized_final_block_rechecks_numbers_after_assembly() -> Result<(), Box<dyn Error>> {
+    check_compact_assembly(false)
+}
+
+fn check_compact_assembly(preview: bool) -> Result<(), Box<dyn Error>> {
     #[derive(Deserialize)]
     struct Example {
         raw: String,
@@ -1120,18 +1354,24 @@ fn compact_assembly_rejects_locally_valid_edits_that_merge_numbers() -> Result<(
     data["join"] = "compact".into();
     let pack = Arc::new(LanguagePack::parse(&serde_json::to_vec(&data)?)?);
     let replies = parts.clone();
+    let whole = raw.clone();
     let backend = Arc::new(FnBackend(
         move |text: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+            if !preview && text == whole {
+                return Ok((String::new(), CorrectionStatus::ContextTooLong));
+            }
             let idx = usize::from(!text.starts_with(&replies[0]));
             Ok((replies[idx].clone(), CorrectionStatus::Ok))
         },
     ));
     let window = Arc::new(CorrectionWindow::with_system_clock(backend));
     let mut reader = Proofreader::new(window, vec![], WritingProfile::Codex, pack)?;
-    for end in [FRAME, 2 * FRAME] {
-        reader.observe(&Update::preview(0, end, &raw));
+    if preview {
+        for end in [FRAME, 2 * FRAME] {
+            reader.observe(&Update::preview(0, end, &raw));
+        }
+        assert!(reader.wait_active(Duration::from_secs(2)));
     }
-    assert!(reader.wait_active(Duration::from_secs(2)));
     reader.observe(&Update::commit(
         0,
         3 * FRAME,

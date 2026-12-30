@@ -208,26 +208,38 @@ pub fn boundary(pack: &LanguagePack, left: &str, right: &str, committed: bool) -
         .any(|offset| offset == left.len() + separator.len())
 }
 
-/// Find the first interior sentence break with enough context on both sides.
-#[must_use]
-pub fn split<'a>(pack: &LanguagePack, text: &'a str) -> Option<Split<'a>> {
+fn interior_breaks(text: &str) -> impl Iterator<Item = usize> {
     SentenceSegmenter::new(Default::default())
         .segment_str(text)
         .skip(1)
-        .take_while(|&offset| offset < text.len())
-        .find_map(|offset| {
-            let (before, rest) = text.split_at_checked(offset)?;
-            let prefix = before.trim_end_matches(char::is_whitespace);
-            let mut chars = prefix.chars();
-            chars.next_back()?;
-            let body = chars.as_str();
-            let enough = body.split_whitespace().nth(1).is_some() || compact_context(pack, body);
-            (enough && safe_pair(pack, prefix, rest, false)).then_some(Split {
-                prefix,
-                separator: before.strip_prefix(prefix)?,
-                rest,
-            })
-        })
+        .take_while(move |&offset| offset < text.len())
+}
+
+fn split_at<'a>(pack: &LanguagePack, text: &'a str, offset: usize) -> Option<Split<'a>> {
+    let (before, rest) = text.split_at_checked(offset)?;
+    let prefix = before.trim_end_matches(char::is_whitespace);
+    let mut chars = prefix.chars();
+    chars.next_back()?;
+    let body = chars.as_str();
+    let enough = body.split_whitespace().nth(1).is_some() || compact_context(pack, body);
+    (enough && safe_pair(pack, prefix, rest, false)).then_some(Split {
+        prefix,
+        separator: before.strip_prefix(prefix)?,
+        rest,
+    })
+}
+
+/// Find the first interior sentence break with enough context on both sides.
+#[must_use]
+pub fn split<'a>(pack: &LanguagePack, text: &'a str) -> Option<Split<'a>> {
+    interior_breaks(text).find_map(|offset| split_at(pack, text, offset))
+}
+
+/// Check only the break closest to the byte midpoint of a confirmed block.
+/// This scans the full sides once even when many sentences are ambiguous.
+pub(crate) fn retry_split<'a>(pack: &LanguagePack, text: &'a str) -> Option<Split<'a>> {
+    let offset = interior_breaks(text).min_by_key(|&offset| offset.abs_diff(text.len() / 2))?;
+    split_at(pack, text, offset)
 }
 
 #[cfg(test)]
@@ -235,6 +247,23 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+
+    #[test]
+    fn oversized_blocks_keep_ambiguous_and_protected_text_together() {
+        let pack = crate::language::french();
+        for text in [
+            "One unfinished sentence",
+            "The name is Mme. Next sentence.",
+            "First sentence. lower case.",
+            "He said «one. Next sentence.",
+            "He said «one “two” here. Next sentence.",
+            "Use `this code. Next sentence.",
+            "Open src/main.rs here. Next sentence.",
+            "First sentence. Contact user@example.org here.",
+        ] {
+            assert_eq!(retry_split(&pack, text), None, "{text}");
+        }
+    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
