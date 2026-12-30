@@ -32,6 +32,9 @@ constexpr int sample_rate = 16000;
 constexpr size_t min_samples = 320;
 constexpr size_t max_samples = 35 * sample_rate;
 constexpr int threads = 4;
+// One encoder pass must hold the rows of max_samples, about 438. llama.cpp
+// reserves buffers for a whole batch, so a long decoder prompt is split.
+constexpr size_t batch_size = 512;
 constexpr size_t max_context_bytes = 64 * 1024;
 constexpr size_t max_term_prefix_bytes = 8;
 constexpr size_t max_term_bytes = max_context_bytes - max_term_prefix_bytes;
@@ -213,14 +216,15 @@ struct lexis_cohere {
             lexis::fail(LEXIS_INVALID, "Incompatible Cohere decoder");
         }
         auto cp = llama_context_default_params();
-        cp.n_ctx = cp.n_batch = cp.n_ubatch = static_cast<uint32_t>(context_size);
+        cp.n_ctx = static_cast<uint32_t>(context_size);
+        cp.n_batch = cp.n_ubatch = static_cast<uint32_t>(batch_size);
         // Note: llama-context.cpp overrides n_outputs_max to n_batch for encoder-decoder models.
         cp.n_seq_max = 1;
         cp.n_threads = cp.n_threads_batch = threads;
         ctx.reset(llama_init_from_model(model.get(), cp));
         if (!ctx || !llama_get_memory(ctx.get()) ||
             llama_n_ctx(ctx.get()) < static_cast<uint32_t>(context_size) ||
-            llama_n_batch(ctx.get()) < static_cast<uint32_t>(context_size)) {
+            llama_n_batch(ctx.get()) < batch_size) {
             lexis::fail(LEXIS_ERROR, "Cannot allocate full Cohere decoder context");
         }
         batch.reset(llama_batch_ext_init(ctx.get()));
@@ -400,7 +404,7 @@ struct lexis_cohere {
         return best;
     }
 
-    const float * evaluate(lexis_control control) {
+    void process(lexis_control control) {
         lexis::check(control);
         const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (rc != 0) {
@@ -412,6 +416,10 @@ struct lexis_cohere {
             lexis::fail(LEXIS_ERROR, "Cohere decode failed");
         }
         lexis::check(control);
+    }
+
+    const float * evaluate(lexis_control control) {
+        process(control);
         // The pinned API packs only marked rows in batch order. Synchronize
         // once here and consume the borrowed rows before the next evaluation.
         const auto * logits = llama_get_logits(ctx.get());
@@ -471,7 +479,14 @@ struct lexis_cohere {
         const size_t predictions = std::max<size_t>(1, draft_len);
         llama_batch_ext_clear(batch.get());
         const auto add_prefix = [&](bool predict) {
-            for (size_t i = 0; i + 1 < prefix.size(); ++i) add(prefix[i], i, false);
+            // Leave room for max_tokens after the last part of the prefix.
+            for (size_t i = 0; i + 1 < prefix.size(); ++i) {
+                add(prefix[i], i, false);
+                if ((i + 1) % (batch_size - max_tokens) == 0) {
+                    process(control);
+                    llama_batch_ext_clear(batch.get());
+                }
+            }
             add(prefix.back(), prefix.size() - 1, predict);
         };
         add_prefix(true);
