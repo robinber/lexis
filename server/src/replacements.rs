@@ -20,7 +20,7 @@ use icu_normalizer::ComposingNormalizer;
 use lexis_protocol::{MAX_REPLACEMENTS, is_valid_term};
 use serde::Deserialize;
 
-use crate::text::{casefold_cow, is_mark, is_word};
+use crate::text::{casefold_cow, is_decimal, is_letter, is_mark, is_word};
 
 /// One client-supplied pair.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -157,22 +157,31 @@ fn is_spelled(written: &str) -> bool {
     written.chars().any(is_word)
 }
 
-/// Count `written` in NFC `text`. A spelled form counts between word
-/// boundaries. Punctuation attaches to words, so it counts anywhere.
+/// Count disjoint occurrences of `written` in NFC `text`. A spelled form counts
+/// between word boundaries. Punctuation attaches to words, so it counts anywhere.
 fn occurrences(text: &str, written: &str) -> usize {
     let mut edges = written.chars();
     let Some(first) = edges.next() else {
         return 0;
     };
+    if !is_spelled(written) {
+        return text.matches(written).count();
+    }
     let last = edges.next_back().unwrap_or(first);
-    let spelled = is_spelled(written);
-    text.match_indices(written)
-        .filter(|(start, found)| {
-            !spelled
-                || !(blocked_left(text, *start, first)
-                    || blocked_right(text, start + found.len(), last))
-        })
-        .count()
+    let mut count = 0;
+    let mut cursor = 0;
+    while let Some(offset) = text.get(cursor..).and_then(|tail| tail.find(written)) {
+        let start = cursor + offset;
+        let end = start + written.len();
+        if blocked_left(text, start, first) || blocked_right(text, end, last) {
+            // A rejected substring can overlap a whole word later in the text.
+            cursor = start + first.len_utf8();
+        } else {
+            count += 1;
+            cursor = end;
+        }
+    }
+    count
 }
 
 impl Replacements {
@@ -198,7 +207,7 @@ impl Replacements {
             let written = normalizer.normalize(pair.written.trim());
             if !is_valid_term(heard.as_ref())
                 || !is_valid_term(written.as_ref())
-                || !heard.chars().any(is_word)
+                || !heard.chars().any(|ch| is_letter(ch) || is_decimal(ch))
             {
                 return Err(ReplacementError::InvalidForm);
             }
@@ -413,6 +422,20 @@ mod tests {
     }
 
     #[test]
+    fn heard_forms_require_a_unicode_letter_or_decimal_digit() {
+        for heard in ["_", "__", "_-!", "\u{301}", "²", "Ⅳ"] {
+            assert_eq!(
+                Replacements::new(&pairs(&[(heard, "word")])),
+                Err(ReplacementError::InvalidForm),
+                "{heard:?}"
+            );
+        }
+        let rules = rules(&[("_字", "letter"), ("٢_", "digit"), ("mark", "_")]);
+        assert_eq!(rules.apply("_字 ٢_ mark"), "letter digit _");
+        assert_eq!(rules.apply("a_字 ٢_b"), "a_字 ٢_b");
+    }
+
+    #[test]
     fn invalid_sets_are_rejected() {
         for (items, error) in [
             (vec![("", "x")], ReplacementError::InvalidForm),
@@ -464,6 +487,17 @@ mod tests {
         }
         assert!(Replacements::default().preserved("a", "b"));
         assert!(rules.preserved("nothing", "something else"));
+    }
+
+    #[test]
+    fn a_partial_word_match_cannot_hide_an_overlapping_written_form() {
+        let repeated = rules(&[("double go", "go go"), ("twice", "é é")]);
+        assert!(!repeated.preserved("Hugo go go", "Hugo go"));
+        assert!(!repeated.preserved("Hugo go", "Hugo go go"));
+        assert!(repeated.preserved("Hugo go go", "Hugo, go go!"));
+        assert!(!repeated.preserved("cafe\u{301} é é", "café é"));
+        assert_eq!(occurrences("go go go", "go go"), 1);
+        assert_eq!(occurrences("Hugo go go go go", "go go"), 2);
     }
 
     #[test]
