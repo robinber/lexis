@@ -276,6 +276,16 @@ The progressive `final` event counts all background jobs in `early_jobs`. It rep
 
 For example, set `export LEXIS_TRACE_UNTIL=$(($(date +%s) + 3600))` for one hour. Inspect with `docker logs lexis-server 2>&1 | grep lexis_trace`, substituting your container name. Events contain segment offsets, boundary reason, decode duration, token and dictionary match counts and review flags. They omit audio, text, terms and client identifiers. A match counts a spelling present in the output. A new match since the previous preview can be correct or incorrect. A suspected broken join means a stop followed by lowercase text in the next segment. These signals need manual validation. Expiration stops collection. Docker keeps earlier records according to its log retention settings.
 
+The top-level `decode_ms` and `verified_tokens` on a segment describe its final
+recognizer call. The nested `recognition` object sums all `calls`, including
+`preview_calls` that yielded no visible text. It counts `input_samples` each
+time a growing audio prefix is submitted and totals `elapsed_ms` and
+`verified_tokens` across those calls. One call can hit the cache or retry
+without a dictionary. Use these totals to compare preview schedules. They do
+not identify individual GPU operations. The `end` trace reports `cleanup_ms`
+separately for the time spent stopping and joining the proofreading worker
+before sending the final text.
+
 Each `correction` trace describes one proofreading attempt. It records whether the call ran in the background (`early`), its elapsed time, an estimated input size, prompt and output counts, and the output budget. The `cause` field separates an answer that used its whole allowance (`output_budget`), one cut by the context window (`length`), the shared release deadline (`deadline`), insufficient context (`context_too_long`) and rejected edits to protected values or written replacement forms (`protected_value`). A superseded draft can still lead to a successful final result. The `end` trace reports the final `status` and counts successful empty-dictionary retries in `retries`.
 
 In a mode that enables profile terms, a nonempty client dictionary can receive additional spellings from the selected profile. Lexis keeps the requested entries in order and appends missing forms case-insensitively. If adding the missing profile terms would exceed the 512-entry limit, Lexis leaves the caller's dictionary unchanged (`profile_terms_added: 0`). An empty dictionary stays empty. The `opened` response reports the original `dictionary_size` and a separate `profile_terms_added`. An empty-dictionary retry drops both lists. Leave profiles unset to compare with the dictionary alone.

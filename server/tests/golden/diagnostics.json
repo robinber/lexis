@@ -47,6 +47,13 @@
       "lexis_trace": "segment",
       "new_hits": 1,
       "reason": "pause",
+      "recognition": {
+        "calls": 1,
+        "elapsed_ms": 12.5,
+        "input_samples": 1,
+        "preview_calls": 0,
+        "verified_tokens": 3
+      },
       "start_ms": 0,
       "status": "retried_empty",
       "verified_tokens": 3
@@ -60,6 +67,13 @@
       "lexis_trace": "segment",
       "new_hits": null,
       "reason": "release",
+      "recognition": {
+        "calls": 0,
+        "elapsed_ms": 0.0,
+        "input_samples": 0,
+        "preview_calls": 0,
+        "verified_tokens": 0
+      },
       "start_ms": 77,
       "status": "normal",
       "verified_tokens": 0
