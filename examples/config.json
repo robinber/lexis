@@ -53,7 +53,7 @@
     "startup_ms": 600000,
     "first_message_ms": 10000,
     "open_ms": 30000,
-    "idle_ms": 60000,
+    "idle_ms": 20000,
     "drain_ms": 45000,
     "write_ms": 5000
   }

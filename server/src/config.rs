@@ -269,7 +269,7 @@ impl Default for Timeouts {
             startup_ms: 600_000,
             first_message_ms: 10_000,
             open_ms: 30_000,
-            idle_ms: 60_000,
+            idle_ms: 20_000,
             drain_ms: 45_000,
             write_ms: 5_000,
         }

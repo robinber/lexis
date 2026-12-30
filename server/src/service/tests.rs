@@ -343,18 +343,18 @@ async fn ping(socket: &mut Socket) -> Result<()> {
 #[tokio::test]
 async fn only_audio_extends_capture() -> Result<()> {
     exercise(
-        Duration::from_secs(92),
+        Duration::from_secs(32),
         || Ok((ready(), normal)),
         async |address| {
             let mut socket = open(address, "idle").await?;
-            advance(30).await;
+            advance(10).await;
             audio(&mut socket, 7680).await?;
             event(&mut socket, Some(ID), "preview").await?;
             for _ in 0..2 {
-                advance(20).await;
+                advance(7).await;
                 ping(&mut socket).await?;
             }
-            advance(22).await;
+            advance(8).await;
             error(&mut socket, Some(ID), "capture idle").await?;
             reuse(address).await
         },

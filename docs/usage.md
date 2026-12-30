@@ -345,8 +345,11 @@ The health endpoint reports configured capabilities. The
 including recovery.
 
 The server forwards PCM directly to the resident session. A bounded input
-queue holds 64 audio messages and reserves one slot for `finish`. Output is
-bounded to 32 events. Overflow cancels the session. A blocked socket write
+queue holds 90,000 audio messages, 30 minutes of 20 ms packets, and reserves
+one slot for `finish`. A client can send a recording faster than it was
+spoken. The server skips previews while it catches up, and
+`timeouts.drain_ms` still limits the wait after `finish`. Output is bounded
+to 32 events. Overflow cancels the session. A blocked socket write
 is limited by `timeouts.write_ms`. The WebSocket transport drives the stream
 processor through `DictationSession` without a separate capture thread.
 
@@ -397,4 +400,4 @@ The opening message may contain up to 64 KiB, with up to 512 dictionary entries 
 
 The optional `replacements` array holds up to 512 objects such as `{"heard":"Zorka","written":"Zorca"}`, with up to 256 UTF-8 bytes per form. A heard form needs a letter or digit and must be unique once case and spacing are ignored. With at least one pair, `opened.replacement_count` returns the number accepted. Servers older than this field reject it, so the CLI omits it when no pair is given.
 
-After `opened`, the server cancels capture if it receives no valid audio for `timeouts.idle_ms` (60 seconds by default). Each accepted PCM packet resets the timer, including recorded silence. WebSocket pings, pongs and previews leave the timer unchanged. The server also rejects audio beyond 30 minutes. This transport limit says nothing about accuracy on long recordings.
+After `opened`, the server cancels capture if it receives no valid audio for `timeouts.idle_ms` (20 seconds by default). Each accepted PCM packet resets the timer, including recorded silence. WebSocket pings, pongs and previews leave the timer unchanged. The server also rejects audio beyond 30 minutes. This transport limit says nothing about accuracy on long recordings.
