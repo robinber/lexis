@@ -557,8 +557,21 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             return self.abort_checked(emit);
         }
 
+        // Validation and assembly also consume the shared release budget.
+        let finished = self.clock.now();
+        let (text, status) = if status == CorrectionStatus::Ok
+            && self
+                .window
+                .as_ref()
+                .and_then(|w| w.deadline())
+                .is_some_and(|limit| finished >= limit)
+        {
+            (raw, CorrectionStatus::Incomplete)
+        } else {
+            (text, status)
+        };
         let correction_ms = if self.correction {
-            round_tenths(self.clock.now().saturating_sub(start).as_secs_f64() * 1000.0)
+            round_tenths(finished.saturating_sub(start).as_secs_f64() * 1000.0)
         } else {
             0.0
         };
