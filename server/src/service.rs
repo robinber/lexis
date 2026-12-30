@@ -29,8 +29,8 @@ use tokio::{
 
 use crate::{
     config::{Config, Timeouts},
-    progressive::{CancelGate, SessionEvent},
-    protocol::{Open, configure, log_stderr, router, wait_shutdown},
+    progressive::{CancelGate, PreparedSession, SessionEvent},
+    protocol::{configure, log_stderr, router, wait_shutdown},
     streaming::UpdateKind,
 };
 
@@ -65,7 +65,7 @@ pub struct ServerConfig {
 }
 
 struct Job {
-    open: Open,
+    open: PreparedSession,
     input: mpsc::Receiver<Command>,
     events: mpsc::Sender<ServerEvent>,
     stop: Arc<StopSignal>,
