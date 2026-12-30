@@ -85,7 +85,20 @@ impl MicChild {
     }
 }
 
-pub(crate) async fn stop_child(
+/// Keep stdout open so the client can still drain the pipe. A recorder that
+/// exited on its own cannot provide a reliable end of dictation.
+pub(crate) fn stop_recording(child: &mut Child) -> Result<()> {
+    ensure!(
+        child
+            .try_wait()
+            .context("could not check FFmpeg status")?
+            .is_none(),
+        "FFmpeg stopped recording unexpectedly"
+    );
+    child.start_kill().context("could not stop FFmpeg")
+}
+
+async fn stop_child(
     child: &mut Child,
     wait: Duration,
     ctrl_c: impl Future<Output = io::Result<()>>,
