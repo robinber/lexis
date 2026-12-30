@@ -21,7 +21,7 @@ use tokio::{
 use super::{Command, EVENT_CAPACITY, INPUT_CAPACITY, Job, StopSignal};
 use crate::{
     config::Timeouts,
-    protocol::{Client, Input, Open, Stop, reject},
+    protocol::{Client, Input, Open, Stop, encode_event, reject},
 };
 
 /// Longest dictation, in bytes of PCM16.
@@ -72,10 +72,12 @@ async fn write(
     event: &ServerEvent,
     limit: Duration,
 ) -> bool {
-    let Ok(text) = serde_json::to_string(event) else {
+    let Ok(message) = encode_event(event)
+        .or_else(|reason| encode_event(&ServerEvent::error(event.id().map(str::to_owned), reason)))
+    else {
         return false;
     };
-    let send = socket.send(Message::Text(text.into()));
+    let send = socket.send(message);
     matches!(timeout(limit, send).await, Ok(Ok(())))
 }
 
@@ -310,8 +312,7 @@ impl Capture {
         S: Stream<Item = Result<Message, E>> + Unpin,
         W: Sink<Message> + Unpin,
     {
-        let text = serde_json::to_string(event)
-            .map_err(|_| Abort::reject("could not serialize worker event"))?;
+        let message = encode_event(event).map_err(Abort::reject)?;
         let write_deadline = Instant::now() + self.timeouts.write();
         self.drive_sink_op(socket, write_deadline, |cx| {
             Pin::new(&mut *writer)
@@ -319,7 +320,6 @@ impl Capture {
                 .map(|result| result.map_err(|_| ()))
         })
         .await?;
-        let message = Message::Text(text.into());
         // Once start_send accepts a frame, an interrupted flush leaves that
         // frame buffered in the sink. Keep the sink marked tainted until
         // poll_flush succeeds so follow-up frames never flush cancelled text.
@@ -471,7 +471,7 @@ async fn session(mut socket: WebSocket, jobs: &mpsc::Sender<Job>, timeouts: Time
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lexis_protocol::{CorrectionStatus, TranscriptionMode};
+    use lexis_protocol::{CorrectionStatus, MAX_SERVER_EVENT_BYTES, TranscriptionMode};
     use serde_json::Value;
 
     fn opened_event(id: &str) -> ServerEvent {
@@ -513,6 +513,25 @@ mod tests {
         let limit = Timeouts::default().write();
         assert!(!write(&mut stalled, &preview_event("s1", ""), limit).await);
         assert_eq!(started.elapsed(), limit);
+    }
+
+    #[tokio::test]
+    async fn oversized_terminal_event_sends_only_a_redacted_error() -> anyhow::Result<()> {
+        let mut replies = Vec::new();
+        let event = ServerEvent::error(Some("s1".into()), "x".repeat(MAX_SERVER_EVENT_BYTES));
+        let mut sink = futures_util::sink::unfold(&mut replies, |replies, message: Message| {
+            replies.push(message);
+            std::future::ready(Ok::<_, ()>(replies))
+        });
+        assert!(write(&mut sink, &event, Timeouts::default().write()).await);
+        assert_eq!(replies.len(), 1);
+        let reply = replies[0].to_text()?;
+        assert!(reply.len() <= MAX_SERVER_EVENT_BYTES);
+        assert_eq!(
+            serde_json::from_str::<ServerEvent>(reply)?,
+            ServerEvent::error(Some("s1".into()), "server event too large")
+        );
+        Ok(())
     }
 
     #[test]
