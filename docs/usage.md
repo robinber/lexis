@@ -204,7 +204,7 @@ docker build --target native -t lexis:native -f docker/Dockerfile .
 LEXIS_MODEL=/models/cohere-decoder-bf16.gguf \
 LEXIS_MMPROJ=/models/cohere-mmproj-bf16.gguf \
 LEXIS_LANGUAGE=fr \
-LEXIS_PROOFREADER=/models/Qwen3.5-4B-Q4_K_M.gguf \
+LEXIS_PROOFREADER=/models/Qwen3.5-9B-Q4_K_M.gguf \
 LEXIS_PROFILES="$PWD/examples/profiles.json" \
 bash docker/start.sh
 ```
