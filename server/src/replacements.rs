@@ -289,8 +289,19 @@ impl Replacements {
     /// Returns the input unchanged when nothing matches.
     #[must_use]
     pub fn apply<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let Ok(result) = self.try_apply(text, |_| Ok::<_, std::convert::Infallible>(()));
+        result
+    }
+
+    /// Charge each output byte once, before copying it into the expanded text.
+    pub(crate) fn try_apply<'a, E>(
+        &self,
+        text: &'a str,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Cow<'a, str>, E> {
         if self.rules.is_empty() || text.is_empty() {
-            return Cow::Borrowed(text);
+            charge(text.len())?;
+            return Ok(Cow::Borrowed(text));
         }
         let units = units(text);
         let mut output: Option<String> = None;
@@ -304,19 +315,24 @@ impl Replacements {
             let end = units
                 .get(next.saturating_sub(1))
                 .map_or(unit.end, |last| last.end);
+            let prefix = text.get(copied..unit.start).unwrap_or_default();
+            charge(prefix.len())?;
+            charge(written.len())?;
             let buffer = output.get_or_insert_with(|| String::with_capacity(text.len()));
-            buffer.push_str(text.get(copied..unit.start).unwrap_or_default());
+            buffer.push_str(prefix);
             buffer.push_str(written);
             copied = end;
             at = next;
         }
-        match output {
+        let tail = text.get(copied..).unwrap_or_default();
+        charge(tail.len())?;
+        Ok(match output {
             Some(mut buffer) => {
-                buffer.push_str(text.get(copied..).unwrap_or_default());
+                buffer.push_str(tail);
                 Cow::Owned(buffer)
             }
             None => Cow::Borrowed(text),
-        }
+        })
     }
 
     /// Whether `corrected` contains each written form as often as `raw` does.

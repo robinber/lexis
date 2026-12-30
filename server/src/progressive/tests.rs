@@ -1499,6 +1499,100 @@ fn session_error_reports_each_cause_once() {
 }
 
 #[test]
+fn repeated_previews_do_not_spend_the_joined_transcript_budget() -> Result<(), SessionError> {
+    use lexis_protocol::MAX_SERVER_EVENT_BYTES;
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    let mut cfg = SessionConfig::new("preview-budget");
+    cfg.first_preview_ms = Some(20);
+    cfg.preview_ms = 20;
+    let mut session = open_session(
+        cfg,
+        &BTreeMap::new(),
+        |_, _, _| {
+            Ok(ConstDecoder(DecodedSegment::normal(
+                "x".repeat(MAX_SERVER_EVENT_BYTES / 2),
+            )))
+        },
+        None,
+        Arc::new(FakeClock::new(0)),
+        Arc::new(Tracer::disabled()),
+        |_| {},
+    )?;
+    for _ in 0..3 {
+        session.push_packet(&loud, true, None, |_| {})?;
+    }
+    let remaining = Config::default().segmentation.max_segment_samples() - 3 * FRAME;
+    session.push_audio_chunk(
+        &1000i16.to_le_bytes().repeat(remaining),
+        false,
+        None,
+        |_| {},
+    )?;
+    session.push_packet(&loud, true, None, |_| {})?;
+    // Both halves fit independently. The joining space is one byte too many.
+    assert!(matches!(
+        session.finish(None, |_| {}),
+        Err(SessionError::TranscriptTooLong)
+    ));
+    Ok(())
+}
+
+#[test]
+fn oversized_replacements_abort_capture_and_release_before_proofreading() -> Result<(), SessionError>
+{
+    use lexis_protocol::{MAX_SERVER_EVENT_BYTES, MAX_TERM_BYTES};
+    let segment = 1000i16
+        .to_le_bytes()
+        .repeat(Config::default().segmentation.max_segment_samples());
+    let half = MAX_SERVER_EVENT_BYTES / (MAX_TERM_BYTES * 2);
+    for (count, during_capture) in [(2 * half, true), (half, false)] {
+        let mut cfg = SessionConfig::new("expansion");
+        cfg.correction = true;
+        cfg.replacements.push(crate::replacements::Replacement {
+            heard: "a".into(),
+            written: "x".repeat(MAX_TERM_BYTES),
+        });
+        let calls = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&calls);
+        let backend = Arc::new(FnBackend(
+            move |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Ok((raw.to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+        let mut session = open_session(
+            cfg,
+            &BTreeMap::new(),
+            |_, _, _| Ok(ConstDecoder(DecodedSegment::normal("a ".repeat(count)))),
+            Some(backend),
+            Arc::new(FakeClock::new(0)),
+            Arc::new(Tracer::disabled()),
+            |_| {},
+        )?;
+        let window = session.window().expect("correction enabled");
+        let mut emitted = false;
+        let result = if during_capture {
+            session.push_audio_chunk(&segment, false, None, |_| emitted = true)
+        } else {
+            // The first expansion fits. The second commit would exceed the
+            // cumulative limit even though it also fits on its own.
+            session.push_audio_chunk(&segment, false, None, |_| {})?;
+            session.push_packet(&segment[..FRAME_BYTES], false, None, |_| {})?;
+            session.finish(None, |_| emitted = true)
+        };
+        assert!(matches!(result, Err(SessionError::TranscriptTooLong)));
+        assert!(!emitted);
+        assert!(window.is_cancelled());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            session.finish(None, |_| {}),
+            Err(SessionError::Terminated)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn replacements_rewrite_every_update_and_guard_the_proofread() -> Result<(), SessionError> {
     use crate::replacements::{Replacement, ReplacementError};
 

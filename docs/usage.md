@@ -415,4 +415,9 @@ The opening message may contain up to 64 KiB, with up to 512 dictionary entries 
 
 The optional `replacements` array holds up to 512 objects such as `{"heard":"Zorka","written":"Zorca"}`, with up to 256 UTF-8 bytes per form. A heard form needs a letter or digit and must be unique once case and spacing are ignored. With at least one pair, `opened.replacement_count` returns the number accepted. Servers older than this field reject it, so the CLI omits it when no pair is given.
 
+The server stops a session if a rewritten segment or the joined raw text
+alone exceeds `MAX_SERVER_EVENT_BYTES`. Previews replace one another and
+do not accumulate against the raw text limit. Leave room for JSON fields
+and escaping when expanding short expressions into long written forms.
+
 After `opened`, the server cancels capture if it receives no valid audio for `timeouts.idle_ms` (20 seconds by default). Each accepted PCM packet resets the timer, including recorded silence. WebSocket pings, pongs and previews leave the timer unchanged. The server also rejects audio beyond 30 minutes. This transport limit says nothing about accuracy on long recordings.
