@@ -7,7 +7,7 @@ mod session;
 mod terminal;
 
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -160,18 +160,19 @@ impl Args {
     }
 }
 
-fn wav_pcm_capacity(duration: u32, file_len: usize) -> usize {
-    usize::try_from(duration)
-        .ok()
-        .and_then(|samples| samples.checked_mul(2))
-        .unwrap_or(usize::MAX)
-        .min(file_len)
-}
+type WavPcm = tokio::io::Take<tokio::io::BufReader<tokio::fs::File>>;
+const WAV_BLOCK_BYTES: usize = 16 * lexis_protocol::FRAME_BYTES;
 
-fn read_wav(path: &Path) -> Result<Vec<u8>> {
-    let file = File::open(path)?;
-    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
-    let mut wav = hound::WavReader::new(BufReader::new(file))?;
+fn read_wav(path: &Path) -> Result<WavPcm> {
+    let mut reader = BufReader::new(File::open(path)?);
+    // Hound validates the format but ignores the declared RIFF size.
+    let riff_len = hound::read_wave_header(&mut reader)?;
+    ensure!(
+        riff_len <= reader.get_ref().metadata()?.len(),
+        "truncated WAV file"
+    );
+    reader.rewind()?;
+    let mut wav = hound::WavReader::new(reader)?;
     let spec = wav.spec();
     ensure!(
         spec.channels == 1
@@ -184,11 +185,22 @@ fn read_wav(path: &Path) -> Result<Vec<u8>> {
         (1..=MAX_SAMPLES).contains(&wav.duration()),
         "WAV file is empty or longer than {MAX_AUDIO_MINUTES} minutes"
     );
-    let mut pcm = Vec::with_capacity(wav_pcm_capacity(wav.duration(), file_len));
-    for sample in wav.samples::<i16>() {
-        pcm.extend(sample?.to_le_bytes());
-    }
-    Ok(pcm)
+
+    // A 16-bit signal may be stored in a wider container. Require hound to
+    // decode one sample as i16 before streaming the little-endian bytes.
+    wav.samples::<i16>()
+        .next()
+        .context("missing WAV sample")??;
+    let bytes = u64::from(wav.duration()) * size_of::<i16>() as u64;
+    wav.seek(0)?;
+    let mut file = wav.into_inner().into_inner();
+    let start = file.stream_position()?;
+    ensure!(
+        start.checked_add(bytes).is_some_and(|end| end <= riff_len),
+        "WAV data exceeds RIFF size"
+    );
+    let pcm = tokio::io::BufReader::with_capacity(WAV_BLOCK_BYTES, tokio::fs::File::from_std(file));
+    Ok(tokio::io::AsyncReadExt::take(pcm, bytes))
 }
 
 fn start(args: Args) -> Result<()> {
@@ -201,7 +213,7 @@ fn start(args: Args) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(session::dictate(&args, &request, wav.as_deref()));
+    let result = runtime.block_on(session::dictate(&args, &request, wav));
     // Avoid blocking exit on a cancelled `tokio::io::stdout()` write to a stalled pipe.
     runtime.shutdown_background();
     result
@@ -279,12 +291,70 @@ mod tests {
         header
     }
 
+    #[tokio::test]
+    async fn wav_replay_buffers_one_block_even_at_maximum_duration() -> Result<()> {
+        let guard = TempFileGuard::new("max-duration");
+        let mut file = File::create(guard.path())?;
+        let header = wav_header_claiming(MAX_SAMPLES);
+        file.write_all(&header)?;
+        let bytes = u64::from(MAX_SAMPLES) * 2;
+        file.set_len(header.len() as u64 + bytes)?;
+        drop(file);
+        let mut pcm = read_wav(guard.path())?;
+        assert_eq!(pcm.limit(), bytes);
+        assert!(pcm.get_ref().buffer().is_empty());
+        let mut frame = [1; lexis_protocol::FRAME_BYTES];
+        tokio::io::AsyncReadExt::read_exact(&mut pcm, &mut frame).await?;
+        assert_eq!(frame, [0; lexis_protocol::FRAME_BYTES]);
+        assert!(pcm.get_ref().buffer().len() <= WAV_BLOCK_BYTES - frame.len());
+        assert_eq!(pcm.limit(), bytes - frame.len() as u64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wav_replay_preserves_sample_bytes_across_blocks_and_skips_metadata() -> Result<()> {
+        let guard = TempFileGuard::new("wav-chunks");
+        let samples = WAV_BLOCK_BYTES / 2 + 1;
+        let audio: Vec<_> = (0..samples)
+            .flat_map(|i| (i as u16).to_le_bytes())
+            .collect();
+        let mut bytes = wav_header_claiming(samples.try_into()?).to_vec();
+        bytes.splice(36..36, *b"JUNK\x04\0\0\0head");
+        bytes.extend_from_slice(&audio);
+        bytes.extend_from_slice(b"JUNK\x04\0\0\0tail");
+        let riff_len = u32::try_from(bytes.len() - 8)?;
+        bytes[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        fs::write(guard.path(), bytes)?;
+        let mut pcm = read_wav(guard.path())?;
+        let mut received = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut pcm, &mut received).await?;
+        assert_eq!(received, audio);
+        Ok(())
+    }
+
     #[test]
-    fn wav_pcm_capacity_bounds_header_duration_by_file_length() {
-        assert_eq!(wav_pcm_capacity(MAX_SAMPLES, 44), 44);
-        assert_eq!(wav_pcm_capacity(u32::MAX, 44), 44);
-        assert_eq!(wav_pcm_capacity(100, 1024), 200);
-        assert_eq!(wav_pcm_capacity(100, 0), 0);
+    fn wav_rejects_empty_overlong_misaligned_and_inconsistent_headers() -> Result<()> {
+        let guard = TempFileGuard::new("invalid-wav");
+        for samples in [0, MAX_SAMPLES + 1] {
+            let mut file = File::create(guard.path())?;
+            file.write_all(&wav_header_claiming(samples))?;
+            file.set_len(44 + u64::from(samples) * 2)?;
+            drop(file);
+            assert!(read_wav(guard.path()).is_err());
+        }
+        let mut valid = wav_header_claiming(2).to_vec();
+        valid.extend_from_slice(&[0; 4]);
+        let mut wide = valid.clone();
+        wide[28..32].copy_from_slice(&((SAMPLE_RATE * 4) as u32).to_le_bytes());
+        wide[32..34].copy_from_slice(&4_u16.to_le_bytes());
+        fs::write(guard.path(), wide)?;
+        assert!(read_wav(guard.path()).is_err());
+        for size in [3, 6, u32::MAX] {
+            valid[40..44].copy_from_slice(&size.to_le_bytes());
+            fs::write(guard.path(), &valid)?;
+            assert!(read_wav(guard.path()).is_err());
+        }
+        Ok(())
     }
 
     #[test]

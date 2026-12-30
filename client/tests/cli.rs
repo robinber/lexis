@@ -442,6 +442,55 @@ async fn invalid_preview_display_fails_before_opening_audio() -> Result<()> {
 }
 
 #[tokio::test]
+async fn truncated_wav_is_rejected_before_connection_or_aborts_active_replay() -> Result<()> {
+    let dir = TempDirGuard::create("truncated-replay")?;
+    let path = dir.path().join("speech.wav");
+    for before_open in [true, false] {
+        wav(&path, 16_000)?;
+        let truncate = || -> std::io::Result<()> {
+            let file = fs::OpenOptions::new().write(true).open(&path)?;
+            file.set_len(file.metadata()?.len() - 2)
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        if before_open {
+            truncate()?;
+        }
+        let mut command = Command::new(CLI);
+        command
+            .arg("--url")
+            .arg(format!("ws://{}/v1/dictation", listener.local_addr()?))
+            .arg("--wav")
+            .arg(&path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = support::spawn(&mut command)?;
+        let output = timeout(Duration::from_secs(8), async {
+            if before_open {
+                return tokio::select! {
+                    biased;
+                    _ = listener.accept() => anyhow::bail!("connected with a truncated file"),
+                    output = child.wait_with_output() => Ok(output?),
+                };
+            }
+            let mut ws = accept_async(listener.accept().await?.0).await?;
+            let open: Value = serde_json::from_str(ws.next().await.context("open")??.to_text()?)?;
+            truncate()?;
+            ws.send(Message::text(json!({
+                "kind":"opened","id":open["id"],"mode":"clean","correction":false,"dictionary_size":0
+            }).to_string())).await?;
+            assert_eq!(ws.next().await.context("audio")??, Message::binary([0x34, 0x12].repeat(320)));
+            assert!(!matches!(ws.next().await, Some(Ok(Message::Binary(_) | Message::Text(_)))));
+            Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+        }).await??;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains("WAV"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn streamed_wav_preserves_tail_and_reports_local_timings() -> Result<()> {
     let output = exercise(Case::Replay).await?;
     assert!(output.status.success(), "{output:?}");

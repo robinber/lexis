@@ -16,10 +16,10 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
-use crate::Args;
 use crate::mic::{MicChild, finish_child, stop_recording};
 use crate::preview::{PreviewDisplay, PreviewRenderer};
 use crate::terminal::{TerminalWriter, contains_unsafe_terminal_char, terminal_columns};
+use crate::{Args, WavPcm};
 
 const WAIT: Duration = Duration::from_secs(15);
 /// Wait for the result after `finish`. It must cover the server's drain limit.
@@ -199,7 +199,7 @@ async fn open_session<'a>(
     Ok(session)
 }
 
-pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) -> Result<()> {
+pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<WavPcm>) -> Result<()> {
     let mut signals = StopSignals::new()?;
     if wav.is_none() {
         MicChild::probe(WAIT, signals.recv_unit()).await?;
@@ -214,15 +214,16 @@ pub(super) async fn dictate(args: &Args, request: &Value, wav: Option<&[u8]>) ->
         res = open_session(&args.url, args.json, args.preview_display, request) => res?,
     };
 
-    if let Some(pcm) = wav {
+    if let Some(mut pcm) = wav {
         tokio::select! {
             biased;
             signal = signals.recv() => {
                 signal?;
                 bail!("dictation interrupted");
             }
-            result = session.capture(pcm, None) => result?,
+            result = session.capture(&mut pcm, None) => result?,
         }
+        ensure!(pcm.limit() == 0, "WAV file truncated during replay");
     } else {
         let MicChild { mut child, audio } = MicChild::spawn(args.device)?;
         let drain = MicDrain::default();
