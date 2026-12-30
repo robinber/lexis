@@ -310,6 +310,57 @@ fn a_correction_without_visible_text_never_replaces_the_transcript() -> Result<(
 }
 
 #[test]
+fn a_reply_that_expires_during_validation_cannot_publish_edits() -> Result<(), SessionError> {
+    // The first clock read after inference is just inside the deadline.
+    // Time crosses it while the returned text is checked and assembled.
+    struct ValidationClock(AtomicU64);
+    impl Clock for ValidationClock {
+        fn now(&self) -> Duration {
+            if self.0.load(Ordering::Relaxed) == 0 {
+                return Duration::ZERO;
+            }
+            Duration::from_millis(self.0.fetch_add(2, Ordering::Relaxed))
+        }
+    }
+    for mode in [TranscriptionMode::Verbatim, TranscriptionMode::Clean] {
+        let clock = Arc::new(ValidationClock(AtomicU64::new(0)));
+        let backend_clock = Arc::clone(&clock);
+        let backend = Arc::new(FnBackend(
+            move |_: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+                let last_ms = u64::try_from(release().as_millis()).expect("test budget") - 1;
+                backend_clock.0.store(last_ms, Ordering::Relaxed);
+                Ok(("Edited text.".to_owned(), CorrectionStatus::Ok))
+            },
+        ));
+        let mut cfg = SessionConfig::new("expiry");
+        cfg.correction = true;
+        cfg.mode = mode;
+        let mut session = open_session(
+            cfg,
+            &BTreeMap::new(),
+            |_, _, _| Ok(ConstDecoder(DecodedSegment::normal("raw text"))),
+            Some(backend),
+            clock,
+            Arc::new(Tracer::disabled()),
+            |_| {},
+        )?;
+        let mut result = None;
+        session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), true, None, |_| {})?;
+        session.finish(None, |event| {
+            if let SessionEvent::Final { text, status, .. } = event {
+                result = Some((text, status));
+            }
+        })?;
+        assert_eq!(
+            result,
+            Some(("raw text".to_owned(), CorrectionStatus::Incomplete)),
+            "{mode:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn deadline_starts_on_release_and_discards_late_result() {
     let clock = Arc::new(FakeClock::new(100_000));
     let clock_clone = Arc::clone(&clock);
