@@ -161,7 +161,6 @@ impl Args {
 }
 
 type WavPcm = tokio::io::Take<tokio::io::BufReader<tokio::fs::File>>;
-const WAV_BLOCK_BYTES: usize = 16 * lexis_protocol::FRAME_BYTES;
 
 fn read_wav(path: &Path) -> Result<WavPcm> {
     let mut reader = BufReader::new(File::open(path)?);
@@ -199,7 +198,7 @@ fn read_wav(path: &Path) -> Result<WavPcm> {
         start.checked_add(bytes).is_some_and(|end| end <= riff_len),
         "WAV data exceeds RIFF size"
     );
-    let pcm = tokio::io::BufReader::with_capacity(WAV_BLOCK_BYTES, tokio::fs::File::from_std(file));
+    let pcm = tokio::io::BufReader::new(tokio::fs::File::from_std(file));
     Ok(tokio::io::AsyncReadExt::take(pcm, bytes))
 }
 
@@ -306,7 +305,8 @@ mod tests {
         let mut frame = [1; lexis_protocol::FRAME_BYTES];
         tokio::io::AsyncReadExt::read_exact(&mut pcm, &mut frame).await?;
         assert_eq!(frame, [0; lexis_protocol::FRAME_BYTES]);
-        assert!(pcm.get_ref().buffer().len() <= WAV_BLOCK_BYTES - frame.len());
+        // Even a full-length replay buffers less than a second of audio.
+        assert!(pcm.get_ref().buffer().len() + frame.len() < SAMPLE_RATE * size_of::<i16>());
         assert_eq!(pcm.limit(), bytes - frame.len() as u64);
         Ok(())
     }
@@ -314,7 +314,7 @@ mod tests {
     #[tokio::test]
     async fn wav_replay_preserves_sample_bytes_across_blocks_and_skips_metadata() -> Result<()> {
         let guard = TempFileGuard::new("wav-chunks");
-        let samples = WAV_BLOCK_BYTES / 2 + 1;
+        let samples = SAMPLE_RATE + 1;
         let audio: Vec<_> = (0..samples)
             .flat_map(|i| (i as u16).to_le_bytes())
             .collect();
