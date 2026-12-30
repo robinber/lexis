@@ -1,9 +1,11 @@
-// Term biasing on synthetic logits, without a model.
+// Term biasing on synthetic tokens and logits, without a model.
 #include "context_biasing.h"
+#include "cohere_terms.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace {
@@ -17,6 +19,64 @@ void expect(bool ok, const char * what) {
     if (ok) return;
     std::fprintf(stderr, "FAIL %s\n", what);
     ++failures;
+}
+
+// Model each byte as a token so that the two elisions have different lengths.
+int32_t byte_tokens(const std::string & input, int * out, int32_t capacity) {
+    if (input.size() > static_cast<size_t>(capacity)) return -1;
+    for (const unsigned char ch : input) *out++ = ch;
+    return static_cast<int32_t>(input.size());
+}
+
+void term_paths_keep_only_the_tokens_they_use() {
+    const auto scored = [](int token) { return token >= 'a' && token <= 'z'; };
+    const auto paths = lexis::cohere::term_paths({"/a", "!", "b"}, {}, byte_tokens, scored);
+    const std::vector<ContextBiasingTree::Phrase> expected{
+        {{'/', 'a'}, 1}, {{'\'', '/', 'a'}, 2}, {{0x99, '/', 'a'}, 2},
+        {{'b'}, 0}, {{'\'', 'b'}, 1}, {{0x99, 'b'}, 1},
+    };
+    expect(paths.size() == expected.size(), "punctuation alone creates no path");
+    if (paths.size() != expected.size()) return;
+    size_t capacity = 0;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        expect(paths[i].tokens == expected[i].tokens, "each form keeps its own tokens");
+        expect(paths[i].unscored == expected[i].unscored, "only score letters after the elision");
+        capacity += paths[i].tokens.capacity();
+    }
+    expect(capacity < lexis::cohere::context_size, "short forms do not retain full tokenizer buffers");
+}
+
+void term_paths_respect_tokenizer_bounds() {
+    // The longer elision adds four byte tokens. Allow a full buffer and
+    // reject a single extra token without using stale data from a prior form.
+    const std::string term(lexis::cohere::context_size - 4, 'a');
+    const auto scored = [](int) { return true; };
+    const auto paths = lexis::cohere::term_paths({term}, {}, byte_tokens, scored);
+    expect(paths.size() == 3 && paths.back().tokens.size() == term.size() + 1,
+           "the longest elided form fits exactly");
+    lexis_error error{};
+    const int result = lexis::guard(&error, [&] {
+        lexis::cohere::term_paths({term + "a"}, {}, byte_tokens, scored);
+    });
+    expect(result == LEXIS_INVALID, "an oversized elision invalidates the dictionary");
+}
+
+void term_path_preparation_stops_between_terms() {
+    for (const auto reason : {LEXIS_CANCELLED, LEXIS_TIMEOUT}) {
+        int status = LEXIS_OK;
+        const lexis_control control{[](void * data) { return *static_cast<int *>(data); }, &status};
+        bool started_next = false;
+        auto tokenize = [&](const std::string & input, int * out, int32_t capacity) {
+            if (input == "a") status = reason;
+            if (input == "b") started_next = true;
+            return byte_tokens(input, out, capacity);
+        };
+        lexis_error error{};
+        const int result = lexis::guard(&error, [&] {
+            lexis::cohere::term_paths({"a", "b"}, control, tokenize, [](int) { return true; });
+        });
+        expect(result == reason && !started_next, "stop before tokenizing the next term");
+    }
 }
 
 int pick(TermBias & bias, const std::vector<float> & scores) {
@@ -227,6 +287,9 @@ void extreme_and_non_finite_parameters_are_rejected() {
 } // namespace
 
 int main() {
+    term_paths_keep_only_the_tokens_they_use();
+    term_paths_respect_tokenizer_bounds();
+    term_path_preparation_stops_between_terms();
     a_zero_strength_disables_every_bonus();
     bonuses_follow_the_position_in_the_term();
     a_long_match_does_not_force_the_rest_of_the_term();

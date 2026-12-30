@@ -2,6 +2,7 @@
 // The prompt layout and draft verification follow the exported model.
 #include "lexis_cohere.h"
 #include "backend.hpp"
+#include "cohere_terms.hpp"
 #include "context_biasing.h"
 
 #include "llama-cpp.h"
@@ -21,6 +22,7 @@
 
 namespace {
 
+using lexis::cohere::context_size;
 using Tokens = std::vector<llama_token>;
 constexpr size_t max_tokens = 96;
 constexpr int sample_rate = 16000;
@@ -29,7 +31,6 @@ constexpr int sample_rate = 16000;
 constexpr size_t min_samples = 320;
 constexpr size_t max_samples = 35 * sample_rate;
 constexpr int threads = 4;
-constexpr int32_t context_size = 4096;
 constexpr size_t max_context_bytes = 64 * 1024;
 constexpr size_t max_term_prefix_bytes = 8;
 constexpr size_t max_term_bytes = max_context_bytes - max_term_prefix_bytes;
@@ -45,26 +46,17 @@ size_t bounded_len(const char * text, size_t limit) {
     return len;
 }
 
-Tokens tokenize_with_status(const llama_vocab * vocab, const std::string & input, bool special,
-                             int error_status, const char * error_msg) {
+Tokens tokenize(const llama_vocab * vocab, const std::string & input, bool special) {
     if (input.empty()) return {};
     if (input.size() > max_context_bytes) {
-        lexis::fail(error_status, error_msg);
+        lexis::fail(LEXIS_CONTEXT, "Writing context is too long");
     }
     Tokens result(context_size);
     const auto count = llama_tokenize(vocab, input.data(), static_cast<int32_t>(input.size()),
                                       result.data(), context_size, false, special);
-    if (count < 0) lexis::fail(error_status, error_msg);
+    if (count < 0) lexis::fail(LEXIS_CONTEXT, "Writing context is too long");
     result.resize(static_cast<size_t>(count));
     return result;
-}
-
-Tokens tokenize(const llama_vocab * vocab, const std::string & input, bool special) {
-    return tokenize_with_status(vocab, input, special, LEXIS_CONTEXT, "Writing context is too long");
-}
-
-Tokens tokenize_term(const llama_vocab * vocab, const std::string & input) {
-    return tokenize_with_status(vocab, input, false, LEXIS_INVALID, "Invalid Cohere bias term");
 }
 
 llama_token marker(const llama_vocab * vocab, const std::string & name) {
@@ -166,60 +158,6 @@ bool has_letter_or_digit(const llama_vocab * vocab, llama_token token) {
     return false;
 }
 
-struct ElisionPrefix {
-    std::string text;
-    Tokens tokens;
-};
-
-std::vector<ElisionPrefix> elision_prefixes(const llama_vocab * vocab) {
-    static constexpr std::array<const char *, 2> raw_prefixes{
-        "x'",
-        "x\xE2\x80\x99",
-    };
-    std::vector<ElisionPrefix> result;
-    result.reserve(raw_prefixes.size());
-    for (const char * raw : raw_prefixes) {
-        std::string text(raw);
-        auto toks = tokenize_term(vocab, text);
-        if (toks.empty()) continue;
-        const bool dup = std::any_of(result.begin(), result.end(),
-                                     [&](const ElisionPrefix & existing) {
-                                         return existing.tokens == toks;
-                                     });
-        if (!dup) {
-            result.push_back({std::move(text), std::move(toks)});
-        }
-    }
-    return result;
-}
-
-// Token paths of one written form: as a separate word, and right after common
-// apostrophe elisions, where it is split otherwise. Leading separators and
-// punctuation stay unscored, so a list of commands does not favour every slash.
-void add_term(const llama_vocab * vocab, const std::string & term,
-              const std::vector<ElisionPrefix> & prefixes,
-              std::vector<lexis::ContextBiasingTree::Phrase> & paths) {
-    auto push_phrase = [&](lexis::ContextBiasingTree::Phrase phrase) {
-        while (phrase.unscored < phrase.tokens.size() &&
-               !has_letter_or_digit(vocab, phrase.tokens[phrase.unscored])) {
-            ++phrase.unscored;
-        }
-        if (phrase.unscored < phrase.tokens.size()) {
-            paths.push_back(std::move(phrase));
-        }
-    };
-    push_phrase({tokenize_term(vocab, term), 0});
-    for (const auto & prefix : prefixes) {
-        auto elided = tokenize_term(vocab, prefix.text + term);
-        const size_t n = prefix.tokens.size();
-        if (elided.size() > n &&
-            std::equal(prefix.tokens.begin(), prefix.tokens.end(), elided.begin())) {
-            elided.erase(elided.begin(), elided.begin() + static_cast<std::ptrdiff_t>(n - 1));
-            push_phrase({std::move(elided), 1});
-        }
-    }
-}
-
 std::string render(const llama_vocab * vocab, const Tokens & tokens) {
     std::string text(1024, '\0');
     auto write = [&] {
@@ -316,7 +254,7 @@ struct lexis_cohere {
     }
 
     // Consecutive previews carry the same terms, so keep their automaton.
-    void prepare_bias(const lexis_asr_request & req) {
+    void prepare_bias(const lexis_asr_request & req, lexis_control control) {
         const std::array<float, 3> scores{req.strength, req.start_score, req.depth_scaling};
         if (!std::all_of(scores.begin(), scores.end(),
                          [](float x) { return std::isfinite(x) && x >= 0.0f && x <= max_bias_param; }) ||
@@ -355,9 +293,13 @@ struct lexis_cohere {
         }
         clear_bias();
         const auto * vocab = llama_model_get_vocab(model.get());
-        const auto prefixes = elision_prefixes(vocab);
-        std::vector<lexis::ContextBiasingTree::Phrase> paths;
-        for (const auto & term : terms) add_term(vocab, term, prefixes, paths);
+        auto paths = lexis::cohere::term_paths(terms, control,
+            [vocab](const std::string & input, llama_token * out, int32_t capacity) {
+                if (input.size() > max_context_bytes) lexis::fail(LEXIS_INVALID, "Invalid Cohere bias term");
+                return llama_tokenize(vocab, input.data(), static_cast<int32_t>(input.size()),
+                                      out, capacity, false, false);
+            },
+            [vocab](llama_token token) { return has_letter_or_digit(vocab, token); });
         std::sort(paths.begin(), paths.end(), [](const auto & a, const auto & b) {
             if (a.tokens != b.tokens) return a.tokens < b.tokens;
             return a.unscored < b.unscored;
@@ -365,7 +307,9 @@ struct lexis_cohere {
         paths.erase(std::unique(paths.begin(), paths.end(), [](const auto & a, const auto & b) {
             return a.tokens == b.tokens && a.unscored == b.unscored;
         }), paths.end());
+        lexis::check(control);
         bias.build(paths, req.strength, req.start_score, req.depth_scaling);
+        lexis::check(control);
         bias_active = bias.active();
         bias_terms = std::move(terms);
         bias_scores = scores;
@@ -500,7 +444,7 @@ struct lexis_cohere {
             }
         }
         tokens.clear();
-        prepare_bias(req);
+        prepare_bias(req, control);
         const auto select = [&](const float * scores) {
             const auto best = greedy(scores, vocab_size);
             if (!bias_active) return best;
