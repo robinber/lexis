@@ -342,9 +342,9 @@ impl CorrectionWindow {
         self.cancelled.cancel();
     }
 
-    /// Cancel the session and drop what the backend keeps from it.
-    pub fn discard(&self) {
-        self.cancel();
+    /// Drop what the backend keeps from this session. Call it once every
+    /// correction has returned: a later one would bring the vocabulary back.
+    pub fn forget(&self) {
         self.backend.forget_session();
     }
 

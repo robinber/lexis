@@ -703,8 +703,7 @@ mod tests {
                 (raw.to_owned(), CorrectionStatus::Ok)
             );
             if discard {
-                window.discard();
-                assert!(window.is_cancelled());
+                window.forget();
             }
         }
         let log = log.lock().unwrap_or_else(|err| err.into_inner());
