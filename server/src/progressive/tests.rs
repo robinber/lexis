@@ -963,6 +963,122 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
 }
 
 #[test]
+fn only_an_unfinished_session_forgets_its_vocabulary() -> Result<(), SessionError> {
+    struct Resident(AtomicU64);
+    impl ProofreadBackend for Resident {
+        fn forget_session(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn apply(
+            &self,
+            raw: &str,
+            _: &[String],
+            _: WritingProfile,
+            _: &CorrectionContext<'_>,
+        ) -> Result<(String, CorrectionStatus), ProofreadError> {
+            Ok((raw.to_owned(), CorrectionStatus::Ok))
+        }
+    }
+
+    for (end, forgotten) in [("finish", 0), ("cancel", 1), ("drop", 1)] {
+        let backend = Arc::new(Resident(AtomicU64::new(0)));
+        let mut config = SessionConfig::new(end);
+        config.correction = true;
+        let mut session = open_session(
+            config,
+            &BTreeMap::new(),
+            |_, _, _| Ok(ConstDecoder(DecodedSegment::normal("text"))),
+            Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
+            Arc::new(FakeClock::new(0)),
+            Arc::new(Tracer::disabled()),
+            |_| {},
+        )?;
+        session.push_audio_chunk(&vec![1u8; FRAME * 2], true, None, |_| {})?;
+        match end {
+            "finish" => session.finish(None, |_| {})?,
+            "cancel" => session.cancel(|_| {})?,
+            _ => {}
+        }
+        drop(session);
+        assert_eq!(backend.0.load(Ordering::Relaxed), forgotten, "{end}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_session_forgets_after_its_last_correction_stops() -> Result<(), SessionError> {
+    struct Slow {
+        started: std::sync::mpsc::SyncSender<()>,
+        stopped: AtomicBool,
+        forgotten: AtomicBool,
+    }
+    impl ProofreadBackend for Slow {
+        fn forget_session(&self) {
+            assert!(self.stopped.load(Ordering::Acquire));
+            self.forgotten.store(true, Ordering::Release);
+        }
+
+        fn apply(
+            &self,
+            raw: &str,
+            _: &[String],
+            _: WritingProfile,
+            ctx: &CorrectionContext<'_>,
+        ) -> Result<(String, CorrectionStatus), ProofreadError> {
+            let _ = self.started.try_send(());
+            assert!(ctx.wait_cancelled(Duration::from_secs(2)));
+            std::thread::sleep(Duration::from_millis(50));
+            self.stopped.store(true, Ordering::Release);
+            Ok((raw.to_owned(), CorrectionStatus::Incomplete))
+        }
+    }
+
+    let loud = 1000i16.to_le_bytes().repeat(FRAME);
+    for end in ["cancel", "drop", "error"] {
+        let (started, running) = std::sync::mpsc::sync_channel(1);
+        let backend = Arc::new(Slow {
+            started,
+            stopped: AtomicBool::new(false),
+            forgotten: AtomicBool::new(false),
+        });
+        let mut config = SessionConfig::new(end);
+        config.mode = TranscriptionMode::Clean;
+        config.correction = true;
+        config.preview_ms = 20;
+        config.first_preview_ms = Some(20);
+        let mut session = open_session(
+            config,
+            &BTreeMap::new(),
+            |_, _, _| {
+                Ok(ConstDecoder(DecodedSegment::normal(
+                    "Text here. Next task.",
+                )))
+            },
+            Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
+            Arc::new(FakeClock::new(1000)),
+            Arc::new(Tracer::disabled()),
+            |_| {},
+        )?;
+        // Two previews start an active background proofreader job.
+        session.push_packet(&loud, true, None, |_| {})?;
+        session.push_packet(&loud, true, None, |_| {})?;
+        assert!(running.recv_timeout(Duration::from_secs(2)).is_ok());
+        match end {
+            "cancel" => session.cancel(|_| {})?,
+            "error" => {
+                let oversized = vec![0u8; FRAME_BYTES + 1];
+                assert!(session.push_packet(&oversized, true, None, |_| {}).is_err());
+            }
+            _ => {}
+        }
+        drop(session);
+        assert!(backend.forgotten.load(Ordering::Acquire), "{end}");
+    }
+    Ok(())
+}
+
+#[test]
 fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Result<(), SessionError>
 {
     let loud = 1000i16.to_le_bytes().repeat(FRAME);

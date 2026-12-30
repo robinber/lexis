@@ -190,6 +190,10 @@ pub trait ProofreadBackend: Send + Sync {
         true
     }
 
+    /// Drop the text and vocabulary kept from a dictation that was cancelled
+    /// or lost, without waiting for the model.
+    fn forget_session(&self) {}
+
     /// Proofread `raw` using session `terms` and `profile`, polling `ctx` for
     /// cooperative cancellation or deadline expiry.
     ///
@@ -336,6 +340,12 @@ impl CorrectionWindow {
     /// Signal session-wide cancellation and wake any waiting proofreading calls.
     pub fn cancel(&self) {
         self.cancelled.cancel();
+    }
+
+    /// Drop what the backend keeps from this session. Call it once every
+    /// correction has returned: a later one would bring the vocabulary back.
+    pub fn forget(&self) {
+        self.backend.forget_session();
     }
 
     /// Return whether session-wide cancellation has been signalled.

@@ -636,8 +636,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         let cleanup_elapsed =
             cleanup_start.map(|start| self.tracer.now_monotonic().saturating_sub(start));
         if let Err(err) = cleanup {
-            self.state = SessionState::Errored;
-            self.committed.clear();
+            self.fail_internal();
             return Err(err);
         }
         self.state = SessionState::Closed;
@@ -681,11 +680,19 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         Ok(())
     }
 
+    fn discard_corrections(&mut self) -> Result<(), SessionError> {
+        let cleanup = self.cleanup_workers();
+        if let Some(window) = &self.window {
+            window.forget();
+        }
+        cleanup
+    }
+
     fn fail_internal(&mut self) {
         self.state = SessionState::Errored;
         self.stream.cancel();
         self.committed.clear();
-        let _ = self.cleanup_workers();
+        let _ = self.discard_corrections();
     }
 
     fn abort_checked(&mut self, emit: &mut impl FnMut(SessionEvent)) -> Result<(), SessionError> {
@@ -696,7 +703,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         }
         self.state = SessionState::Closed;
         self.stream.cancel();
-        let cleanup = self.cleanup_workers();
+        let cleanup = self.discard_corrections();
         self.committed.clear();
         if let Err(err) = cleanup {
             self.state = SessionState::Errored;
@@ -824,6 +831,10 @@ impl<R: SegmentRecognizer> DictationSession<R> {
 impl<R: SegmentRecognizer> Drop for DictationSession<R> {
     fn drop(&mut self) {
         self.stream.cancel();
-        let _ = self.cleanup_workers();
+        let _ = if self.state == SessionState::Active {
+            self.discard_corrections()
+        } else {
+            self.cleanup_workers()
+        };
     }
 }

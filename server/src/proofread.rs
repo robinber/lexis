@@ -22,18 +22,24 @@ use crate::{
         CorrectionContext, CorrectionStatus, GenerationStats, ProofreadBackend, ProofreadError,
         validate_correction_output,
     },
-    prompts::{WritingProfile, correction_input},
+    prompts::{CorrectionInput, WritingProfile, correction_input},
 };
 
 /// How often a waiting caller rechecks its stop conditions.
 const STOP_POLL: Duration = Duration::from_millis(5);
 
 struct Job {
-    user: String,
+    user: CorrectionInput,
+    raw: String,
     budget: usize,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
     reply: SyncSender<Result<ProofreadOutput, EngineError>>,
+}
+
+enum Task {
+    Correct(Job),
+    Forget,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +67,7 @@ fn check_state(state: State) -> Result<(), ProofreadError> {
 struct CoordinatorState {
     availability: State,
     pending: Option<Job>,
+    forget: bool,
     busy: bool,
     #[cfg(test)]
     waiters: usize,
@@ -83,6 +90,7 @@ impl Coordinator {
             state: Mutex::new(CoordinatorState {
                 availability: State::Recovering,
                 pending: None,
+                forget: false,
                 busy: false,
                 #[cfg(test)]
                 waiters: 0,
@@ -144,20 +152,24 @@ impl Coordinator {
         state.availability == State::Recovering
     }
 
-    fn take(&self) -> Option<Job> {
+    fn take(&self) -> Option<Task> {
         let mut state = self
             .changed
             .wait_while(self.lock(), |s| {
-                s.availability != State::Closed && s.pending.is_none()
+                s.availability != State::Closed && s.pending.is_none() && !s.forget
             })
             .unwrap_or_else(|err| err.into_inner());
         if state.availability == State::Closed {
             state.pending = None;
             return None;
         }
+        // A waiting job belongs to a later dictation than the forgotten one.
+        if std::mem::take(&mut state.forget) {
+            return Some(Task::Forget);
+        }
         let job = state.pending.take()?;
         state.busy = true;
-        Some(job)
+        Some(Task::Correct(job))
     }
 
     fn finish_job(&self) {
@@ -290,7 +302,9 @@ impl ProofreadModel {
                         let output = engine.proofread(
                             ProofreadRequest {
                                 system,
-                                user: &input,
+                                user: &input.text,
+                                context_len: input.context_len,
+                                draft: warmup,
                                 max_tokens: owner_settings.budget.output_tokens(warmup),
                             },
                             Control {
@@ -316,37 +330,51 @@ impl ProofreadModel {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some(job) = owner_coordinator.take() {
-                    // This bit carries no other data. Request and result
-                    // visibility are synchronized by the coordinator and reply channel.
-                    let cancelled = || job.cancelled.load(Ordering::Relaxed);
-                    let result = resident.proofread(
-                        ProofreadRequest {
-                            system,
-                            user: &job.user,
-                            max_tokens: job.budget,
-                        },
-                        Control {
-                            deadline: Some(job.deadline),
-                            cancelled: Some(&cancelled),
-                        },
-                    );
-                    let reload = matches!(
-                        result,
-                        Err(EngineError::NativeFailure(_)
-                            | EngineError::InvalidOutput
-                            | EngineError::SessionClosed)
-                    );
-                    if reload {
-                        owner_coordinator.set_availability(State::Recovering);
-                    }
-                    drop(job.user);
-                    if !reload {
-                        owner_coordinator.finish_job();
-                    }
-                    // The reply acknowledges that even cancelled inference has
-                    // stopped and released the request. Never replay it.
-                    let _ = job.reply.send(result);
+                while let Some(task) = owner_coordinator.take() {
+                    let reload = match task {
+                        Task::Forget => {
+                            let failed = resident.forget().is_err();
+                            if failed {
+                                owner_coordinator.set_availability(State::Recovering);
+                            }
+                            failed
+                        }
+                        Task::Correct(job) => {
+                            // This bit carries no other data. Request and result
+                            // visibility are synchronized by the coordinator and reply channel.
+                            let cancelled = || job.cancelled.load(Ordering::Relaxed);
+                            let result = resident.proofread(
+                                ProofreadRequest {
+                                    system,
+                                    user: &job.user.text,
+                                    context_len: job.user.context_len,
+                                    draft: &job.raw,
+                                    max_tokens: job.budget,
+                                },
+                                Control {
+                                    deadline: Some(job.deadline),
+                                    cancelled: Some(&cancelled),
+                                },
+                            );
+                            let reload = matches!(
+                                result,
+                                Err(EngineError::NativeFailure(_)
+                                    | EngineError::InvalidOutput
+                                    | EngineError::SessionClosed)
+                            );
+                            if reload {
+                                owner_coordinator.set_availability(State::Recovering);
+                            }
+                            drop((job.user, job.raw));
+                            if !reload {
+                                owner_coordinator.finish_job();
+                            }
+                            // The reply acknowledges that even cancelled inference has
+                            // stopped and released the request. Never replay it.
+                            let _ = job.reply.send(result);
+                            reload
+                        }
+                    };
                     if reload {
                         drop(resident);
                         // Failed warmups belong to recovery, never to the next
@@ -406,6 +434,11 @@ impl ProofreadBackend for ProofreadModel {
         state.availability == State::Ready
     }
 
+    fn forget_session(&self) {
+        self.coordinator.lock().forget = true;
+        self.coordinator.changed.notify_all();
+    }
+
     fn apply(
         &self,
         raw: &str,
@@ -431,6 +464,7 @@ impl ProofreadBackend for ProofreadModel {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut job = Some(Job {
             user: correction_input(&self.pack, profile, terms, raw).map_err(unavailable)?,
+            raw: raw.to_owned(),
             budget: stats.budget,
             deadline,
             cancelled: Arc::clone(&cancelled),
@@ -555,7 +589,7 @@ mod tests {
         terms: &[String],
         raw: &str,
     ) -> Result<String, PromptError> {
-        correction_input(pack(), profile, terms, raw)
+        Ok(correction_input(pack(), profile, terms, raw)?.text)
     }
 
     fn request_limit() -> Duration {
@@ -627,6 +661,53 @@ mod tests {
         assert_eq!(apply(), ("z".to_owned(), CorrectionStatus::Unavailable));
         wait_for(&backend, State::Ready);
         assert_eq!(apply(), ("x".to_owned(), CorrectionStatus::Ok));
+        Ok(())
+    }
+
+    #[test]
+    fn a_discarded_dictation_is_forgotten_before_the_next_one() -> Result<(), Box<dyn Error>> {
+        struct Recorder(Arc<Mutex<Vec<String>>>);
+        impl Recorder {
+            fn push(&self, entry: &str) {
+                let mut log = self.0.lock().unwrap_or_else(|err| err.into_inner());
+                log.push(entry.to_owned());
+            }
+        }
+        impl ProofreadEngine for Recorder {
+            fn proofread(
+                &mut self,
+                request: ProofreadRequest<'_>,
+                control: Control<'_>,
+            ) -> Result<ProofreadOutput, EngineError> {
+                self.push(request.draft);
+                let context = request.user.get(..request.context_len);
+                assert!(context.is_some_and(|text| text.ends_with(": \"")));
+                MockProofreader::new(request.draft).proofread(request, control)
+            }
+
+            fn forget(&mut self) -> Result<(), EngineError> {
+                self.push("forget");
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let owned = Arc::clone(&log);
+        let backend = Arc::new(ProofreadModel::spawn(shared_pack(), move || {
+            Ok(Recorder(Arc::clone(&owned)))
+        })?);
+        for (raw, discard) in [("one", false), ("two", true), ("three", false)] {
+            let window = CorrectionWindow::with_system_clock(backend.clone());
+            assert_eq!(
+                window.apply(raw, &[], WritingProfile::Codex),
+                (raw.to_owned(), CorrectionStatus::Ok)
+            );
+            if discard {
+                window.forget();
+            }
+        }
+        let log = log.lock().unwrap_or_else(|err| err.into_inner());
+        assert_eq!(*log, [warmup_prompt(), "one", "two", "forget", "three"]);
         Ok(())
     }
 

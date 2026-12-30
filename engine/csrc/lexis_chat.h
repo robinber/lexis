@@ -12,6 +12,18 @@ extern "C" {
 // including requests interrupted or truncated by the token limit.
 typedef struct lexis_chat lexis_chat;
 typedef struct {
+    const char * system;
+    const char * user;
+    // Leading bytes of user that later requests are likely to repeat. The
+    // handle keeps them evaluated, with the system message, until
+    // lexis_chat_forget or a request that starts differently.
+    size_t context_len;
+    // Text the answer is likely to repeat, or "". It never changes what the
+    // model prefers. A speculative handle checks it in one pass.
+    const char * draft;
+    size_t max_tokens;
+} lexis_chat_request;
+typedef struct {
     const char * text;
     size_t text_len;
     size_t prompt_tokens;
@@ -35,14 +47,15 @@ typedef struct {
 void lexis_chat_get_limits(lexis_chat_limits * out) LEXIS_NOEXCEPT;
 // architecture is the required general.architecture of the model file, which
 // must also embed a chat template. speculative is 0 for greedy generation
-// alone or 1 to draft repeated n-grams for the same greedy target. Both
+// alone or 1 to check the draft of each request for the same greedy target. Both
 // settings are immutable for this handle.
 int lexis_chat_open(const char * model, const char * architecture, size_t context_size,
                     int speculative, lexis_chat ** out, lexis_error * error) LEXIS_NOEXCEPT;
-int lexis_chat_complete(lexis_chat * engine, const char * system_prompt, const char * user_prompt,
-                        size_t max_tokens, lexis_control control,
+int lexis_chat_complete(lexis_chat * engine, const lexis_chat_request * request, lexis_control control,
                         lexis_chat_result * out, lexis_error * error) LEXIS_NOEXCEPT;
 int lexis_chat_reset(lexis_chat * engine, lexis_error * error) LEXIS_NOEXCEPT;
+// Drop the evaluated system message and user context.
+int lexis_chat_forget(lexis_chat * engine, lexis_error * error) LEXIS_NOEXCEPT;
 void lexis_chat_free(lexis_chat * engine) LEXIS_NOEXCEPT;
 #ifdef __cplusplus
 }
