@@ -2,6 +2,8 @@
 
 use std::{borrow::Cow, collections::BTreeMap, error::Error, fmt, sync::Arc};
 
+use lexis_protocol::MAX_SERVER_EVENT_BYTES;
+
 use crate::{
     config::{Config, Preview},
     diagnostics::{EndTrace, Timings, Tracer, round_tenths},
@@ -136,6 +138,8 @@ pub enum SessionError {
     InvalidVocabulary,
     /// Replacement pairs were rejected.
     InvalidReplacements(ReplacementError),
+    /// The expanded text alone exceeds the server event budget.
+    TranscriptTooLong,
     /// Preview cadence was zero.
     InvalidPreviewInterval,
     /// Correction was requested when no proofreader backend is loaded.
@@ -159,6 +163,7 @@ impl fmt::Display for SessionError {
         match self {
             Self::InvalidVocabulary => f.write_str("invalid session vocabulary"),
             Self::InvalidReplacements(err) => write!(f, "invalid session replacements: {err}"),
+            Self::TranscriptTooLong => f.write_str("transcript too long"),
             Self::InvalidPreviewInterval => f.write_str("preview intervals must be positive"),
             Self::CorrectionNotLoaded => {
                 f.write_str("correction requested but no proofreader is loaded")
@@ -181,6 +186,7 @@ impl Error for SessionError {
             Self::Stream(err) => err.source(),
             Self::InvalidReplacements(err) => Some(err),
             Self::InvalidVocabulary
+            | Self::TranscriptTooLong
             | Self::InvalidPreviewInterval
             | Self::CorrectionNotLoaded
             | Self::Terminated
@@ -271,7 +277,7 @@ pub struct DictationSession<R: SegmentRecognizer> {
     pub(super) progressive: Option<Proofreader>,
     clock: Arc<dyn Clock>,
     tracer: Arc<Tracer>,
-    committed: Vec<String>,
+    committed: String,
     join: JoinPolicy,
     retries: usize,
     review: bool,
@@ -417,7 +423,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             progressive,
             clock,
             tracer,
-            committed: Vec::new(),
+            committed: String::new(),
             join,
             retries: 0,
             review: false,
@@ -450,9 +456,29 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         }
         // Observe the pre-replacement ASR text so dictionary_hits reflects recognizer hits.
         self.stream.recognizer_mut().observe(&event);
-        // Previews, commits and the proofreader must all see the same rewritten text.
-        if let Cow::Owned(text) = self.replacements.apply(&event.text) {
-            event.text = text;
+        // A preview replaces its predecessor. Only a commit consumes space in
+        // the accumulated raw transcript. The transport also checks JSON size.
+        let mut remaining = MAX_SERVER_EVENT_BYTES;
+        let separator = if self.committed.is_empty() {
+            ""
+        } else {
+            self.join.separator()
+        };
+        if event.kind == UpdateKind::Commit && !event.text.is_empty() {
+            remaining = remaining.saturating_sub(self.committed.len() + separator.len());
+        }
+        match self.replacements.try_apply(&event.text, |bytes| {
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or(SessionError::TranscriptTooLong)?;
+            Ok(())
+        }) {
+            Ok(Cow::Owned(text)) => event.text = text,
+            Ok(Cow::Borrowed(_)) => {}
+            Err(error) => {
+                self.fail_internal();
+                return Err(error);
+            }
         }
         if let Some(progressive) = self.progressive.as_mut() {
             progressive.observe(&event);
@@ -460,7 +486,8 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         match event.kind {
             UpdateKind::Commit => {
                 if !event.text.is_empty() {
-                    self.committed.push(event.text.clone());
+                    self.committed.push_str(separator);
+                    self.committed.push_str(&event.text);
                 }
                 emit(SessionEvent::Update {
                     id: self.id.clone(),
@@ -495,7 +522,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         if self.window.as_ref().is_some_and(|w| w.is_cancelled()) {
             return self.abort_checked(emit);
         }
-        let raw = self.committed.join(self.join.separator());
+        let raw = std::mem::take(&mut self.committed);
         emit(SessionEvent::Raw {
             id: self.id.clone(),
             text: raw.clone(),
@@ -622,7 +649,8 @@ impl<R: SegmentRecognizer> DictationSession<R> {
     /// Returns [`SessionError::Terminated`] if a prior call failed, or
     /// [`SessionError::Stream`] on oversized packet or recognizer failure.
     /// Any error cancels and joins background workers and permanently
-    /// terminates this session before returning.
+    /// terminates this session before returning. An oversized expansion
+    /// returns [`SessionError::TranscriptTooLong`].
     pub fn push_packet(
         &mut self,
         packet: &[u8],
@@ -655,7 +683,8 @@ impl<R: SegmentRecognizer> DictationSession<R> {
     /// # Errors
     ///
     /// Returns [`SessionError::Terminated`] if a prior call failed, or
-    /// [`SessionError::Stream`] on recognizer failure.
+    /// [`SessionError::Stream`] on recognizer failure, or
+    /// [`SessionError::TranscriptTooLong`] for an oversized expansion.
     pub fn push_audio_chunk(
         &mut self,
         pcm: &[u8],
@@ -688,6 +717,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
     ///
     /// Returns [`SessionError::Terminated`] if a prior call failed,
     /// [`SessionError::WorkerPanicked`] if the background proofreader panicked,
+    /// [`SessionError::TranscriptTooLong`] for an oversized expansion,
     /// or [`SessionError::Stream`] on unpaired trailing byte or recognizer failure.
     pub fn finish(
         &mut self,
