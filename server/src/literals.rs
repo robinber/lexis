@@ -166,7 +166,7 @@ fn match_path_or_address(text: &str, chars: &[(usize, char)], start: usize) -> O
     // Both prefixes are ASCII, so their byte lengths are character counts.
     let mut end = if let Some(scheme) = scheme {
         let host = start + scheme.len();
-        char_at(chars, host).filter(|&ch| is_word(ch))?;
+        char_at(chars, host).filter(|&ch| is_word(ch) || ch == '[')?;
         host
     } else if drive {
         start + 3
@@ -174,11 +174,14 @@ fn match_path_or_address(text: &str, chars: &[(usize, char)], start: usize) -> O
         start
     };
     let mut parentheses = 0_usize;
+    let mut brackets = 0_usize;
     while let Some(ch) = char_at(chars, end) {
         if scheme.is_some() {
             match ch {
                 '(' => parentheses += 1,
                 ')' if parentheses > 0 => parentheses -= 1,
+                '[' => brackets += 1,
+                ']' if brackets > 0 => brackets -= 1,
                 ':' | '?' | '&' | '=' | '#' | '!' | '$' | '\'' | '*' | ',' | ';' => {}
                 _ if !token_char(ch) => break,
                 _ => {}
@@ -198,8 +201,19 @@ fn match_path_or_address(text: &str, chars: &[(usize, char)], start: usize) -> O
         end -= 1;
     }
     let token = text.get(begin..byte_offset(text, chars, end))?;
-    (scheme.is_some() || (drive && end > start + 3) || email_address(token) || explicit_path(token))
-        .then_some(end)
+    if scheme.is_some() || email_address(token) {
+        return Some(end);
+    }
+    if (drive && end > start + 3) || explicit_path(token) {
+        // A path prefix must not hide a command suffix such as ./agent:sync.
+        if char_at(chars, end) == Some(':')
+            && let Some(suffix) = identifier_end(chars, end + 1, false, is_command_char, ":./")
+        {
+            end = suffix;
+        }
+        return Some(end);
+    }
+    None
 }
 
 // Keep marks attached without normalization. Only a marker embedded in

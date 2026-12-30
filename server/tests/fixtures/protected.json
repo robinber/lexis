@@ -1,5 +1,17 @@
 [
   {
+    "raw": "run ./agent:sync and ~/agent:sync",
+    "literals": ["./agent:sync", "~/agent:sync"],
+    "accepted": "Run ./agent:sync and ~/agent:sync.",
+    "rejected": ["Run ./agent:stop and ~/agent:sync.", "Run ./agent:sync and ~/agent:stop."]
+  },
+  {
+    "raw": "use https://[::1]/?tags[]=red",
+    "literals": ["https://[::1]/?tags[]=red"],
+    "accepted": "Use [https://[::1]/?tags[]=red].",
+    "rejected": ["Use https://[::1]/?tags[]=blue.", "Use https://[::2]/?tags[]=red."]
+  },
+  {
     "raw": "read (https://example.org/a_(b))",
     "literals": ["https://example.org/a_(b)"],
     "accepted": "Read https://example.org/a_(b).",
