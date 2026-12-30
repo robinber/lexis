@@ -648,6 +648,45 @@ impl Proofreader {
         }
     }
 
+    // Keep every attempt on the same worker and release deadline. A panic in
+    // a discarded draft must be noticed before the backend can run again.
+    fn final_job(&mut self, source: &str) -> (String, CorrectionStatus) {
+        let job = self
+            .take_tail(source)
+            .or_else(|| self.send(source.to_owned(), JobKind::Final));
+        match job.map_or(JobOutcome::WorkerDisconnected, ActiveJob::wait) {
+            JobOutcome::Done(result) => result,
+            JobOutcome::BackendError => (String::new(), CorrectionStatus::Unavailable),
+            JobOutcome::WorkerDisconnected => {
+                self.worker_panicked = true;
+                (String::new(), CorrectionStatus::Unavailable)
+            }
+        }
+    }
+
+    fn finish_pending(&mut self) {
+        let source = std::mem::take(&mut self.pending).text;
+        let result = self.final_job(&source);
+        if result.1 == CorrectionStatus::ContextTooLong
+            && let Some(split) = segment::retry_split(&self.pack, &source)
+        {
+            drop(result);
+            // A large dictionary can overflow even a fragment. Never split again.
+            let first = self.final_job(split.prefix);
+            self.accept(
+                split.prefix.to_owned(),
+                Some(split.separator.to_owned()),
+                first,
+            );
+            if self.failure.is_none() {
+                let second = self.final_job(split.rest);
+                self.accept(split.rest.to_owned(), None, second);
+            }
+        } else {
+            self.accept(source, None, result);
+        }
+    }
+
     /// Finalize progressive proofreading for `raw`, joining any remaining
     /// pending block and enforcing whole-result source and literal invariants.
     #[must_use]
@@ -666,21 +705,7 @@ impl Proofreader {
             );
         }
         if self.failure.is_none() && !self.pending.text.is_empty() {
-            let source = std::mem::take(&mut self.pending).text;
-            // The worker also takes this job, so a panic in a discarded one is
-            // noticed before the backend runs again.
-            let job = self
-                .take_tail(&source)
-                .or_else(|| self.send(source.clone(), JobKind::Final));
-            let outcome = job.map_or(JobOutcome::WorkerDisconnected, ActiveJob::wait);
-            match outcome {
-                JobOutcome::Done(result) => self.accept(source, None, result),
-                JobOutcome::BackendError => self.failure = Some(CorrectionStatus::Unavailable),
-                JobOutcome::WorkerDisconnected => {
-                    self.worker_panicked = true;
-                    self.failure = Some(CorrectionStatus::Unavailable);
-                }
-            }
+            self.finish_pending();
         }
         if let Some(failure) = self.failure {
             return (raw.to_owned(), failure);
