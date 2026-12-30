@@ -10,6 +10,12 @@ pub struct ProofreadRequest<'a> {
     pub system: &'a str,
     /// Input text and optional vocabulary selected by the caller.
     pub user: &'a str,
+    /// Leading bytes of `user` that later requests are likely to repeat, such
+    /// as the vocabulary. The engine keeps them evaluated between requests.
+    pub context_len: usize,
+    /// Text the answer is likely to repeat, or an empty string. It only makes
+    /// the answer faster.
+    pub draft: &'a str,
     /// Maximum sampled tokens including completion markers, within the
     /// engine's limit.
     pub max_tokens: usize,
@@ -40,8 +46,14 @@ impl ProofreadRequest<'_> {
         if self.system.len().saturating_add(self.user.len()) > limits.max_prompt_bytes {
             return Err(EngineError::ContextTooLong);
         }
-        if self.system.contains('\0') || self.user.contains('\0') {
+        if [self.system, self.user, self.draft]
+            .iter()
+            .any(|text| text.contains('\0'))
+        {
             return Err(EngineError::InvalidInput("embedded NUL"));
+        }
+        if !self.user.is_char_boundary(self.context_len) {
+            return Err(EngineError::InvalidInput("context length"));
         }
         Ok(())
     }
@@ -97,7 +109,8 @@ impl fmt::Debug for ProofreadOutput {
     }
 }
 
-/// Stateless correction requests. Each completion has an independent history.
+/// Correction requests with independent histories. An answer never depends on
+/// an earlier request.
 pub trait ProofreadEngine {
     /// Generate a correction. The caller still validates protected literals.
     ///
@@ -110,6 +123,15 @@ pub trait ProofreadEngine {
         request: ProofreadRequest<'_>,
         control: Control<'_>,
     ) -> Result<ProofreadOutput, EngineError>;
+
+    /// Drop everything kept from earlier requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails and must be loaded again.
+    fn forget(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
 }
 
 /// CPU test double with one token per Unicode scalar, plus one end token.
@@ -188,13 +210,14 @@ pub struct ChatOptions<'a> {
     pub architecture: &'a str,
     /// Context window allocated for one request, in tokens.
     pub context_tokens: usize,
-    /// Draft repeated n-grams and verify them in one pass. The answer is the
+    /// Check the draft of each request in one pass. The answer is the
     /// same greedy text with or without drafts.
     pub speculative: bool,
 }
 
 /// Thread-affine chat model using the model's embedded chat template. Requests
-/// share only the evaluated system message, never each other's input or answer.
+/// share only the evaluated system message and context, never each other's
+/// input or answer.
 #[derive(Debug)]
 pub struct ChatModel {
     handle: crate::ffi::ChatHandle,
@@ -234,6 +257,10 @@ impl ProofreadEngine for ChatModel {
         let reset = self.handle.reset();
         finish_proofread(result, reset, &run)
     }
+
+    fn forget(&mut self) -> Result<(), EngineError> {
+        self.handle.forget()
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +275,8 @@ mod tests {
         ProofreadRequest {
             system: "s",
             user: "u",
+            context_len: 0,
+            draft: "",
             max_tokens: 4,
         }
     }
@@ -333,6 +362,19 @@ mod tests {
             },
             ProofreadRequest {
                 user: "\0",
+                ..request()
+            },
+            ProofreadRequest {
+                draft: "\0",
+                ..request()
+            },
+            ProofreadRequest {
+                context_len: 2,
+                ..request()
+            },
+            ProofreadRequest {
+                user: "é",
+                context_len: 1,
                 ..request()
             },
         ] {

@@ -19,6 +19,15 @@ struct Limits {
     max_prompt_bytes: usize,
 }
 
+#[repr(C)]
+struct Request {
+    system: *const c_char,
+    user: *const c_char,
+    context_len: usize,
+    draft: *const c_char,
+    max_tokens: usize,
+}
+
 #[derive(Default)]
 #[repr(C)]
 struct Output {
@@ -57,14 +66,13 @@ unsafe extern "C" {
     ) -> c_int;
     fn lexis_chat_complete(
         engine: *mut c_void,
-        system: *const c_char,
-        user: *const c_char,
-        max_tokens: usize,
+        request: *const Request,
         control: NativeControl,
         out: *mut Output,
         error: *mut ErrorBuffer,
     ) -> c_int;
     fn lexis_chat_reset(engine: *mut c_void, error: *mut ErrorBuffer) -> c_int;
+    fn lexis_chat_forget(engine: *mut c_void, error: *mut ErrorBuffer) -> c_int;
     fn lexis_chat_free(engine: *mut c_void);
 }
 
@@ -142,6 +150,13 @@ impl ChatHandle {
         status(unsafe { lexis_chat_reset(self.raw.as_ptr(), &raw mut error) })
     }
 
+    pub(crate) fn forget(&mut self) -> Result<(), EngineError> {
+        let mut error = ErrorBuffer::new();
+        // SAFETY: The live handle is exclusive and no reference to output
+        // storage survives a call. Error storage is initialized and writable.
+        status(unsafe { lexis_chat_forget(self.raw.as_ptr(), &raw mut error) })
+    }
+
     pub(crate) fn complete(
         &mut self,
         request: ProofreadRequest<'_>,
@@ -149,17 +164,23 @@ impl ChatHandle {
     ) -> Result<ProofreadOutput, EngineError> {
         let system = c_string(request.system)?;
         let user = c_string(request.user)?;
+        let draft = c_string(request.draft)?;
+        let native = Request {
+            system: system.as_ptr(),
+            user: user.as_ptr(),
+            context_len: request.context_len,
+            draft: draft.as_ptr(),
+            max_tokens: request.max_tokens,
+        };
         let mut output = Output::default();
         let mut error = ErrorBuffer::new();
-        // SAFETY: The handle is exclusive. Both strings and callback state
-        // remain borrowed for the synchronous call only. Output and error
+        // SAFETY: The handle is exclusive. The request, its strings and the
+        // callback state remain borrowed for the synchronous call only. Output and error
         // slots are initialized and disjoint. The callback runs on this thread.
         status(unsafe {
             lexis_chat_complete(
                 self.raw.as_ptr(),
-                system.as_ptr(),
-                user.as_ptr(),
-                request.max_tokens,
+                &raw const native,
                 NativeControl::new(run),
                 &raw mut output,
                 &raw mut error,

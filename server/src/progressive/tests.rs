@@ -963,6 +963,50 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
 }
 
 #[test]
+fn only_an_unfinished_session_forgets_its_vocabulary() -> Result<(), SessionError> {
+    struct Resident(AtomicU64);
+    impl ProofreadBackend for Resident {
+        fn forget_session(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn apply(
+            &self,
+            raw: &str,
+            _: &[String],
+            _: WritingProfile,
+            _: &CorrectionContext<'_>,
+        ) -> Result<(String, CorrectionStatus), ProofreadError> {
+            Ok((raw.to_owned(), CorrectionStatus::Ok))
+        }
+    }
+
+    for (end, forgotten) in [("finish", 0), ("cancel", 1), ("drop", 1)] {
+        let backend = Arc::new(Resident(AtomicU64::new(0)));
+        let mut config = SessionConfig::new(end);
+        config.correction = true;
+        let mut session = open_session(
+            config,
+            &BTreeMap::new(),
+            |_, _, _| Ok(ConstDecoder(DecodedSegment::normal("text"))),
+            Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
+            Arc::new(FakeClock::new(0)),
+            Arc::new(Tracer::disabled()),
+            |_| {},
+        )?;
+        session.push_audio_chunk(&vec![1u8; FRAME * 2], true, None, |_| {})?;
+        match end {
+            "finish" => session.finish(None, |_| {})?,
+            "cancel" => session.cancel(|_| {})?,
+            _ => {}
+        }
+        drop(session);
+        assert_eq!(backend.0.load(Ordering::Relaxed), forgotten, "{end}");
+    }
+    Ok(())
+}
+
+#[test]
 fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Result<(), SessionError>
 {
     let loud = 1000i16.to_le_bytes().repeat(FRAME);

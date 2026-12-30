@@ -110,7 +110,9 @@ fn prompts_and_profiles() -> Result<()> {
         .collect();
     let corrections = correction_cases
         .iter()
-        .map(|(profile, terms, raw)| correction_input(&pack, *profile, terms, raw))
+        .map(|(profile, terms, raw)| {
+            correction_input(&pack, *profile, terms, raw).map(|input| input.text)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     golden::check(
         "prompts",

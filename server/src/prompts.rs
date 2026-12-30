@@ -292,6 +292,15 @@ pub fn context_text(pack: Option<&LanguagePack>, profile: WritingProfile) -> Str
     })
 }
 
+/// One user message for the correction model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorrectionInput {
+    /// The complete message.
+    pub text: String,
+    /// Bytes before the transcript, which every block of a dictation repeats.
+    pub context_len: usize,
+}
+
 /// Serialize the user message of one proofreading request.
 ///
 /// The message is a JSON object whose keys come from the pack, in the order
@@ -307,7 +316,7 @@ pub fn correction_input(
     profile: WritingProfile,
     terms: &[String],
     raw: &str,
-) -> Result<String, PromptError> {
+) -> Result<CorrectionInput, PromptError> {
     let fields = pack.correction_fields();
     let write_str = |buf: &mut Vec<u8>, value: &str| -> Result<(), PromptError> {
         serde_json::to_writer(buf, value).map_err(|source| PromptError::Json { path: None, source })
@@ -340,12 +349,14 @@ pub fn correction_input(
     buf.extend_from_slice(b"], ");
     write_str(&mut buf, &fields.transcript)?;
     buf.extend_from_slice(b": ");
+    let context_len = buf.len() + 1; // with the opening quote
     write_str(&mut buf, raw)?;
     buf.push(b'}');
-    String::from_utf8(buf).map_err(|err| PromptError::Json {
+    let text = String::from_utf8(buf).map_err(|err| PromptError::Json {
         path: None,
         source: serde::ser::Error::custom(err),
-    })
+    })?;
+    Ok(CorrectionInput { text, context_len })
 }
 
 #[cfg(test)]
@@ -373,7 +384,10 @@ mod tests {
         assert_eq!(context_text(None, profile), "");
         assert_eq!(
             correction_input(&pack, profile, &terms, "x")?,
-            r#"{"x": "terminal", "y": ["  /doc  ", "b"], "z": "x"}"#
+            CorrectionInput {
+                text: r#"{"x": "terminal", "y": ["  /doc  ", "b"], "z": "x"}"#.to_owned(),
+                context_len: r#"{"x": "terminal", "y": ["  /doc  ", "b"], "z": ""#.len(),
+            }
         );
         Ok(())
     }
@@ -585,7 +599,7 @@ mod tests {
 
         let empty = correction_input(&pack, WritingProfile::Conversation, &[], "bonjour")?;
         assert_eq!(
-            empty,
+            empty.text,
             r#"{"profil": "conversation", "mots": [], "texte": "bonjour"}"#
         );
 
@@ -593,7 +607,7 @@ mod tests {
         let raw = "ligne 1\nligne 2\t\"é—日本\"";
         let rendered = correction_input(&pack, WritingProfile::Codex, &terms, raw)?;
         assert_eq!(
-            rendered,
+            rendered.text,
             r#"{"profil": "codex", "mots": ["a\"b\\c", "café"], "texte": "ligne 1\nligne 2\t\"é—日本\""}"#
         );
         Ok(())

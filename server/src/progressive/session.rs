@@ -671,6 +671,12 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         Ok(())
     }
 
+    fn forget_corrections(&self) {
+        if let Some(window) = &self.window {
+            window.discard();
+        }
+    }
+
     fn cleanup_workers(&mut self) -> Result<(), SessionError> {
         if let Some(window) = &self.window {
             window.cancel();
@@ -685,6 +691,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         self.state = SessionState::Errored;
         self.stream.cancel();
         self.committed.clear();
+        self.forget_corrections();
         let _ = self.cleanup_workers();
     }
 
@@ -696,6 +703,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         }
         self.state = SessionState::Closed;
         self.stream.cancel();
+        self.forget_corrections();
         let cleanup = self.cleanup_workers();
         self.committed.clear();
         if let Err(err) = cleanup {
@@ -824,6 +832,9 @@ impl<R: SegmentRecognizer> DictationSession<R> {
 impl<R: SegmentRecognizer> Drop for DictationSession<R> {
     fn drop(&mut self) {
         self.stream.cancel();
+        if self.state == SessionState::Active {
+            self.forget_corrections();
+        }
         let _ = self.cleanup_workers();
     }
 }

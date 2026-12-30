@@ -90,7 +90,9 @@ fn a_long_prefill_keeps_a_duration_unchanged() -> Result<(), Box<dyn Error>> {
     let user = correction_input(&pack, profile, &terms, raw)?;
     let request = ProofreadRequest {
         system: pack.correction_prompt(),
-        user: &user,
+        user: &user.text,
+        context_len: user.context_len,
+        draft: raw,
         max_tokens: settings.budget.output_tokens(raw),
     };
     assert_eq!(request.max_tokens, settings.budget.min);
@@ -124,9 +126,12 @@ fn recorded_requests_replay_identically() -> Result<(), Box<dyn Error>> {
     let system = pack.correction_prompt();
     assert!(system == replay.system, "system prompt differs");
     let first = replay.cases.first().ok_or("missing first case")?;
+    let first_input = correction_input(&pack, first.profile, &first.terms, &first.raw)?;
     let request = ProofreadRequest {
         system,
         user: &first.user,
+        context_len: first_input.context_len,
+        draft: &first.raw,
         max_tokens: settings.budget.output_tokens(&first.raw),
     };
     let control = Control::default();
@@ -144,10 +149,12 @@ fn recorded_requests_replay_identically() -> Result<(), Box<dyn Error>> {
         let mut latency = Vec::new();
         for (index, case) in replay.cases.iter().enumerate() {
             let input = correction_input(&pack, case.profile, &case.terms, &case.raw)?;
-            assert!(input == case.user, "prompt differs at case {index}");
+            assert!(input.text == case.user, "prompt differs at case {index}");
             let req = ProofreadRequest {
                 system,
-                user: &input,
+                user: &input.text,
+                context_len: input.context_len,
+                draft: &case.raw,
                 max_tokens: settings.budget.output_tokens(&case.raw),
             };
             let start = Instant::now();

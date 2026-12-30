@@ -217,7 +217,7 @@ pub struct Proofreading {
     pub architecture: String,
     /// Context window allocated for one request, in tokens.
     pub context_tokens: usize,
-    /// Draft repeated n-grams and verify them in one pass. The answer is the
+    /// Draft the transcript and verify it in one pass. The answer is the
     /// same greedy text with or without drafts.
     pub speculative: bool,
     /// Output token allowance.

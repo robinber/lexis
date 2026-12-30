@@ -23,7 +23,9 @@ Two models implement them today:
   is the one of the unbiased decoder.
 - `ChatModel` loads any GGUF chat model that embeds a chat template and has
   the architecture named in `ChatOptions`. It decodes greedily, optionally
-  drafting repeated n-grams for the same result. Pure-attention architectures
+  checking a draft of the answer in the same pass as the prompt. It keeps the
+  system message and the leading context of the user message evaluated between
+  requests, until `forget`. Pure-attention architectures
   roll back the attention KV cache; recurrent and hybrid architectures also
   require recurrent-state rollback support in llama.cpp, otherwise loading with
   `speculative` fails and it must be disabled.
