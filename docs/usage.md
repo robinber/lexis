@@ -28,8 +28,13 @@ exits unexpectedly, the CLI aborts the session.
 
 A second **Ctrl+C**, `SIGTERM` or `SIGHUP` aborts immediately. The terminal
 shows previews. Once the client validates the full transcript, it prints it
-to standard output. The third command replays a 16 kHz mono PCM16 WAV file
-in real time. **Ctrl+C** during replay aborts immediately.
+to standard output.
+
+The third command replays a 16 kHz mono PCM16 WAV file in real time. The CLI
+checks the format, declared sizes and 30-minute limit before connecting,
+then reads the audio in fixed-size blocks from the same open file. If the
+audio ends before the declared sample count, replay fails. **Ctrl+C** during
+replay aborts immediately.
 
 You can also open [Dictate with Lexis.command](../scripts/Dictate%20with%20Lexis.command) from Finder. It uses the `codex` profile and the small example dictionary and displays the transcript in the terminal. To select a microphone by index, add `--device 0` to a microphone command. To list devices, run `ffmpeg -f avfoundation -list_devices true -i ""`.
 
