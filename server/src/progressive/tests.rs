@@ -407,6 +407,44 @@ fn progressive_lookahead_reuses_stable_prefix_and_replaces_at_most_once() -> Res
 }
 
 #[test]
+fn a_panic_in_a_discarded_preview_correction_never_reenters_the_backend() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let backend = Arc::new(FnBackend(
+        move |raw: &str, _: &[String], _: WritingProfile, _: &CorrectionContext<'_>| {
+            counter.fetch_add(1, Ordering::AcqRel);
+            if raw == "Text here." {
+                std::panic::resume_unwind(Box::new("simulated panic"));
+            }
+            Ok((raw.to_uppercase(), CorrectionStatus::Ok))
+        },
+    ));
+    let mut reader = proofreader(backend, Vec::new(), WritingProfile::Codex).expect("proofreader");
+    reader.observe(&Update::preview(0, 320, "Text here."));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no correction before the commit"
+        );
+        std::thread::yield_now();
+    }
+    reader.observe(&Update::commit(
+        0,
+        640,
+        "Text there.",
+        Some(BoundaryReason::Release),
+        SegmentStatus::Normal,
+    ));
+    assert_eq!(
+        reader.apply("Text there."),
+        ("Text there.".to_owned(), CorrectionStatus::Unavailable)
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(matches!(reader.close(), Err(SessionError::WorkerPanicked)));
+}
+
+#[test]
 fn a_preview_correction_is_used_only_for_the_identical_final_block() -> Result<(), SessionError> {
     // Earlier commit, last preview, last commit, whether the preview is corrected
     // and whether its correction serves the final text.
