@@ -16,9 +16,7 @@ use serde_json::Value;
 
 use crate::{
     progressive::{CorrectionStatus, ProofreadCounters},
-    streaming::{
-        DecodedSegment, RATE, SegmentRecognizer, SegmentStatus, StreamError, Update, UpdateKind,
-    },
+    streaming::{DecodedSegment, RATE, SegmentRecognizer, StreamError, Update, UpdateKind},
     text::{casefold, is_lowercase, is_mark, is_word},
 };
 
@@ -192,29 +190,26 @@ impl TraceConfig {
     }
 }
 
-/// Structured fields for a `segment` trace event.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SegmentTrace<'a> {
-    /// Rounded segment start timestamp in milliseconds.
-    pub start_ms: usize,
-    /// Rounded segment end timestamp in milliseconds.
-    pub end_ms: usize,
-    /// Commit boundary reason (`"pause"`, `"limit"`, `"release"`, or `""`).
-    pub reason: &'a str,
-    /// Segment decode status (`"normal"`, `"quiet_tail"`, `"retried_empty"`, `"unresolved"`).
-    pub status: &'a str,
-    /// Decode duration rounded to 0.1 ms.
-    pub decode_ms: f64,
-    /// Verified draft tokens reported by the recognizer.
-    pub verified_tokens: usize,
-    /// Unicode character count of the committed text.
-    pub characters: usize,
-    /// Number of distinct dictionary terms matched in the committed text.
-    pub dictionary_hits: usize,
-    /// Newly matched dictionary terms compared to the last preview, or `None` if no preview ran.
-    pub new_hits: Option<usize>,
-    /// Whether the previous non-empty segment ended with `.` or `…` and this one starts lowercase.
-    pub broken_join: bool,
+// A `segment` trace event.
+#[derive(Serialize)]
+#[serde(tag = "lexis_trace", rename = "segment")]
+struct SegmentTrace<'a> {
+    start_ms: usize,
+    end_ms: usize,
+    // Commit boundary (`"pause"`, `"limit"`, `"release"`, or `""`).
+    reason: &'a str,
+    // `"normal"`, `"quiet_tail"`, `"retried_empty"` or `"unresolved"`.
+    status: &'a str,
+    decode_ms: f64,
+    verified_tokens: usize,
+    characters: usize,
+    // Distinct dictionary terms matched in the committed text.
+    dictionary_hits: usize,
+    // Terms absent from the last preview, or `None` if no preview ran.
+    new_hits: Option<usize>,
+    // Whether the previous non-empty segment ended with `.` or `…` and this one starts lowercase.
+    broken_join: bool,
+    recognition: RecognitionTotals,
 }
 
 /// Structured fields for an `end` trace event.
@@ -226,6 +221,8 @@ pub struct EndTrace<'a> {
     pub status: &'a str,
     /// Post-`raw` correction elapsed time rounded to 0.1 ms (`0.0` when disabled).
     pub correction_ms: f64,
+    /// Time spent stopping the background proofreader, when measured.
+    pub cleanup: Option<Duration>,
     /// Count of segments with `status == "retried_empty"`.
     pub retries: usize,
     /// Count of early background proofreading jobs submitted.
@@ -322,57 +319,14 @@ impl Tracer {
         });
     }
 
-    /// Emit a `segment` trace line.
-    pub fn log_segment(&self, seg: &SegmentTrace<'_>) {
-        self.log_segment_with_totals(seg, None);
-    }
-
-    fn log_segment_with_totals(
-        &self,
-        seg: &SegmentTrace<'_>,
-        recognition: Option<RecognitionTotals>,
-    ) {
-        if !self.enabled() {
-            return;
+    fn log_segment(&self, seg: &SegmentTrace<'_>) {
+        if self.enabled() {
+            self.emit_record(seg);
         }
-        #[derive(Serialize)]
-        struct SegmentRecord<'a> {
-            lexis_trace: &'static str,
-            start_ms: usize,
-            end_ms: usize,
-            reason: &'a str,
-            status: &'a str,
-            decode_ms: f64,
-            verified_tokens: usize,
-            characters: usize,
-            dictionary_hits: usize,
-            new_hits: Option<usize>,
-            broken_join: bool,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            recognition: Option<RecognitionTotals>,
-        }
-        self.emit_record(&SegmentRecord {
-            lexis_trace: "segment",
-            start_ms: seg.start_ms,
-            end_ms: seg.end_ms,
-            reason: seg.reason,
-            status: seg.status,
-            decode_ms: round_tenths(seg.decode_ms),
-            verified_tokens: seg.verified_tokens,
-            characters: seg.characters,
-            dictionary_hits: seg.dictionary_hits,
-            new_hits: seg.new_hits,
-            broken_join: seg.broken_join,
-            recognition,
-        });
     }
 
     /// Emit an `end` trace line.
     pub fn log_end(&self, end: &EndTrace<'_>) {
-        self.log_end_with_cleanup(end, None);
-    }
-
-    pub(crate) fn log_end_with_cleanup(&self, end: &EndTrace<'_>, cleanup: Option<Duration>) {
         if !self.enabled() {
             return;
         }
@@ -400,7 +354,9 @@ impl Tracer {
             review: end.review,
             status: end.status,
             correction_ms: round_tenths(end.correction_ms),
-            cleanup_ms: cleanup.map(|elapsed| round_tenths(elapsed.as_secs_f64() * 1000.0)),
+            cleanup_ms: end
+                .cleanup
+                .map(|elapsed| round_tenths(elapsed.as_secs_f64() * 1000.0)),
             retries: end.retries,
             early_jobs: end.early_jobs,
             prefix_attempts: end.progressive.map(|counters| counters.prefix_attempts),
@@ -565,7 +521,6 @@ pub struct Timings<R: SegmentRecognizer> {
     recognition: RecognitionTotals,
     decode_ms: f64,
     verified: usize,
-    retries: usize,
     previous_stop: bool,
     preview_hits: Option<HashSet<usize>>,
 }
@@ -586,16 +541,9 @@ impl<R: SegmentRecognizer> Timings<R> {
             recognition: RecognitionTotals::default(),
             decode_ms: 0.0,
             verified: 0,
-            retries: 0,
             previous_stop: false,
             preview_hits: None,
         }
-    }
-
-    /// Return the count of committed/reviewed segments that retried with an empty dictionary.
-    #[must_use]
-    pub const fn retries(&self) -> usize {
-        self.retries
     }
 
     fn match_terms(&self, text: &str) -> HashSet<usize> {
@@ -631,9 +579,6 @@ impl<R: SegmentRecognizer> Timings<R> {
             }
             UpdateKind::Commit | UpdateKind::Review => {
                 let mut totals = std::mem::take(&mut self.recognition);
-                if event.status == SegmentStatus::RetriedEmpty {
-                    self.retries += 1;
-                }
                 let text = event.text.as_str();
                 if enabled {
                     let hits = self.match_terms(text);
@@ -644,21 +589,19 @@ impl<R: SegmentRecognizer> Timings<R> {
                     let broken_join =
                         self.previous_stop && text.chars().next().is_some_and(is_lowercase);
                     totals.elapsed_ms = round_tenths(totals.elapsed_ms);
-                    self.tracer.log_segment_with_totals(
-                        &SegmentTrace {
-                            start_ms: samples_to_ms(event.start),
-                            end_ms: samples_to_ms(event.end),
-                            reason: event.reason.map_or("", |r| r.as_str()),
-                            status: event.status.as_str(),
-                            decode_ms: self.decode_ms,
-                            verified_tokens: self.verified,
-                            characters: text.chars().count(),
-                            dictionary_hits: hits.len(),
-                            new_hits,
-                            broken_join,
-                        },
-                        Some(totals),
-                    );
+                    self.tracer.log_segment(&SegmentTrace {
+                        start_ms: samples_to_ms(event.start),
+                        end_ms: samples_to_ms(event.end),
+                        reason: event.reason.map_or("", |r| r.as_str()),
+                        status: event.status.as_str(),
+                        decode_ms: self.decode_ms,
+                        verified_tokens: self.verified,
+                        characters: text.chars().count(),
+                        dictionary_hits: hits.len(),
+                        new_hits,
+                        broken_join,
+                        recognition: totals,
+                    });
                 }
                 if !text.is_empty() {
                     self.previous_stop = text.ends_with('.') || text.ends_with('\u{2026}');
@@ -706,7 +649,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::streaming::BoundaryReason;
+    use crate::streaming::{BoundaryReason, SegmentStatus};
 
     struct FakeClock {
         epoch_millis: AtomicU64,
@@ -829,7 +772,6 @@ mod tests {
         assert_eq!(events[2]["verified_tokens"], 4);
         assert_eq!(events[3]["broken_join"], true);
         assert_eq!(events[3]["new_hits"], Value::Null);
-        assert_eq!(timings.retries(), 1);
         Ok(())
     }
 
@@ -1028,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_trace_window_still_updates_retries_previous_stop_and_resets()
+    fn disabled_trace_window_still_updates_previous_stop_and_resets()
     -> Result<(), serde_json::Error> {
         struct AdvancingRecognizer {
             clock: Arc<FakeClock>,
@@ -1073,7 +1015,6 @@ mod tests {
             Some(BoundaryReason::Pause),
             SegmentStatus::RetriedEmpty,
         ));
-        assert_eq!(timings.retries(), 1);
         assert!(sink.events()?.is_empty());
 
         // Re-enter the active trace window; the prior disabled commit must have
@@ -1115,11 +1056,13 @@ mod tests {
             dictionary_hits: 0,
             new_hits: None,
             broken_join: false,
+            recognition: RecognitionTotals::default(),
         });
         disabled.log_end(&EndTrace {
             review: false,
             status: "ok",
             correction_ms: 1.2,
+            cleanup: None,
             retries: 0,
             early_jobs: 0,
             progressive: None,
@@ -1143,6 +1086,7 @@ mod tests {
             dictionary_hits: 1,
             new_hits: None,
             broken_join: false,
+            recognition: RecognitionTotals::default(),
         });
         enabled.log_segment(&SegmentTrace {
             start_ms: 100,
@@ -1155,11 +1099,13 @@ mod tests {
             dictionary_hits: 2,
             new_hits: Some(1),
             broken_join: true,
+            recognition: RecognitionTotals::default(),
         });
         enabled.log_end(&EndTrace {
             review: false,
             status: "ok",
             correction_ms: 4.5,
+            cleanup: None,
             retries: 1,
             early_jobs: 0,
             progressive: None,
@@ -1168,6 +1114,7 @@ mod tests {
             review: true,
             status: "needs_review",
             correction_ms: 0.0,
+            cleanup: None,
             retries: 0,
             early_jobs: 2,
             progressive: Some(ProofreadCounters {
@@ -1185,11 +1132,11 @@ mod tests {
         assert_eq!(lines[1], r#"{"lexis_trace":"preview","elapsed_ms":25.1}"#);
         assert_eq!(
             lines[2],
-            r#"{"lexis_trace":"segment","start_ms":0,"end_ms":100,"reason":"pause","status":"normal","decode_ms":0.0,"verified_tokens":0,"characters":5,"dictionary_hits":1,"new_hits":null,"broken_join":false}"#
+            r#"{"lexis_trace":"segment","start_ms":0,"end_ms":100,"reason":"pause","status":"normal","decode_ms":0.0,"verified_tokens":0,"characters":5,"dictionary_hits":1,"new_hits":null,"broken_join":false,"recognition":{"calls":0,"preview_calls":0,"input_samples":0,"elapsed_ms":0.0,"verified_tokens":0}}"#
         );
         assert_eq!(
             lines[3],
-            r#"{"lexis_trace":"segment","start_ms":100,"end_ms":200,"reason":"release","status":"retried_empty","decode_ms":12.5,"verified_tokens":3,"characters":8,"dictionary_hits":2,"new_hits":1,"broken_join":true}"#
+            r#"{"lexis_trace":"segment","start_ms":100,"end_ms":200,"reason":"release","status":"retried_empty","decode_ms":12.5,"verified_tokens":3,"characters":8,"dictionary_hits":2,"new_hits":1,"broken_join":true,"recognition":{"calls":0,"preview_calls":0,"input_samples":0,"elapsed_ms":0.0,"verified_tokens":0}}"#
         );
         assert_eq!(
             lines[4],

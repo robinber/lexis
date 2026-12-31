@@ -532,14 +532,17 @@ impl ProofreadBackend for ProofreadModel {
         }
         match output {
             Ok(output) => {
-                let result = ctx.validate_model_reply(raw, output.text, output.eos);
                 ctx.record_generation(GenerationStats {
                     prompt_tokens: output.prompt_tokens,
                     output_tokens: output.output_tokens,
                     truncated: !output.eos,
                     ..stats
                 });
-                Ok(result)
+                if output.eos {
+                    Ok((output.text, CorrectionStatus::Ok))
+                } else {
+                    incomplete()
+                }
             }
             Err(EngineError::Cancelled | EngineError::DeadlineExceeded) => incomplete(),
             Err(EngineError::ContextTooLong) => {
@@ -778,69 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_same_source_and_validated_answer_skip_a_second_scan() -> Result<(), Box<dyn Error>>
-    {
-        use crate::{
-            progressive::BLOCK_VALIDATIONS,
-            replacements::{Replacement, Replacements},
-        };
-
-        // A backend can wrap a resident model, change the input or edit its reply.
-        struct Wrapped(ProofreadModel);
-        impl ProofreadBackend for Wrapped {
-            fn apply(
-                &self,
-                raw: &str,
-                terms: &[String],
-                profile: WritingProfile,
-                ctx: &CorrectionContext<'_>,
-            ) -> Result<(String, CorrectionStatus), ProofreadError> {
-                let source = if raw == "item 43" { "item 42" } else { raw };
-                let (mut text, status) = self.0.apply(source, terms, profile, ctx)?;
-                assert_eq!((text.as_str(), status), ("Item 42.", CorrectionStatus::Ok));
-                if raw == "edit 42" {
-                    text = "Item 43.".to_owned();
-                }
-                Ok((text, status))
-            }
-        }
-
-        let model = ProofreadModel::spawn(shared_pack(), || {
-            let mut first = true;
-            Ok(Script(
-                move |req: ProofreadRequest<'_>, ctl: Control<'_>| {
-                    let reply = if std::mem::take(&mut first) {
-                        warmup_prompt()
-                    } else {
-                        " Item 42. "
-                    };
-                    MockProofreader::new(reply).proofread(req, ctl)
-                },
-            ))
-        })?;
-        let replacements = Replacements::new(&[Replacement {
-            heard: "tag".into(),
-            written: "Tag".into(),
-        }])?;
-        let window = CorrectionWindow::with_system_clock(Arc::new(Wrapped(model)))
-            .with_replacements(Arc::new(replacements));
-        for (raw, text, status, scans) in [
-            ("item 42", "Item 42.", CorrectionStatus::Ok, 1),
-            ("Tag 42", "Tag 42", CorrectionStatus::ProtectedValue, 1),
-            ("edit 42", "edit 42", CorrectionStatus::ProtectedValue, 2),
-            ("item 43", "item 43", CorrectionStatus::ProtectedValue, 2),
-        ] {
-            let before = BLOCK_VALIDATIONS.get();
-            assert_eq!(
-                window.apply_checked(None, raw, &[], WritingProfile::Terminal)?,
-                (text.to_owned(), status)
-            );
-            assert_eq!(BLOCK_VALIDATIONS.get() - before, scans, "{raw}");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn recovery_never_waits_for_or_replays_a_dictation() -> Result<(), Box<dyn Error>> {
         struct Decoder;
         impl SegmentRecognizer for Decoder {
@@ -918,8 +858,8 @@ mod tests {
         // The model becomes ready before release. This session still uses raw.
         resume.send(())?;
         wait_for(&backend, State::Ready);
-        session.push_audio_chunk(&[1; FRAME_BYTES], true, None, |ev| events.push(ev))?;
-        session.finish(None, |ev| events.push(ev))?;
+        session.push_audio_chunk(&[1; FRAME_BYTES], true, |ev| events.push(ev))?;
+        session.finish(|ev| events.push(ev))?;
         assert!(events.iter().any(|ev| matches!(ev, SessionEvent::Final {
             text, status: CorrectionStatus::Unavailable, early_jobs: 0, ..
         } if text == "during")));

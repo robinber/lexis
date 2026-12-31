@@ -1,4 +1,4 @@
-//! Incremental streaming driver and synchronous packet adapter.
+//! Incremental streaming driver.
 
 use crate::config::{Preview, Segmentation};
 
@@ -6,10 +6,6 @@ use super::{
     BoundaryReason, FRAME_BYTES, SegmentRecognizer, SegmentStatus, Segmenter, StreamError, Update,
     UpdateKind, segmenter::ms_to_samples,
 };
-
-/// Callback observing each reassembled PCM16 frame (`flush = false`) and a
-/// single flush call (`&[], true`) immediately before the `release` commit.
-pub type AudioObserver<'a> = dyn FnMut(&[u8], bool) + 'a;
 
 /// Configuration for [`StreamProcessor`].
 #[derive(Debug, Clone)]
@@ -50,8 +46,7 @@ enum StreamState {
 ///
 /// Reassembles arbitrarily split capture packets of at most [`FRAME_BYTES`]
 /// into 20 ms PCM16 frames, enforces preview cadence and backlog suppression,
-/// skips recognition of digital silence and quiet tails, and drives an
-/// optional audio observer.
+/// and skips recognition of digital silence and quiet tails.
 pub struct StreamProcessor<R: SegmentRecognizer> {
     segmenter: Segmenter,
     recognizer: R,
@@ -216,7 +211,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         &mut self,
         packet: &[u8],
         backlog_empty: bool,
-        observe_audio: Option<&mut AudioObserver<'_>>,
         mut emit: impl FnMut(Update),
     ) -> Result<(), StreamError> {
         match self.state {
@@ -235,17 +229,13 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
             return Ok(());
         }
         let reason = if self.pending.is_empty() && packet.len() == FRAME_BYTES {
-            let reason = match self.segmenter.append(packet) {
+            match self.segmenter.append(packet) {
                 Ok(reason) => reason,
                 Err(err) => {
                     self.mark_errored();
                     return Err(err);
                 }
-            };
-            if let Some(observer) = observe_audio {
-                observer(packet, false);
             }
-            reason
         } else {
             self.pending.extend_from_slice(packet);
             if self.pending.len() < FRAME_BYTES {
@@ -258,9 +248,6 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
                     return Err(err);
                 }
             };
-            if let Some(observer) = observe_audio {
-                observer(&self.pending[..FRAME_BYTES], false);
-            }
             self.pending.drain(..FRAME_BYTES);
             reason
         };
@@ -284,9 +271,8 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         Ok(())
     }
 
-    /// Finish the stream, flushing any final partial frame, invoking the audio
-    /// observer with `(&[], true)`, committing any remaining audio as `release`,
-    /// and emitting `end`.
+    /// Finish the stream, flushing any final partial frame, committing any
+    /// remaining audio as `release`, and emitting `end`.
     ///
     /// # Errors
     ///
@@ -294,11 +280,7 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
     /// [`StreamError::UnpairedTrailingByte`] if an odd byte remains at EOF,
     /// or propagates recognizer/frame errors. Every error permanently
     /// terminates this processor.
-    pub fn finish(
-        &mut self,
-        mut observe_audio: Option<&mut AudioObserver<'_>>,
-        mut emit: impl FnMut(Update),
-    ) -> Result<(), StreamError> {
+    pub fn finish(&mut self, mut emit: impl FnMut(Update)) -> Result<(), StreamError> {
         match self.state {
             StreamState::Active => {}
             StreamState::Closed | StreamState::Cancelled => return Ok(()),
@@ -319,15 +301,9 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
                     return Err(err);
                 }
             };
-            if let Some(observer) = observe_audio.as_deref_mut() {
-                observer(&frame, false);
-            }
             if let Some(boundary) = reason {
                 self.commit_boundary(boundary, &mut emit)?;
             }
-        }
-        if let Some(observer) = observe_audio {
-            observer(&[], true);
         }
         if !self.segmenter.buffer().is_empty() {
             let update = match self.commit_segment(BoundaryReason::Release) {
@@ -342,45 +318,4 @@ impl<R: SegmentRecognizer> StreamProcessor<R> {
         emit(Update::end(self.segmenter.end()));
         Ok(())
     }
-}
-
-/// Drive [`StreamProcessor`] synchronously over recorded capture packets.
-///
-/// Every packet is checked against [`FRAME_BYTES`], an error discards the
-/// remaining audio without flushing the observer or committing, and each
-/// item supplies its own `backlog_empty` flag.
-///
-/// # Errors
-///
-/// Returns the first capture, framing, or decode error encountered.
-pub fn stream_packets<I, R>(
-    packets: I,
-    config: StreamConfig,
-    recognizer: R,
-    mut observe_audio: Option<&mut AudioObserver<'_>>,
-) -> Result<Vec<Update>, StreamError>
-where
-    I: IntoIterator<Item = Result<(Vec<u8>, bool), StreamError>>,
-    R: SegmentRecognizer,
-{
-    let mut processor = StreamProcessor::new(config, recognizer)?;
-    let mut updates = Vec::new();
-    for item in packets {
-        match item {
-            Ok((packet, backlog_empty)) => {
-                processor.push_packet(
-                    &packet,
-                    backlog_empty,
-                    observe_audio.as_deref_mut(),
-                    |update| updates.push(update),
-                )?;
-            }
-            Err(err) => {
-                processor.cancel();
-                return Err(err);
-            }
-        }
-    }
-    processor.finish(observe_audio, |update| updates.push(update))?;
-    Ok(updates)
 }

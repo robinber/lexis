@@ -277,61 +277,27 @@ impl Default for Timeouts {
 }
 
 /// Every tunable value of the server.
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Where audio is cut into segments.
+    #[serde(deserialize_with = "object")]
     pub segmentation: Segmentation,
     /// What each transcription mode enables.
+    #[serde(deserialize_with = "object")]
     pub modes: Modes,
     /// Default preview cadence.
+    #[serde(deserialize_with = "object")]
     pub preview: Preview,
     /// Speech model requests.
+    #[serde(deserialize_with = "object")]
     pub speech: Speech,
     /// Proofreading model requests.
+    #[serde(deserialize_with = "object")]
     pub proofreading: Proofreading,
     /// Connection and startup limits.
+    #[serde(deserialize_with = "object")]
     pub timeouts: Timeouts,
-}
-
-impl<'de> Deserialize<'de> for Config {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawConfig = object(deserializer)?;
-        Self::try_from(raw).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawConfig {
-    #[serde(deserialize_with = "object")]
-    segmentation: Segmentation,
-    #[serde(deserialize_with = "object")]
-    modes: Modes,
-    #[serde(deserialize_with = "object")]
-    preview: Preview,
-    #[serde(deserialize_with = "object")]
-    speech: Speech,
-    #[serde(deserialize_with = "object")]
-    proofreading: Proofreading,
-    #[serde(deserialize_with = "object")]
-    timeouts: Timeouts,
-}
-
-impl TryFrom<RawConfig> for Config {
-    type Error = ConfigError;
-
-    fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
-        let config = Self {
-            segmentation: raw.segmentation,
-            modes: raw.modes,
-            preview: raw.preview,
-            speech: raw.speech,
-            proofreading: raw.proofreading,
-            timeouts: raw.timeouts,
-        };
-        config.validate()?;
-        Ok(config)
-    }
 }
 
 /// A configuration file that cannot be used.
@@ -474,9 +440,10 @@ impl Config {
             column: error.column(),
         };
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        let raw: RawConfig = object(&mut deserializer).map_err(json)?;
+        let config: Self = object(&mut deserializer).map_err(json)?;
         deserializer.end().map_err(json)?;
-        Self::try_from(raw)
+        config.validate()?;
+        Ok(config)
     }
 
     /// Read, parse and validate a configuration file.
@@ -658,11 +625,6 @@ mod tests {
             assert!(
                 Config::parse(invalid).is_err(),
                 "{}",
-                String::from_utf8_lossy(invalid)
-            );
-            assert!(
-                serde_json::from_slice::<Config>(invalid).is_err(),
-                "serde_json bypassed validation for {}",
                 String::from_utf8_lossy(invalid)
             );
         }

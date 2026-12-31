@@ -100,8 +100,8 @@ fn admitted_replacements_are_shared_by_the_session_and_proofreader() -> Result<(
     )?;
     // Both owners hold the same rules compiled during admission.
     assert_eq!(rules.strong_count(), 2);
-    session.push_packet(&[1, 0], true, None, &mut emit)?;
-    session.finish(None, &mut emit)?;
+    session.push_packet(&[1, 0], true, &mut emit)?;
+    session.finish(&mut emit)?;
     drop(session);
     assert!(rules.upgrade().is_none());
     assert!(matches!(
@@ -161,12 +161,12 @@ fn full_sessions_include_previews_checked_commits_and_review() -> Result<()> {
             &mut emit,
         )?;
         for &samples in groups {
-            session.push_audio_chunk(&vec![1; samples * 2], true, None, &mut emit)?;
+            session.push_audio_chunk(&vec![1; samples * 2], true, &mut emit)?;
         }
         if cancel {
             session.cancel(&mut emit)?;
         } else {
-            session.finish(None, &mut emit)?;
+            session.finish(&mut emit)?;
         }
         drop(session);
         let events = wire_events

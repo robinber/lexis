@@ -8,14 +8,11 @@ use crate::{
     config::{Config, Preview},
     diagnostics::{EndTrace, Timings, Tracer, round_tenths},
     language::{JoinPolicy, LanguagePack},
-    prompts::{
-        ContextTooLong, PromptError, TranscriptionMode, WritingProfile, is_valid_dictionary,
-        with_profile,
-    },
+    prompts::{PromptError, TranscriptionMode, WritingProfile, is_valid_dictionary, with_profile},
     replacements::{Replacement, ReplacementError, Replacements},
     streaming::{
-        AudioObserver, FRAME_BYTES, SegmentRecognizer, SegmentStatus, StreamConfig, StreamError,
-        StreamProcessor, Update, UpdateKind,
+        FRAME_BYTES, SegmentRecognizer, SegmentStatus, StreamConfig, StreamError, StreamProcessor,
+        Update, UpdateKind,
     },
 };
 
@@ -184,8 +181,8 @@ pub enum SessionError {
     InvalidPreviewInterval,
     /// Correction was requested when no proofreader backend is loaded.
     CorrectionNotLoaded,
-    /// Decoder context exceeded available positions even without profile additions.
-    ContextTooLong(ContextTooLong),
+    /// Writing context exceeds available decoder positions.
+    ContextTooLong,
     /// Prompt or profile error.
     Prompt(PromptError),
     /// Streaming, framing, or recognizer error.
@@ -208,7 +205,9 @@ impl fmt::Display for SessionError {
             Self::CorrectionNotLoaded => {
                 f.write_str("correction requested but no proofreader is loaded")
             }
-            Self::ContextTooLong(err) => write!(f, "{err}"),
+            Self::ContextTooLong => {
+                f.write_str("writing context exceeds available decoder positions")
+            }
             Self::Prompt(err) => write!(f, "{err}"),
             Self::Stream(err) => write!(f, "{err}"),
             Self::Terminated => f.write_str("session already terminated after an error"),
@@ -221,7 +220,6 @@ impl fmt::Display for SessionError {
 impl Error for SessionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::ContextTooLong(err) => err.source(),
             Self::Prompt(err) => err.source(),
             Self::Stream(err) => err.source(),
             Self::InvalidReplacements(err) => Some(err),
@@ -229,6 +227,7 @@ impl Error for SessionError {
             | Self::TranscriptTooLong
             | Self::InvalidPreviewInterval
             | Self::CorrectionNotLoaded
+            | Self::ContextTooLong
             | Self::Terminated
             | Self::ThreadSpawn(_)
             | Self::WorkerPanicked => None,
@@ -238,10 +237,7 @@ impl Error for SessionError {
 
 impl From<PromptError> for SessionError {
     fn from(value: PromptError) -> Self {
-        match value {
-            PromptError::ContextTooLong(err) => Self::ContextTooLong(err),
-            other => Self::Prompt(other),
-        }
+        Self::Prompt(value)
     }
 }
 
@@ -325,18 +321,17 @@ pub struct DictationSession<R: SegmentRecognizer> {
 }
 
 impl<R: SegmentRecognizer> DictationSession<R> {
-    /// Validate the request, add the profile terms its mode allows (falling
-    /// back to the requested terms on [`SessionError::ContextTooLong`]),
-    /// set up segmentation and optional progressive proofreading, and emit
+    /// Validate the request, add the profile terms its mode allows, set up
+    /// segmentation and optional progressive proofreading, and emit
     /// [`SessionEvent::Opened`].
     ///
     /// `make_decoder` receives the mode, the profile and the effective
-    /// dictionary. It may be called a second time with fewer terms.
+    /// dictionary.
     ///
     /// # Errors
     ///
     /// Returns [`SessionError`] on invalid request parameters, a missing
-    /// proofreader, an unrecoverable [`ContextTooLong`] or a segmenter failure.
+    /// proofreader, a decoder failure or a segmenter failure.
     pub fn open<F>(
         config: SessionConfig,
         resources: SessionResources<'_>,
@@ -344,7 +339,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         emit: impl FnMut(SessionEvent),
     ) -> Result<Self, SessionError>
     where
-        F: FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
+        F: FnOnce(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
     {
         Self::open_prepared(config.prepare()?, resources, make_decoder, emit)
     }
@@ -352,11 +347,11 @@ impl<R: SegmentRecognizer> DictationSession<R> {
     pub(crate) fn open_prepared<F>(
         config: PreparedSession,
         resources: SessionResources<'_>,
-        mut make_decoder: F,
+        make_decoder: F,
         mut emit: impl FnMut(SessionEvent),
     ) -> Result<Self, SessionError>
     where
-        F: FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
+        F: FnOnce(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
     {
         let SessionResources {
             pack,
@@ -389,18 +384,8 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         } else {
             &[]
         };
-        let mut terms = with_profile(&caller_terms, additions)?;
-        let decoder = match make_decoder(config.mode, config.profile, &terms) {
-            Ok(dec) => dec,
-            Err(SessionError::ContextTooLong(err)) => {
-                if terms.len() == caller_terms.len() {
-                    return Err(SessionError::ContextTooLong(err));
-                }
-                terms.clone_from(&caller_terms);
-                make_decoder(config.mode, config.profile, &terms)?
-            }
-            Err(other) => return Err(other),
-        };
+        let terms = with_profile(&caller_terms, additions)?;
+        let decoder = make_decoder(config.mode, config.profile, &terms)?;
 
         let recognizer = if tracer.enabled() {
             SessionRecognizer::Timed(Timings::new(decoder, &terms, Arc::clone(&tracer)))
@@ -650,17 +635,15 @@ impl<R: SegmentRecognizer> DictationSession<R> {
             progressive: counters,
         });
 
-        self.tracer.log_end_with_cleanup(
-            &EndTrace {
-                review: self.review,
-                status: status.as_str(),
-                correction_ms,
-                retries: self.retries,
-                early_jobs,
-                progressive: counters,
-            },
-            cleanup_elapsed,
-        );
+        self.tracer.log_end(&EndTrace {
+            review: self.review,
+            status: status.as_str(),
+            correction_ms,
+            cleanup: cleanup_elapsed,
+            retries: self.retries,
+            early_jobs,
+            progressive: counters,
+        });
 
         emit(SessionEvent::End {
             id: self.id.clone(),
@@ -729,7 +712,6 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         &mut self,
         packet: &[u8],
         backlog_empty: bool,
-        observe_audio: Option<&mut AudioObserver<'_>>,
         mut emit: impl FnMut(SessionEvent),
     ) -> Result<(), SessionError> {
         match self.state {
@@ -740,7 +722,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         let mut updates = Vec::new();
         if let Err(err) = self
             .stream
-            .push_packet(packet, backlog_empty, observe_audio, |u| updates.push(u))
+            .push_packet(packet, backlog_empty, |u| updates.push(u))
         {
             self.fail_internal();
             return Err(SessionError::Stream(err));
@@ -763,7 +745,6 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         &mut self,
         pcm: &[u8],
         backlog_empty_at_end: bool,
-        mut observe_audio: Option<&mut AudioObserver<'_>>,
         mut emit: impl FnMut(SessionEvent),
     ) -> Result<(), SessionError> {
         match self.state {
@@ -779,7 +760,7 @@ impl<R: SegmentRecognizer> DictationSession<R> {
         while let Some(chunk) = chunks.next() {
             let is_last = chunks.peek().is_none();
             let empty_after = is_last && backlog_empty_at_end;
-            self.push_packet(chunk, empty_after, observe_audio.as_deref_mut(), &mut emit)?;
+            self.push_packet(chunk, empty_after, &mut emit)?;
         }
         Ok(())
     }
@@ -793,18 +774,14 @@ impl<R: SegmentRecognizer> DictationSession<R> {
     /// [`SessionError::WorkerPanicked`] if the background proofreader panicked,
     /// [`SessionError::TranscriptTooLong`] for an oversized expansion,
     /// or [`SessionError::Stream`] on unpaired trailing byte or recognizer failure.
-    pub fn finish(
-        &mut self,
-        observe_audio: Option<&mut AudioObserver<'_>>,
-        mut emit: impl FnMut(SessionEvent),
-    ) -> Result<(), SessionError> {
+    pub fn finish(&mut self, mut emit: impl FnMut(SessionEvent)) -> Result<(), SessionError> {
         match self.state {
             SessionState::Active => {}
             SessionState::Closed => return Ok(()),
             SessionState::Errored => return Err(SessionError::Terminated),
         }
         let mut updates = Vec::new();
-        if let Err(err) = self.stream.finish(observe_audio, |u| updates.push(u)) {
+        if let Err(err) = self.stream.finish(|u| updates.push(u)) {
             self.fail_internal();
             return Err(SessionError::Stream(err));
         }

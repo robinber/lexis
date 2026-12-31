@@ -146,7 +146,8 @@ fn budgets_validation_and_trace_records() -> Result<()> {
         review: false,
         status: "ok",
         correction_ms: 45.6,
-        retries: mtimings.retries(),
+        cleanup: None,
+        retries: 1,
         early_jobs: 0,
         progressive: None,
     });

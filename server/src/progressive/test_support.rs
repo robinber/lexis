@@ -27,7 +27,7 @@ pub(crate) fn open_session<R, F>(
 ) -> Result<DictationSession<R>, SessionError>
 where
     R: SegmentRecognizer,
-    F: FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
+    F: FnOnce(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
 {
     DictationSession::open(
         request,

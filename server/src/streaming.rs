@@ -9,7 +9,7 @@ mod tests;
 use std::{error::Error, fmt};
 
 pub use decoder::{DecodedSegment, RawBackend, RawDecode, RetryDecoder, SegmentRecognizer};
-pub use processor::{AudioObserver, StreamConfig, StreamProcessor, stream_packets};
+pub use processor::{StreamConfig, StreamProcessor};
 pub(crate) use segmenter::ms_to_samples;
 pub use segmenter::{BoundaryReason, Policy, SegmentStatus, Segmenter, Update, UpdateKind};
 
@@ -39,8 +39,6 @@ pub enum StreamError {
     },
     /// Stream ended with an unpaired trailing PCM byte.
     UnpairedTrailingByte,
-    /// Underlying capture source reported a failure.
-    Capture(String),
     /// Underlying recognizer reported a failure.
     Decode(String),
     /// Stream was already terminated by a prior error and cannot be reused.
@@ -60,7 +58,6 @@ impl fmt::Display for StreamError {
                 )
             }
             Self::UnpairedTrailingByte => f.write_str("unpaired byte at end of PCM16 stream"),
-            Self::Capture(msg) => write!(f, "capture error: {msg}"),
             Self::Decode(msg) => write!(f, "decode error: {msg}"),
             Self::Terminated => f.write_str("stream already terminated after an error"),
         }

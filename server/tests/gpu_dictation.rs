@@ -82,7 +82,6 @@ fn open<'a>(
     model: &'a mut SpeechModel<Cohere>,
     stop: &'a AtomicBool,
     terms: &[String],
-    additions: &[String],
     proofreader: Arc<dyn ProofreadBackend>,
     shared: &Shared<'_>,
     events: &mut Vec<SessionEvent>,
@@ -91,28 +90,19 @@ fn open<'a>(
     config.correction = true;
     config.dictionary = terms.to_vec();
     config.preview_ms = PREVIEW_MS;
-    let profiles = BTreeMap::from([(config.profile, additions.to_vec())]);
-    let mut factory = model.decoder_factory(stop);
-    let mut sizes = Vec::new();
     let session = DictationSession::open(
         config,
         SessionResources {
             pack: Some(Arc::clone(shared.pack)),
-            profiles: &profiles,
+            profiles: &BTreeMap::new(),
             corrector: Some(proofreader),
             clock: Arc::new(SystemClock::new()),
             tracer: Arc::new(Tracer::disabled()),
             config: shared.tuning,
         },
-        |mode, profile, dictionary| {
-            sizes.push(dictionary.len());
-            factory(mode, profile, dictionary)
-        },
+        model.decoder_factory(stop),
         |event| events.push(event),
     )?;
-    if !additions.is_empty() {
-        assert_eq!(sizes, [terms.len() + additions.len(), terms.len()]);
-    }
     assert!(session.effective_terms() == terms);
     assert!(matches!(events.as_slice(), [SessionEvent::Opened {
         id, dictionary_size, profile_terms_added: 0, correction_ready: true, ..
@@ -209,16 +199,15 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
         &mut model,
         &stop,
         terms,
-        &[],
         native.clone(),
         &shared,
         &mut events,
     )?;
     for _ in 0..REPEATS {
-        session.push_audio_chunk(preview, true, None, |e| events.push(e))?;
-        session.push_audio_chunk(tail, false, None, |e| events.push(e))?;
+        session.push_audio_chunk(preview, true, |e| events.push(e))?;
+        session.push_audio_chunk(tail, false, |e| events.push(e))?;
     }
-    session.finish(None, |e| events.push(e))?;
+    session.finish(|e| events.push(e))?;
     drop(session);
     let commits: Vec<_> = events
         .iter()
@@ -284,10 +273,10 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
             native: native.clone(),
             ready,
         });
-        let mut aborted = open(&mut model, &stop, terms, &[], held, &shared, &mut events)?;
-        aborted.push_audio_chunk(preview, true, None, |e| events.push(e))?;
-        aborted.push_audio_chunk(tail, false, None, |e| events.push(e))?;
-        aborted.push_audio_chunk(preview, true, None, |e| events.push(e))?;
+        let mut aborted = open(&mut model, &stop, terms, held, &shared, &mut events)?;
+        aborted.push_audio_chunk(preview, true, |e| events.push(e))?;
+        aborted.push_audio_chunk(tail, false, |e| events.push(e))?;
+        aborted.push_audio_chunk(preview, true, |e| events.push(e))?;
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(45))?,
             CorrectionStatus::Ok
@@ -303,7 +292,7 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
         } else {
             aborted.cancel(|e| events.push(e))?;
             let count = events.len();
-            aborted.finish(None, |e| events.push(e))?;
+            aborted.finish(|e| events.push(e))?;
             drop(aborted);
             assert_eq!(events.len(), count);
             assert!(matches!(events.last(), Some(SessionEvent::EndCancelled { id }) if id == ID));
@@ -320,15 +309,12 @@ fn dictation_with_both_models() -> Result<(), Box<dyn Error>> {
             &mut model,
             &stop,
             commands,
-            &[],
             native.clone(),
             &shared,
             &mut events,
         )?;
-        next.push_audio_chunk(&fs::read(replay.join("7.pcm"))?, false, None, |e| {
-            events.push(e)
-        })?;
-        next.finish(None, |e| events.push(e))?;
+        next.push_audio_chunk(&fs::read(replay.join("7.pcm"))?, false, |e| events.push(e))?;
+        next.finish(|e| events.push(e))?;
         assert!(matches!(events.as_slice(), [
             SessionEvent::Opened { .. },
             SessionEvent::Update { update, .. },

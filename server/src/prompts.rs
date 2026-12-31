@@ -13,11 +13,7 @@ use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
 };
 
-use crate::{
-    input::read_regular,
-    language::{LanguagePack, LanguagePackError},
-    text::casefold,
-};
+use crate::{input::read_regular, language::LanguagePack, text::casefold};
 
 pub use lexis_protocol::{
     MAX_DICTIONARY_TERMS, MAX_TERM_BYTES, TranscriptionMode, WritingProfile, is_valid_dictionary,
@@ -26,30 +22,6 @@ pub use lexis_protocol::{
 
 /// Maximum UTF-8 byte length of a profile vocabulary JSON file (1 MiB).
 pub const MAX_PROFILES_BYTES: usize = 1024 * 1024;
-
-/// Error returned when a session dictionary and optional additions exceed the decoder budget.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextTooLong {
-    message: String,
-}
-
-impl ContextTooLong {
-    /// Construct a new budget overflow error with an explanatory message.
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for ContextTooLong {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl Error for ContextTooLong {}
 
 /// Typed failures for profile loading, dictionary validation, and prompt construction.
 #[derive(Debug)]
@@ -77,8 +49,6 @@ pub enum PromptError {
     InvalidProfileVocabulary,
     /// A session dictionary contains an empty or whitespace-only entry.
     InvalidSessionVocabulary,
-    /// Writing context exceeds available decoder positions.
-    ContextTooLong(ContextTooLong),
 }
 
 impl fmt::Display for PromptError {
@@ -95,7 +65,6 @@ impl fmt::Display for PromptError {
             Self::InvalidProfiles => f.write_str("invalid vocabulary profiles"),
             Self::InvalidProfileVocabulary => f.write_str("invalid profile vocabulary"),
             Self::InvalidSessionVocabulary => f.write_str("invalid session vocabulary"),
-            Self::ContextTooLong(err) => write!(f, "{err}"),
         }
     }
 }
@@ -105,24 +74,11 @@ impl Error for PromptError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
-            Self::ContextTooLong(err) => err.source(),
             Self::InvalidResources(_)
             | Self::InvalidProfiles
             | Self::InvalidProfileVocabulary
             | Self::InvalidSessionVocabulary => None,
         }
-    }
-}
-
-impl From<LanguagePackError> for PromptError {
-    fn from(value: LanguagePackError) -> Self {
-        Self::InvalidResources(value.to_string())
-    }
-}
-
-impl From<ContextTooLong> for PromptError {
-    fn from(value: ContextTooLong) -> Self {
-        Self::ContextTooLong(value)
     }
 }
 
@@ -582,14 +538,6 @@ mod tests {
         )?;
         assert_eq!(overflow, almost_full);
         Ok(())
-    }
-
-    #[test]
-    fn prompt_error_context_too_long_reports_cause_once() {
-        let err = PromptError::from(ContextTooLong::new("budget exceeded"));
-        assert!(err.source().is_none());
-        let rendered = format!("{:#}", anyhow::Error::from(err));
-        assert_eq!(rendered, "budget exceeded");
     }
 
     #[test]

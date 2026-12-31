@@ -105,7 +105,7 @@ pub trait RawBackend {
 struct CachedSegment<F> {
     pcm: Vec<u8>,
     features: F,
-    last: Option<DecodedSegment>,
+    last: DecodedSegment,
 }
 
 /// Control recognition, verification and retries within one segment.
@@ -122,7 +122,6 @@ pub struct RetryDecoder<B: RawBackend> {
     reuse_drafts: bool,
     cached: Option<CachedSegment<B::Features>>,
     draft: Vec<u32>,
-    verified: usize,
 }
 
 impl<B: RawBackend> RetryDecoder<B> {
@@ -135,27 +134,7 @@ impl<B: RawBackend> RetryDecoder<B> {
             reuse_drafts,
             cached: None,
             draft: Vec::new(),
-            verified: 0,
         }
-    }
-
-    /// Update suggestions for the active segment. Audio features remain valid,
-    /// but both the cached transcription and its draft depend on the prompt.
-    pub fn replace_terms(&mut self, terms: Vec<String>) {
-        if self.terms != terms {
-            self.terms = terms;
-            if let Some(cached) = self.cached.as_mut() {
-                cached.last = None;
-            }
-            self.draft.clear();
-            self.verified = 0;
-        }
-    }
-
-    /// Return the verified draft token count from the most recent decode call.
-    #[must_use]
-    pub const fn verified(&self) -> usize {
-        self.verified
     }
 
     /// Access the wrapped backend.
@@ -179,7 +158,7 @@ impl<B: RawBackend> RetryDecoder<B> {
             let mut retried = DecodedSegment::from_raw(&fallback, SegmentStatus::RetriedEmpty);
             // Preserve the primary pass's verified count
             // across empty-dictionary retries (whether recovered or unresolved).
-            retried.verified_tokens = self.verified;
+            retried.verified_tokens = last.verified_tokens;
             return Ok(retried);
         }
         Ok(last)
@@ -188,7 +167,6 @@ impl<B: RawBackend> RetryDecoder<B> {
 
 impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
     fn decode(&mut self, pcm: &[u8], final_decode: bool) -> Result<DecodedSegment, StreamError> {
-        self.verified = 0;
         // A preview can become a commit without any further model call.
         if let Err(error) = self.backend.check_active() {
             self.cached = None;
@@ -197,46 +175,16 @@ impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
             return Err(error);
         }
 
-        if let Some(mut cached) = self.cached.take() {
-            if cached.pcm == pcm {
-                let decoded = match cached.last.take() {
-                    Some(mut hit) => {
-                        // A cache hit verifies no new tokens.
-                        hit.verified_tokens = 0;
-                        Ok(hit)
-                    }
-                    None => self
-                        .backend
-                        .decode(&cached.features, &self.terms, &self.draft)
-                        .map(|raw| {
-                            let unpacked = DecodedSegment::from_raw(&raw, SegmentStatus::Normal);
-                            self.verified = raw.verified;
-                            self.draft = if self.reuse_drafts && unpacked.valid {
-                                raw.tokens
-                            } else {
-                                Vec::new()
-                            };
-                            unpacked
-                        }),
-                };
-                return match decoded {
-                    Ok(last) => {
-                        if final_decode {
-                            self.draft.clear();
-                            self.retry_if_needed(last, &cached.features)
-                        } else {
-                            cached.last = Some(last.clone());
-                            self.cached = Some(cached);
-                            Ok(last)
-                        }
-                    }
-                    Err(err) => {
-                        self.cached = Some(cached);
-                        Err(err)
-                    }
-                };
+        if let Some(mut cached) = self.cached.take_if(|cached| cached.pcm == pcm) {
+            // A cache hit verifies no new tokens.
+            cached.last.verified_tokens = 0;
+            if final_decode {
+                self.draft.clear();
+                return self.retry_if_needed(cached.last, &cached.features);
             }
+            let last = cached.last.clone();
             self.cached = Some(cached);
+            return Ok(last);
         }
 
         let features = self.backend.encode(pcm)?;
@@ -254,7 +202,6 @@ impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
         // so a failed decode cannot pair stale PCM/results with newer features.
         let raw = self.backend.decode(&features, &self.terms, draft_slice)?;
         let unpacked = DecodedSegment::from_raw(&raw, SegmentStatus::Normal);
-        self.verified = raw.verified;
         if final_decode {
             self.draft.clear();
             self.cached = None;
@@ -273,12 +220,12 @@ impl<B: RawBackend> SegmentRecognizer for RetryDecoder<B> {
                     prev.pcm.extend_from_slice(pcm);
                 }
                 prev.features = features;
-                prev.last = Some(unpacked.clone());
+                prev.last = unpacked.clone();
             } else {
                 self.cached = Some(CachedSegment {
                     pcm: pcm.to_vec(),
                     features,
-                    last: Some(unpacked.clone()),
+                    last: unpacked.clone(),
                 });
             }
             Ok(unpacked)

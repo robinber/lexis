@@ -212,7 +212,7 @@ impl Capture {
             if self.stop.is_cancelled() {
                 return Err(Abort::reject(EVENT_OVERFLOW));
             }
-            let got_frame = tokio::select! {
+            tokio::select! {
                 biased;
                 () = sleep_until(self.deadline) => return Err(self.timeout_abort()),
                 message = socket.next() => {
@@ -220,21 +220,18 @@ impl Capture {
                         return Err(Abort::Disconnect);
                     };
                     self.accept(message)?;
-                    true
                 }
                 event = events.recv() => return Ok(event),
-            };
-            if got_frame {
-                if self.stop.is_cancelled() {
-                    return Err(Abort::reject(EVENT_OVERFLOW));
-                }
-                match events.try_recv() {
-                    Ok(event) => return Ok(Some(event)),
-                    Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                }
-                tokio::task::consume_budget().await;
             }
+            if self.stop.is_cancelled() {
+                return Err(Abort::reject(EVENT_OVERFLOW));
+            }
+            match events.try_recv() {
+                Ok(event) => return Ok(Some(event)),
+                Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            tokio::task::consume_budget().await;
         }
     }
 

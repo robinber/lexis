@@ -101,12 +101,12 @@ uses of dictionary terms. These runs predate the cap.
 [Replacement pairs](usage.md#dictionaries-and-options) rewrite spellings the
 model always gets wrong in the same way.
 
-Proofreading with Qwen3.5-4B recovers a few terms but moves away from the exact
-words. With the dictionary, differences from the script rise from 28 to 36 of
-443 words. Lexis therefore rejects an edit that changes a number, a version or
-a slash command.
+The proofreader was Qwen3.5-4B, since replaced by Qwen3.5-9B. It recovered a
+few terms but moved away from the exact words. With the dictionary, differences
+from the script rose from 28 to 36 of 443 words. Lexis therefore rejects an edit
+that changes a number, a version or a slash command.
 
-The median final text arrives 172 ms after the end of speech.
+The median final text arrived 172 ms after the end of speech with that model.
 ([Source](https://github.com/robinber/lexis/pull/8))
 
 ## Limits

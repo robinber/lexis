@@ -129,20 +129,11 @@ impl Args {
             pairs.len() <= MAX_REPLACEMENTS,
             "each dictation supports up to {MAX_REPLACEMENTS} replacements"
         );
-        let profile: WritingProfile = self
-            .profile
-            .parse()
-            .with_context(|| format!("invalid profile {:?}", self.profile))?;
-        let mode = match self.mode.as_str() {
-            "clean" => TranscriptionMode::Clean,
-            "verbatim" => TranscriptionMode::Verbatim,
-            other => anyhow::bail!("invalid mode {other:?}"),
-        };
         let mut request = json!({
             "op": "open",
             "id": format!("cli-{}", std::process::id()),
-            "profile": profile,
-            "mode": mode,
+            "profile": self.profile,
+            "mode": self.mode,
             "correction": self.correction,
             "dictionary": terms,
         });
