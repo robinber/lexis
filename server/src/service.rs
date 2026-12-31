@@ -39,10 +39,8 @@ use crate::{
 const INPUT_CAPACITY: usize = MAX_AUDIO_SAMPLES * size_of::<i16>() / FRAME_BYTES;
 /// Events a session can queue ahead of the client.
 const EVENT_CAPACITY: usize = 32;
-/// Wait for a model owner that ignored its startup deadline.
-const STARTUP_ABORT_GRACE: Duration = Duration::from_secs(5);
-/// Wait for a model owner that ignored cancellation during shutdown.
-const SHUTDOWN_ABORT_GRACE: Duration = Duration::from_secs(5);
+/// Wait for a model owner that ignored its startup deadline or cancellation.
+const OWNER_ABORT_GRACE: Duration = Duration::from_secs(5);
 /// Wait for open connections to close on shutdown.
 const HTTP_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -345,12 +343,7 @@ where
     let owner_result = if owner_done {
         Ok(())
     } else {
-        let grace = if matches!(exit, Exit::StartupTimeout) {
-            STARTUP_ABORT_GRACE
-        } else {
-            SHUTDOWN_ABORT_GRACE
-        };
-        match tokio::time::timeout(grace, &mut owner).await {
+        match tokio::time::timeout(OWNER_ABORT_GRACE, &mut owner).await {
             Ok(Ok(res)) => res,
             Ok(Err(join_err)) => Err(join_err).context("model owner panicked"),
             Err(_) if matches!(exit, Exit::StartupTimeout) => Ok(()),

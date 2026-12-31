@@ -4,7 +4,7 @@ use std::{
     error::Error,
     fmt,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -17,9 +17,7 @@ use crate::{
     replacements::Replacements,
 };
 
-use super::{
-    CorrectionStatus, StopReason, validate_completed_text, validate_correction_output, visible,
-};
+use super::{CorrectionStatus, StopReason, validate_completed_text};
 
 /// Injectable monotonic clock for deterministic deadline and latency tests.
 pub trait Clock: Send + Sync {
@@ -97,8 +95,6 @@ pub struct GenerationStats {
 /// Per-call cooperative cancellation and tracing context passed into [`ProofreadBackend::apply`].
 pub struct CorrectionContext<'a> {
     window: &'a CorrectionWindow,
-    raw: &'a str,
-    validated_reply: OnceLock<String>,
     job_cancelled: Option<Arc<AtomicBool>>,
     generation: Mutex<Option<Generation>>,
 }
@@ -134,35 +130,6 @@ impl<'a> CorrectionContext<'a> {
     #[must_use]
     pub fn wait_cancelled(&self, timeout: Duration) -> bool {
         self.window.wait_cancelled(timeout)
-    }
-
-    // A decorator can inspect the resident model's status before forwarding it.
-    // Keep the original buffer for this call only, without cloning either string.
-    pub(crate) fn validate_model_reply(
-        &self,
-        raw: &str,
-        reply: String,
-        finished: bool,
-    ) -> (String, CorrectionStatus) {
-        let result = validate_correction_output(raw, &reply, finished);
-        if result.1 == CorrectionStatus::Ok && raw == self.raw {
-            self.validated_reply.get_or_init(|| reply);
-        }
-        result
-    }
-
-    fn validate_completed_reply(&self, text: String) -> (String, CorrectionStatus) {
-        // Only the exact text returned by validation for this source is trusted.
-        // A wrapper may have changed either side before returning success.
-        if self
-            .validated_reply
-            .get()
-            .is_some_and(|reply| visible(reply) == text)
-        {
-            (text, CorrectionStatus::Ok)
-        } else {
-            validate_completed_text(self.raw, &text)
-        }
     }
 
     /// Populate generation statistics for the active `lexis_trace` record.
@@ -407,8 +374,6 @@ impl CorrectionWindow {
         let generation = active_tracer.map(Generation::start);
         let ctx = CorrectionContext {
             window: self,
-            raw,
-            validated_reply: OnceLock::new(),
             job_cancelled,
             generation: Mutex::new(generation),
         };
@@ -441,7 +406,8 @@ impl CorrectionWindow {
                     Ok((raw.to_owned(), CorrectionStatus::Incomplete))
                 } else {
                     let (validated_text, validated_status) = if status == CorrectionStatus::Ok {
-                        let (validated_text, validated_status) = ctx.validate_completed_reply(text);
+                        let (validated_text, validated_status) =
+                            validate_completed_text(raw, &text);
                         if validated_status == CorrectionStatus::Ok
                             && validated_text != raw
                             && !self.replacements.preserved(raw, &validated_text)

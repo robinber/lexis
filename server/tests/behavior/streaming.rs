@@ -5,14 +5,28 @@ use serde_json::{Value, json};
 
 use lexis_server::streaming::{
     BoundaryReason, DecodedSegment, FRAME, FRAME_BYTES, Policy, RATE, RawBackend, RawDecode,
-    RetryDecoder, SegmentStatus, Segmenter, StreamConfig, StreamError, StreamProcessor, UpdateKind,
-    stream_packets,
+    RetryDecoder, SegmentRecognizer, SegmentStatus, Segmenter, StreamConfig, StreamError,
+    StreamProcessor, Update, UpdateKind,
 };
 
 use crate::{
     golden,
     support::{FnRecognizer, chunk_pcm, pause_segmenter, pcm_samples},
 };
+
+fn stream_packets(
+    packets: Vec<Vec<u8>>,
+    config: StreamConfig,
+    recognizer: impl SegmentRecognizer,
+) -> Result<Vec<Update>, StreamError> {
+    let mut processor = StreamProcessor::new(config, recognizer)?;
+    let mut updates = Vec::new();
+    for packet in packets {
+        processor.push_packet(&packet, true, |u| updates.push(u))?;
+    }
+    processor.finish(|u| updates.push(u))?;
+    Ok(updates)
+}
 
 #[test]
 fn segmentation_and_streaming() -> Result<()> {
@@ -126,26 +140,11 @@ fn segmentation_and_streaming() -> Result<()> {
         let mut cfg = StreamConfig::new(seg);
         cfg.first_preview_ms = None;
 
-        let mut observed_frames: Vec<(usize, bool)> = Vec::new();
-        let mut observer = |frame: &[u8], flush: bool| {
-            observed_frames.push((frame.len(), flush));
-        };
         let updates = stream_packets(
             chunk_pcm(&sc.pcm, &sc.sizes),
             cfg,
             FnRecognizer(|buf: &[u8], _| Ok(DecodedSegment::normal(format!("len={}", buf.len())))),
-            Some(&mut observer),
         )?;
-
-        // The observer receives every byte once and one final flush.
-        assert_eq!(
-            observed_frames.last(),
-            Some(&(0, true)),
-            "scenario {}",
-            sc.name
-        );
-        let total_observed: usize = observed_frames.iter().map(|&(n, _)| n).sum();
-        assert_eq!(total_observed, sc.pcm.len(), "scenario {}", sc.name);
 
         if matches!(
             sc.name,
@@ -176,41 +175,20 @@ fn segmentation_and_streaming() -> Result<()> {
     }
     golden::check("streaming", &results)?;
 
-    // Verify error handling: oversized packet, odd trailing byte, and capture error discard.
+    // Verify error handling: oversized packet and odd trailing byte.
     let err_large = stream_packets(
-        [Ok((vec![0u8; FRAME_BYTES + 1], true))],
+        vec![vec![0u8; FRAME_BYTES + 1]],
         StreamConfig::new(pause_segmenter()?),
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("x"))),
-        None,
     );
     assert!(matches!(err_large, Err(StreamError::PacketTooLarge { .. })));
 
     let err_odd = stream_packets(
-        [Ok((vec![b'z'], true))],
+        vec![vec![b'z']],
         StreamConfig::new(pause_segmenter()?),
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("x"))),
-        None,
     );
     assert!(matches!(err_odd, Err(StreamError::UnpairedTrailingByte)));
-
-    // Capture failure must NOT flush observer or return commits.
-    let mut flushed = false;
-    let mut obs = |_frame: &[u8], flush: bool| {
-        if flush {
-            flushed = true;
-        }
-    };
-    let capture_err = stream_packets(
-        [
-            Ok((vec![0u8; FRAME_BYTES], true)),
-            Err(StreamError::Capture("mic unplugged".to_owned())),
-        ],
-        StreamConfig::new(pause_segmenter()?),
-        FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("x"))),
-        Some(&mut obs),
-    );
-    assert!(matches!(capture_err, Err(StreamError::Capture(_))));
-    assert!(!flushed);
 
     // RetryDecoder -> retried_empty emits Commit; double failure emits Review/Unresolved.
     for fallback_ok in [true, false] {
@@ -258,10 +236,9 @@ fn segmentation_and_streaming() -> Result<()> {
             true,
         );
         let updates = stream_packets(
-            [Ok((pcm_samples(1300, FRAME), true))],
+            vec![pcm_samples(1300, FRAME)],
             StreamConfig::new(pause_segmenter()?),
             decoder,
-            None,
         )?;
         assert_eq!(updates.len(), 2);
         if fallback_ok {
@@ -289,7 +266,7 @@ fn segmentation_and_streaming() -> Result<()> {
     for frame_idx in 1usize..=40 {
         // Backlog non-empty on frame 12 (240 ms) delays first preview to frame 13.
         let backlog_empty = frame_idx != 12;
-        proc.push_packet(&loud_frame, backlog_empty, None, |u| {
+        proc.push_packet(&loud_frame, backlog_empty, |u| {
             if u.kind == UpdateKind::Preview {
                 preview_ends.push(u.end);
             }

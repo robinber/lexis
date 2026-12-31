@@ -57,26 +57,20 @@ fn french() -> Result<std::sync::Arc<LanguagePack>, Box<dyn Error>> {
 
 #[test]
 #[ignore = "requires a GPU and the proofreading model"]
-fn a_long_prefill_keeps_a_duration_unchanged() -> Result<(), Box<dyn Error>> {
+fn a_long_prefill_keeps_a_clean_sentence_unchanged() -> Result<(), Box<dyn Error>> {
     #[derive(Deserialize)]
     struct Terms {
         baseline: Vec<String>,
-        cases: Vec<serde_json::Value>,
+        raw: String,
     }
 
-    // The fourteenth proofreading block matches the link fixture verbatim.
     // Read at runtime so an isolated test image can mount the same resources.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or("missing workspace root")?;
-    let cases = root.join("server/tests/fixtures/terms_fr.json");
-    let fixtures: Terms = serde_json::from_slice(&fs::read(cases)?)?;
-    let raw = fixtures
-        .cases
-        .iter()
-        .find(|row| row[0] == "link")
-        .and_then(|row| row[3].as_str())
-        .ok_or("missing link fixture")?;
+    let path = root.join("server/tests/fixtures/terms_fr.json");
+    let fixtures: Terms = serde_json::from_slice(&fs::read(path)?)?;
+    let raw = fixtures.raw.as_str();
     let settings = Proofreading::default();
     let pack = french()?;
     let profile = WritingProfile::Codex;
@@ -100,16 +94,10 @@ fn a_long_prefill_keeps_a_duration_unchanged() -> Result<(), Box<dyn Error>> {
     for speculative in [false, true] {
         let mut engine = load(&model, &settings, speculative)?;
         let out = engine.proofread(request, Control::default())?;
-        assert!(
-            out.eos,
-            "truncated duration block, speculation={speculative}"
-        );
+        assert!(out.eos, "truncated reply, speculation={speculative}");
         let (text, status) = validate_correction_output(raw, &out.text, true);
         assert_eq!(status, CorrectionStatus::Ok, "speculation={speculative}");
-        assert!(
-            text == raw,
-            "duration block changed, speculation={speculative}"
-        );
+        assert!(text == raw, "sentence changed, speculation={speculative}");
     }
     Ok(())
 }

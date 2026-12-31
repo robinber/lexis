@@ -18,7 +18,7 @@ use crate::{
     config::{Config, Proofreading},
     diagnostics::{TraceClock, TraceConfig, Tracer, VecSink},
     language::{self, LanguagePack, segment},
-    prompts::{ContextTooLong, PromptError, TranscriptionMode, WritingProfile},
+    prompts::{PromptError, TranscriptionMode, WritingProfile},
     streaming::{
         BoundaryReason, DecodedSegment, FRAME, FRAME_BYTES, Policy, SegmentRecognizer,
         SegmentStatus, StreamError, Update,
@@ -255,9 +255,9 @@ fn oversized_final_block_respects_session_deadline_and_cancellation() -> Result<
             gate.set(session.window().ok_or("missing window")?.cancel_gate())
                 .is_ok()
         );
-        session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), false, None, |_| {})?;
+        session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), false, |_| {})?;
         let mut events = Vec::new();
-        session.finish(None, |event| events.push(event))?;
+        session.finish(|event| events.push(event))?;
         assert_eq!(
             calls.try_iter().collect::<Vec<_>>(),
             [raw, "First sentence."]
@@ -404,10 +404,10 @@ fn compact_commits_join_without_spaces_with_and_without_final_correction()
         )?;
         assert!(session.progressive.is_none());
         for _ in 0..2 {
-            session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), true, None, |_| {})?;
+            session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), true, |_| {})?;
         }
         let mut events = Vec::new();
-        session.finish(None, |event| events.push(event))?;
+        session.finish(|event| events.push(event))?;
         assert!(
             events
                 .iter()
@@ -570,8 +570,8 @@ fn a_reply_that_expires_during_validation_cannot_publish_edits() -> Result<(), S
             |_| {},
         )?;
         let mut result = None;
-        session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), true, None, |_| {})?;
-        session.finish(None, |event| {
+        session.push_packet(&1000i16.to_le_bytes().repeat(FRAME), true, |_| {})?;
+        session.finish(|event| {
             if let SessionEvent::Final { text, status, .. } = event {
                 result = Some((text, status));
             }
@@ -893,7 +893,7 @@ fn a_preview_correction_is_used_only_for_the_identical_final_block() -> Result<(
 }
 
 #[test]
-fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), SessionError> {
+fn a_cancelled_session_leaves_nothing_to_the_next_one() -> Result<(), SessionError> {
     let clock = Arc::new(FakeClock::new(100_000));
     let sink = Arc::new(VecSink::new());
     let tracer = Arc::new(Tracer::new(
@@ -910,7 +910,7 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
         },
     ));
 
-    // First session: ContextTooLong on expanded terms falls back to requested terms, then cancels.
+    // First session: uses the requested and the profile terms, then cancels.
     let mut cfg1 = SessionConfig::new("shared");
     cfg1.dictionary = vec!["git".to_owned()];
     cfg1.correction = true;
@@ -918,19 +918,14 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
     let mut session1 = open_session(
         cfg1,
         &profiles,
-        |_mode, _profile, terms| {
-            if terms.len() > 1 {
-                return Err(SessionError::ContextTooLong(ContextTooLong::new("budget")));
-            }
-            Ok(ConstDecoder(DecodedSegment::normal("stale text")))
-        },
+        |_mode, _profile, _terms| Ok(ConstDecoder(DecodedSegment::normal("stale text"))),
         Some(Arc::clone(&backend) as Arc<dyn ProofreadBackend>),
         Arc::clone(&clock) as Arc<dyn Clock>,
         Arc::clone(&tracer),
         |ev| events1.push(ev),
     )?;
-    assert_eq!(session1.effective_terms(), &["git"]);
-    session1.push_audio_chunk(&vec![1u8; FRAME * 2], true, None, |ev| events1.push(ev))?;
+    assert_eq!(session1.effective_terms(), &["git", "Rust"]);
+    session1.push_audio_chunk(&vec![1u8; FRAME * 2], true, |ev| events1.push(ev))?;
     session1.cancel(|ev| events1.push(ev))?;
     assert!(matches!(
         events1.last(),
@@ -951,8 +946,8 @@ fn dictation_session_isolates_cancellation_and_context_fallback() -> Result<(), 
         tracer,
         |ev| events2.push(ev),
     )?;
-    session2.push_audio_chunk(&vec![1u8; FRAME * 2], true, None, |ev| events2.push(ev))?;
-    session2.finish(None, |ev| events2.push(ev))?;
+    session2.push_audio_chunk(&vec![1u8; FRAME * 2], true, |ev| events2.push(ev))?;
+    session2.finish(|ev| events2.push(ev))?;
 
     let final_ev = events2.iter().find_map(|ev| match ev {
         SessionEvent::Final { text, status, .. } => Some((text.as_str(), *status)),
@@ -994,9 +989,9 @@ fn only_an_unfinished_session_forgets_its_vocabulary() -> Result<(), SessionErro
             Arc::new(Tracer::disabled()),
             |_| {},
         )?;
-        session.push_audio_chunk(&vec![1u8; FRAME * 2], true, None, |_| {})?;
+        session.push_audio_chunk(&vec![1u8; FRAME * 2], true, |_| {})?;
         match end {
-            "finish" => session.finish(None, |_| {})?,
+            "finish" => session.finish(|_| {})?,
             "cancel" => session.cancel(|_| {})?,
             _ => {}
         }
@@ -1061,14 +1056,14 @@ fn a_cancelled_session_forgets_after_its_last_correction_stops() -> Result<(), S
             |_| {},
         )?;
         // Two previews start an active background proofreader job.
-        session.push_packet(&loud, true, None, |_| {})?;
-        session.push_packet(&loud, true, None, |_| {})?;
+        session.push_packet(&loud, true, |_| {})?;
+        session.push_packet(&loud, true, |_| {})?;
         assert!(running.recv_timeout(Duration::from_secs(2)).is_ok());
         match end {
             "cancel" => session.cancel(|_| {})?,
             "error" => {
                 let oversized = vec![0u8; FRAME_BYTES + 1];
-                assert!(session.push_packet(&oversized, true, None, |_| {}).is_err());
+                assert!(session.push_packet(&oversized, true, |_| {}).is_err());
             }
             _ => {}
         }
@@ -1112,12 +1107,6 @@ fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Resu
         cfg.preview_ms = 20;
         cfg.first_preview_ms = Some(20);
         let mut events = Vec::new();
-        let flushed = AtomicBool::new(false);
-        let mut obs = |_frame: &[u8], flush: bool| {
-            if flush {
-                flushed.store(true, Ordering::Release);
-            }
-        };
         let mut session = open_session(
             cfg,
             &BTreeMap::new(),
@@ -1133,8 +1122,8 @@ fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Resu
         )?;
         let win = session.window();
         // Two previews start an active background proofreader job.
-        session.push_packet(&loud, true, Some(&mut obs), |ev| events.push(ev))?;
-        session.push_packet(&loud, true, Some(&mut obs), |ev| events.push(ev))?;
+        session.push_packet(&loud, true, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, |ev| events.push(ev))?;
         {
             let (lock, cvar) = &*started;
             if let Ok(guard) = lock.lock() {
@@ -1146,15 +1135,15 @@ fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Resu
         events.clear();
         if trigger_at_finish {
             // Append one unpaired byte, then finish.
-            session.push_packet(&[0x01], true, Some(&mut obs), |ev| events.push(ev))?;
-            let err = session.finish(Some(&mut obs), |ev| events.push(ev));
+            session.push_packet(&[0x01], true, |ev| events.push(ev))?;
+            let err = session.finish(|ev| events.push(ev));
             assert!(matches!(
                 err,
                 Err(SessionError::Stream(StreamError::UnpairedTrailingByte))
             ));
         } else {
             let oversized = vec![0u8; FRAME_BYTES + 1];
-            let err = session.push_packet(&oversized, true, Some(&mut obs), |ev| events.push(ev));
+            let err = session.push_packet(&oversized, true, |ev| events.push(ev));
             assert!(matches!(
                 err,
                 Err(SessionError::Stream(StreamError::PacketTooLarge { .. }))
@@ -1164,19 +1153,17 @@ fn session_stream_errors_cancel_and_join_proofreader_and_stay_terminal() -> Resu
         // Worker must already be cancelled and joined BEFORE the error returned.
         assert!(win.as_ref().is_some_and(|w| w.is_cancelled()));
         assert!(finished.load(Ordering::Acquire));
-        assert!(!flushed.load(Ordering::Acquire));
         assert!(events.is_empty());
 
-        // Subsequent push/finish calls must return Terminated with zero events/flushes.
+        // Subsequent push/finish calls must return Terminated with zero events.
         assert!(matches!(
-            session.push_packet(&loud, true, Some(&mut obs), |ev| events.push(ev)),
+            session.push_packet(&loud, true, |ev| events.push(ev)),
             Err(SessionError::Terminated)
         ));
         assert!(matches!(
-            session.finish(Some(&mut obs), |ev| events.push(ev)),
+            session.finish(|ev| events.push(ev)),
             Err(SessionError::Terminated)
         ));
-        assert!(!flushed.load(Ordering::Acquire));
         assert!(events.is_empty());
     }
     Ok(())
@@ -1215,108 +1202,6 @@ fn proofreader_close_surfaces_worker_panic_and_drop_is_non_panicking() -> Result
         dropped_reader.observe(&Update::preview(0, 320, "Text here. Second draft"));
         dropped_reader.observe(&Update::preview(0, 640, "Text here. Second draft grows."));
         assert!(dropped_reader.wait_active(Duration::from_secs(2)));
-    }
-    Ok(())
-}
-
-#[test]
-fn session_closes_panicked_proofreader_before_emitting_final_25x() -> Result<(), SessionError> {
-    let loud = 1000i16.to_le_bytes().repeat(FRAME);
-    for _ in 0..25 {
-        let early_started = Arc::new((Mutex::new(false), Condvar::new()));
-        let early_bg = Arc::clone(&early_started);
-        let backend = Arc::new(FnBackend(
-            move |raw: &str,
-                  _terms: &[String],
-                  _profile: WritingProfile,
-                  _ctx: &CorrectionContext<'_>| {
-                if raw == "Text here." {
-                    let (lock, cvar) = &*early_bg;
-                    if let Ok(mut guard) = lock.lock() {
-                        *guard = true;
-                        cvar.notify_all();
-                    }
-                    std::panic::resume_unwind(Box::new("simulated superseded draft panic"));
-                }
-                Ok((raw.to_uppercase(), CorrectionStatus::Ok))
-            },
-        ));
-
-        struct ScriptedDecoder(usize);
-        impl SegmentRecognizer for ScriptedDecoder {
-            fn decode(
-                &mut self,
-                _pcm: &[u8],
-                final_decode: bool,
-            ) -> Result<DecodedSegment, StreamError> {
-                if final_decode {
-                    return Ok(DecodedSegment::normal("Revised sentence. Actual ending."));
-                }
-                self.0 += 1;
-                let text = if self.0 == 1 {
-                    "Text here. Second draft"
-                } else {
-                    "Text here. Second draft grows."
-                };
-                Ok(DecodedSegment::normal(text))
-            }
-        }
-
-        let clock = Arc::new(FakeClock::new(1000));
-        let sink = Arc::new(VecSink::new());
-        let tracer = Arc::new(Tracer::new(
-            TraceConfig::until(200),
-            Arc::clone(&clock) as Arc<dyn TraceClock>,
-            Arc::clone(&sink) as Arc<dyn crate::diagnostics::TraceSink>,
-        ));
-        let mut cfg = SessionConfig::new("panic-before-final");
-        cfg.mode = TranscriptionMode::Clean;
-        cfg.correction = true;
-        cfg.preview_ms = 20;
-        cfg.first_preview_ms = Some(20);
-        let mut events = Vec::new();
-        let mut session = open_session(
-            cfg,
-            &BTreeMap::new(),
-            |_m, _p, _t| Ok(ScriptedDecoder(0)),
-            Some(backend as Arc<dyn ProofreadBackend>),
-            clock as Arc<dyn Clock>,
-            tracer,
-            |ev| events.push(ev),
-        )?;
-        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-        {
-            let (lock, cvar) = &*early_started;
-            if let Ok(guard) = lock.lock() {
-                let waited = cvar.wait_timeout_while(guard, Duration::from_secs(2), |s| !*s);
-                assert!(waited.is_ok_and(|(g, _)| *g));
-            }
-        }
-
-        let err = session.finish(None, |ev| events.push(ev));
-        assert!(matches!(err, Err(SessionError::WorkerPanicked)));
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, SessionEvent::Final { .. } | SessionEvent::End { .. }))
-        );
-        let trace_lines = sink.lines();
-        assert!(
-            !trace_lines
-                .iter()
-                .any(|l| l.contains(r#""lexis_trace":"end""#))
-        );
-
-        // Session is permanently terminated after worker panic.
-        assert!(matches!(
-            session.finish(None, |ev| events.push(ev)),
-            Err(SessionError::Terminated)
-        ));
-        assert!(matches!(
-            session.push_packet(&loud, true, None, |ev| events.push(ev)),
-            Err(SessionError::Terminated)
-        ));
     }
     Ok(())
 }
@@ -1401,8 +1286,8 @@ fn poisoned_backend_never_reentered_and_watched_abort_propagates_worker_panic_25
                 |ev| events.push(ev),
             )?;
             let window = session.window();
-            session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-            session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+            session.push_packet(&loud, true, |ev| events.push(ev))?;
+            session.push_packet(&loud, true, |ev| events.push(ev))?;
             {
                 let (lock, cvar) = &*early_started;
                 if let Ok(guard) = lock.lock() {
@@ -1411,7 +1296,7 @@ fn poisoned_backend_never_reentered_and_watched_abort_propagates_worker_panic_25
                 }
             }
 
-            let err = session.finish(None, |ev| {
+            let err = session.finish(|ev| {
                 if abort_on_raw
                     && matches!(ev, SessionEvent::Raw { .. })
                     && let Some(w) = &window
@@ -1435,11 +1320,11 @@ fn poisoned_backend_never_reentered_and_watched_abort_propagates_worker_panic_25
                     .any(|l| l.contains(r#""lexis_trace":"end""#))
             );
             assert!(matches!(
-                session.finish(None, |ev| events.push(ev)),
+                session.finish(|ev| events.push(ev)),
                 Err(SessionError::Terminated)
             ));
             assert!(matches!(
-                session.push_packet(&loud, true, None, |ev| events.push(ev)),
+                session.push_packet(&loud, true, |ev| events.push(ev)),
                 Err(SessionError::Terminated)
             ));
         }
@@ -1569,8 +1454,8 @@ fn verbatim_session_enforces_literal_protection_in_correction_window() -> Result
         tracer,
         |ev| events.push(ev),
     )?;
-    session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-    session.finish(None, |ev| events.push(ev))?;
+    session.push_packet(&loud, true, |ev| events.push(ev))?;
+    session.finish(|ev| events.push(ev))?;
 
     let final_event = events.iter().find_map(|ev| match ev {
         SessionEvent::Final { text, status, .. } => Some((text.as_str(), *status)),
@@ -1642,8 +1527,8 @@ fn non_ok_backend_status_always_forces_raw_text_across_window_and_sessions()
                 tracer,
                 |ev| events.push(ev),
             )?;
-            session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-            session.finish(None, |ev| events.push(ev))?;
+            session.push_packet(&loud, true, |ev| events.push(ev))?;
+            session.finish(|ev| events.push(ev))?;
             let final_event = events.iter().find_map(|ev| match ev {
                 SessionEvent::Final { text, status, .. } => Some((text.as_str(), *status)),
                 _ => None,
@@ -1729,8 +1614,8 @@ fn explicit_cancel_surfaces_panicked_proofreader_without_end_cancelled_25x()
             tracer,
             |ev| events.push(ev),
         )?;
-        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, |ev| events.push(ev))?;
         {
             let (lock, cvar) = &*early_started;
             if let Ok(guard) = lock.lock() {
@@ -1753,11 +1638,11 @@ fn explicit_cancel_surfaces_panicked_proofreader_without_end_cancelled_25x()
             Err(SessionError::Terminated)
         ));
         assert!(matches!(
-            session.finish(None, |ev| events.push(ev)),
+            session.finish(|ev| events.push(ev)),
             Err(SessionError::Terminated)
         ));
         assert!(matches!(
-            session.push_packet(&loud, true, None, |ev| events.push(ev)),
+            session.push_packet(&loud, true, |ev| events.push(ev)),
             Err(SessionError::Terminated)
         ));
     }
@@ -1982,13 +1867,6 @@ fn earlier_pending_literal_blocks_crossing_across_clean_trailing_segment()
 
 #[test]
 fn session_error_reports_each_cause_once() {
-    let ctx_err = SessionError::ContextTooLong(ContextTooLong::new("budget exceeded"));
-    assert!(ctx_err.source().is_none());
-    assert_eq!(
-        format!("{:#}", anyhow::Error::from(ctx_err)),
-        "budget exceeded"
-    );
-
     let prompt_err = SessionError::Prompt(PromptError::InvalidSessionVocabulary);
     assert!(prompt_err.source().is_none());
     assert_eq!(
@@ -2038,19 +1916,14 @@ fn repeated_previews_do_not_spend_the_joined_transcript_budget() -> Result<(), S
         |_| {},
     )?;
     for _ in 0..3 {
-        session.push_packet(&loud, true, None, |_| {})?;
+        session.push_packet(&loud, true, |_| {})?;
     }
     let remaining = Config::default().segmentation.max_segment_samples() - 3 * FRAME;
-    session.push_audio_chunk(
-        &1000i16.to_le_bytes().repeat(remaining),
-        false,
-        None,
-        |_| {},
-    )?;
-    session.push_packet(&loud, true, None, |_| {})?;
+    session.push_audio_chunk(&1000i16.to_le_bytes().repeat(remaining), false, |_| {})?;
+    session.push_packet(&loud, true, |_| {})?;
     // Both halves fit independently. The joining space is one byte too many.
     assert!(matches!(
-        session.finish(None, |_| {}),
+        session.finish(|_| {}),
         Err(SessionError::TranscriptTooLong)
     ));
     Ok(())
@@ -2091,20 +1964,20 @@ fn oversized_replacements_abort_capture_and_release_before_proofreading() -> Res
         let window = session.window().expect("correction enabled");
         let mut emitted = false;
         let result = if during_capture {
-            session.push_audio_chunk(&segment, false, None, |_| emitted = true)
+            session.push_audio_chunk(&segment, false, |_| emitted = true)
         } else {
             // The first expansion fits. The second commit would exceed the
             // cumulative limit even though it also fits on its own.
-            session.push_audio_chunk(&segment, false, None, |_| {})?;
-            session.push_packet(&segment[..FRAME_BYTES], false, None, |_| {})?;
-            session.finish(None, |_| emitted = true)
+            session.push_audio_chunk(&segment, false, |_| {})?;
+            session.push_packet(&segment[..FRAME_BYTES], false, |_| {})?;
+            session.finish(|_| emitted = true)
         };
         assert!(matches!(result, Err(SessionError::TranscriptTooLong)));
         assert!(!emitted);
         assert!(window.is_cancelled());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(matches!(
-            session.finish(None, |_| {}),
+            session.finish(|_| {}),
             Err(SessionError::Terminated)
         ));
     }
@@ -2159,8 +2032,8 @@ fn replacements_rewrite_every_update_and_guard_the_proofread() -> Result<(), Ses
             Arc::new(Tracer::disabled()),
             |ev| events.push(ev),
         )?;
-        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-        session.finish(None, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, |ev| events.push(ev))?;
+        session.finish(|ev| events.push(ev))?;
 
         assert!(matches!(
             events.first(),
@@ -2235,9 +2108,9 @@ fn replacements_protect_a_written_form_overlapping_the_previous_word() -> Result
             Arc::new(Tracer::disabled()),
             |_| {},
         )?;
-        session.push_packet(&loud, true, None, |_| {})?;
+        session.push_packet(&loud, true, |_| {})?;
         let mut result = None;
-        session.finish(None, |event| {
+        session.finish(|event| {
             if let SessionEvent::Final { text, status, .. } = event {
                 result = Some((text, status));
             }
@@ -2346,8 +2219,8 @@ fn session_trims_terms_keeps_replacements_out_of_them_and_counts_retries_without
         |ev| events.push(ev),
     )?;
     assert_eq!(session.effective_terms(), &["alpha", "Zorca"]);
-    session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-    session.finish(None, |ev| events.push(ev))?;
+    session.push_packet(&loud, true, |ev| events.push(ev))?;
+    session.finish(|ev| events.push(ev))?;
 
     assert_eq!(
         captured_decoder_terms

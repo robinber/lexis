@@ -70,8 +70,8 @@ fn deadlines_cancellation_and_session_isolation() -> Result<()> {
             |ev| events.push(ev),
         )?;
         let win = session.window().context("window")?;
-        session.push_audio_chunk(&pcm_samples(500, FRAME), true, None, |ev| events.push(ev))?;
-        session.finish(None, |ev| {
+        session.push_audio_chunk(&pcm_samples(500, FRAME), true, |ev| events.push(ev))?;
+        session.finish(|ev| {
             if matches!(ev, SessionEvent::Raw { .. }) && win.deadline().is_none() {
                 raw_flag.store(true, Ordering::Release);
             }
@@ -205,8 +205,8 @@ fn deadlines_cancellation_and_session_isolation() -> Result<()> {
         if let Ok(mut guard) = window_holder.lock() {
             *guard = sess1.window();
         }
-        sess1.push_audio_chunk(&pcm_samples(600, FRAME), true, None, |ev| events1.push(ev))?;
-        sess1.finish(None, |ev| events1.push(ev))?;
+        sess1.push_audio_chunk(&pcm_samples(600, FRAME), true, |ev| events1.push(ev))?;
+        sess1.finish(|ev| events1.push(ev))?;
         drop(sess1);
 
         assert!(
@@ -261,10 +261,8 @@ fn deadlines_cancellation_and_session_isolation() -> Result<()> {
                     win_mid.cancel();
                 }
             });
-            sess_mid.push_audio_chunk(&pcm_samples(600, FRAME), true, None, |ev| {
-                events_mid.push(ev)
-            })?;
-            sess_mid.finish(None, |ev| events_mid.push(ev))?;
+            sess_mid.push_audio_chunk(&pcm_samples(600, FRAME), true, |ev| events_mid.push(ev))?;
+            sess_mid.finish(|ev| events_mid.push(ev))?;
             assert!(aborter.join().is_ok());
             drop(sess_mid);
 
@@ -301,8 +299,8 @@ fn deadlines_cancellation_and_session_isolation() -> Result<()> {
             Arc::clone(&tracer),
             |ev| events2.push(ev),
         )?;
-        sess2.push_audio_chunk(&pcm_samples(600, FRAME), true, None, |ev| events2.push(ev))?;
-        sess2.finish(None, |ev| events2.push(ev))?;
+        sess2.push_audio_chunk(&pcm_samples(600, FRAME), true, |ev| events2.push(ev))?;
+        sess2.finish(|ev| events2.push(ev))?;
         let final2 = events2.iter().find_map(|ev| match ev {
             SessionEvent::Final { text, status, .. } => Some((text.as_str(), *status)),
             _ => None,

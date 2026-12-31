@@ -37,7 +37,6 @@ typedef struct {
     const int32_t * prefix;
     size_t prefix_len;
     size_t verified;
-    size_t cropped;
     int eos;
     int cache_hit;
 } lexis_asr_result;

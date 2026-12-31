@@ -419,9 +419,9 @@ fn boundaries_lookahead_and_progressive() -> Result<()> {
             |ev| events.push(ev),
         )?;
         let loud = pcm_samples(800, FRAME);
-        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-        session.push_packet(&loud, true, None, |ev| events.push(ev))?;
-        session.finish(None, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, |ev| events.push(ev))?;
+        session.push_packet(&loud, true, |ev| events.push(ev))?;
+        session.finish(|ev| events.push(ev))?;
 
         let final_ev = events.iter().find_map(|ev| match ev {
             SessionEvent::Final {

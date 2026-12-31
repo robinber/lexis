@@ -18,7 +18,7 @@ use crate::{
     config::{Config, Speech},
     language::LanguagePack,
     progressive::SessionError,
-    prompts::{ContextTooLong, PromptError, TranscriptionMode, WritingProfile, context_text},
+    prompts::{PromptError, TranscriptionMode, WritingProfile, context_text},
     streaming::{RawBackend, RawDecode, RetryDecoder, StreamError},
 };
 
@@ -325,26 +325,24 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
         })
     }
 
-    /// Build a decoder factory for a single call to `DictationSession::open`.
-    /// A rejected profile can be retried with only the caller's terms.
-    /// A successful call consumes the one exclusive model borrow.
+    /// Build the decoder factory of one call to `DictationSession::open`.
+    /// It holds the one exclusive model borrow.
     pub fn decoder_factory<'a>(
         &'a mut self,
         cancelled: &'a AtomicBool,
-    ) -> impl FnMut(
+    ) -> impl FnOnce(
         TranscriptionMode,
         WritingProfile,
         &[String],
     ) -> Result<RetryDecoder<SpeechBackend<'a>>, SessionError>
     + 'a {
-        let mut available = Some(&mut self.engine);
+        let engine = &mut self.engine;
         let language = self.language.as_str();
         let pack = self.pack.as_deref();
         let config = &self.config;
         move |mode, profile, terms| {
             let speech = config.speech;
             let context = context_text(pack, profile);
-            let engine = available.as_deref_mut().ok_or(SessionError::Terminated)?;
             let favoured: Vec<&str> = terms.iter().map(|term| term.trim()).collect();
             TermBias {
                 terms: &favoured,
@@ -354,16 +352,12 @@ impl<M: AsrModel + AsrEngine> SpeechModel<M> {
             }
             .validate(engine.limits())
             .map_err(decode_error)?;
-            match engine.validate_context(&context, model_mode(mode), language, speech.max_tokens) {
-                Ok(()) => {}
-                Err(EngineError::ContextTooLong) => {
-                    return Err(SessionError::ContextTooLong(ContextTooLong::new(
-                        "Writing context exceeds available decoder positions",
-                    )));
-                }
-                Err(err) => return Err(decode_error(err).into()),
-            }
-            let engine = available.take().ok_or(SessionError::Terminated)?;
+            engine
+                .validate_context(&context, model_mode(mode), language, speech.max_tokens)
+                .map_err(|err| match err {
+                    EngineError::ContextTooLong => SessionError::ContextTooLong,
+                    err => decode_error(err).into(),
+                })?;
             let session = engine.session().map_err(decode_error)?;
             Ok(RetryDecoder::new(
                 SpeechBackend {
@@ -444,47 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn new_terms_reuse_features_without_reusing_a_draft() -> Result<(), StreamError> {
-        #[derive(Default)]
-        struct Counter {
-            encodes: usize,
-            calls: Vec<(usize, usize)>,
-        }
-        impl RawBackend for Counter {
-            type Features = ();
-
-            fn encode(&mut self, _: &[u8]) -> Result<(), StreamError> {
-                self.encodes += 1;
-                Ok(())
-            }
-
-            fn decode(
-                &mut self,
-                _: &(),
-                terms: &[String],
-                draft: &[u32],
-            ) -> Result<RawDecode, StreamError> {
-                self.calls.push((terms.len(), draft.len()));
-                Ok(RawDecode {
-                    text: terms.join(" "),
-                    eos: true,
-                    tokens: vec![12, 3],
-                    verified: draft.len(),
-                })
-            }
-        }
-        let mut decoder = RetryDecoder::new(Counter::default(), vec![], true);
-        let pcm = [1, 0];
-        decoder.decode(&pcm, false)?;
-        decoder.replace_terms(vec!["x".into()]);
-        assert_eq!(decoder.decode(&pcm, false)?.text, "x");
-        assert_eq!(decoder.backend().encodes, 1);
-        decoder.decode(&[1, 0, 2, 0], true)?;
-        assert_eq!(decoder.backend().calls, [(0, 0), (1, 0), (1, 2)]);
-        Ok(())
-    }
-
-    #[test]
     fn cached_preview_cannot_outlive_a_cancelled_or_failed_session()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut engine = MockAsr::new("x");
@@ -561,23 +514,10 @@ mod tests {
         )?;
         let oversized = vec!["a".repeat(MockAsr::LIMITS.max_context_bytes)];
         let over_term_limit = vec!["a".repeat(MockAsr::LIMITS.max_context_bytes - 7)];
-        let mut factory = model.decoder_factory(&cancelled);
-        assert!(
-            factory(
-                TranscriptionMode::Clean,
-                WritingProfile::default(),
-                &oversized
-            )
-            .is_err()
-        );
-        assert!(
-            factory(
-                TranscriptionMode::Clean,
-                WritingProfile::default(),
-                &over_term_limit
-            )
-            .is_err()
-        );
+        for terms in [oversized, over_term_limit] {
+            let open = model.decoder_factory(&cancelled);
+            assert!(open(TranscriptionMode::Clean, WritingProfile::default(), &terms).is_err());
+        }
         Ok(())
     }
 
@@ -638,8 +578,8 @@ mod tests {
         let config = fixed(limit_ms);
         let mut model = load(&config)?;
         let cancelled = AtomicBool::new(false);
-        let mut factory = model.decoder_factory(&cancelled);
-        let decoder = factory(TranscriptionMode::Clean, WritingProfile::default(), &[])?;
+        let open = model.decoder_factory(&cancelled);
+        let decoder = open(TranscriptionMode::Clean, WritingProfile::default(), &[])?;
         let stream = StreamConfig {
             segmenter: config.segmenter(TranscriptionMode::Clean)?,
             preview_ms: u32::MAX,
@@ -651,7 +591,7 @@ mod tests {
         assert_eq!(frame.len(), FRAME_BYTES);
         let mut commits = Vec::new();
         while commits.is_empty() {
-            processor.push_packet(&frame, false, None, |update| {
+            processor.push_packet(&frame, false, |update| {
                 if update.kind == UpdateKind::Commit {
                     commits.push(update);
                 }
@@ -680,15 +620,11 @@ mod tests {
             (TranscriptionMode::Verbatim, 0),
         ] {
             let cancelled = AtomicBool::new(false);
-            let mut factory = model.decoder_factory(&cancelled);
-            let mut decoder = factory(mode, WritingProfile::default(), &[])?;
-            assert!(matches!(
-                factory(mode, WritingProfile::default(), &[]),
-                Err(SessionError::Terminated)
-            ));
+            let open = model.decoder_factory(&cancelled);
+            let mut decoder = open(mode, WritingProfile::default(), &[])?;
             decoder.decode(&[1, 0], false)?;
-            decoder.decode(&[1, 0, 2, 0], false)?;
-            assert_eq!(decoder.verified(), verified, "{mode}");
+            let grown = decoder.decode(&[1, 0, 2, 0], false)?;
+            assert_eq!(grown.verified_tokens, verified, "{mode}");
         }
         Ok(())
     }

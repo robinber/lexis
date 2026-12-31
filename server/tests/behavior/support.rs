@@ -50,7 +50,7 @@ pub(crate) fn open_session<R, F>(
 ) -> Result<DictationSession<R>, SessionError>
 where
     R: SegmentRecognizer,
-    F: FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
+    F: FnOnce(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
 {
     DictationSession::open(
         request,
@@ -86,13 +86,13 @@ pub(crate) fn pcm_samples(value: i16, count: usize) -> Vec<u8> {
     out
 }
 
-pub(crate) fn chunk_pcm(pcm: &[u8], sizes: &[usize]) -> Vec<Result<(Vec<u8>, bool), StreamError>> {
+pub(crate) fn chunk_pcm(pcm: &[u8], sizes: &[usize]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < pcm.len() {
         let size = sizes[pos % sizes.len()];
         let end = (pos + size).min(pcm.len());
-        out.push(Ok((pcm[pos..end].to_vec(), true)));
+        out.push(pcm[pos..end].to_vec());
         pos = end;
     }
     out

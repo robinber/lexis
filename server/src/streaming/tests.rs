@@ -15,16 +15,30 @@ fn clean_segmenter() -> Result<Segmenter, StreamError> {
     Config::default().segmenter(TranscriptionMode::Clean)
 }
 
-fn chunk_irregular(pcm: &[u8], sizes: &[usize]) -> Vec<Result<(Vec<u8>, bool), StreamError>> {
+fn chunk_irregular(pcm: &[u8], sizes: &[usize]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < pcm.len() {
         let n = sizes[pos % sizes.len()];
         let end = (pos + n).min(pcm.len());
-        out.push(Ok((pcm[pos..end].to_vec(), true)));
+        out.push(pcm[pos..end].to_vec());
         pos = end;
     }
     out
+}
+
+fn stream_packets(
+    packets: Vec<Vec<u8>>,
+    config: StreamConfig,
+    recognizer: impl SegmentRecognizer,
+) -> Result<Vec<Update>, StreamError> {
+    let mut processor = StreamProcessor::new(config, recognizer)?;
+    let mut updates = Vec::new();
+    for packet in packets {
+        processor.push_packet(&packet, true, |u| updates.push(u))?;
+    }
+    processor.finish(|u| updates.push(u))?;
+    Ok(updates)
 }
 
 #[test]
@@ -37,7 +51,6 @@ fn long_stream_splits_on_nine_second_limit() -> Result<(), StreamError> {
             chunk_irregular(&pcm, &[333, 77, 640]),
             cfg,
             FnRecognizer(|buf: &[u8], _| Ok(DecodedSegment::normal(buf.len().to_string()))),
-            None,
         )?;
         let commits: Vec<&Update> = updates
             .iter()
@@ -78,7 +91,6 @@ fn quiet_tail_skips_asr_and_preserves_offsets() -> Result<(), StreamError> {
                 }
                 Ok(DecodedSegment::normal("ok"))
             }),
-            None,
         )?;
         let commits: Vec<&Update> = updates
             .iter()
@@ -96,18 +108,14 @@ fn quiet_tail_skips_asr_and_preserves_offsets() -> Result<(), StreamError> {
 
 #[test]
 fn digital_silence_never_invokes_recognizer() -> Result<(), StreamError> {
-    let packets: Vec<Result<(Vec<u8>, bool), StreamError>> = (0..50)
-        .map(|_| Ok((vec![0u8; FRAME_BYTES], true)))
-        .collect();
     let mut called = false;
     let updates = stream_packets(
-        packets,
+        vec![vec![0u8; FRAME_BYTES]; 50],
         StreamConfig::new(segmenter(Policy::Pause)?),
         FnRecognizer(|_: &[u8], _| {
             called = true;
             Ok(DecodedSegment::normal("unexpected"))
         }),
-        None,
     )?;
     assert!(!called);
     let commits: Vec<&str> = updates
@@ -211,20 +219,20 @@ fn preview_cadence_and_backlog_suppression() -> Result<(), StreamError> {
     let mut events = Vec::new();
     // 12 frames = 240 ms; suppress preview with backlog_empty = false.
     for _ in 0..12 {
-        processor.push_packet(&frame, false, None, |u| events.push(u))?;
+        processor.push_packet(&frame, false, |u| events.push(u))?;
     }
     assert!(events.is_empty());
     // Next frame with empty backlog fires the first preview.
-    processor.push_packet(&frame, true, None, |u| events.push(u))?;
+    processor.push_packet(&frame, true, |u| events.push(u))?;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, UpdateKind::Preview);
     assert_eq!(events[0].end, 13 * FRAME);
     // Next 23 frames (460 ms < 480 ms) produce no preview; 24th frame (480 ms) fires.
     for _ in 0..23 {
-        processor.push_packet(&frame, true, None, |u| events.push(u))?;
+        processor.push_packet(&frame, true, |u| events.push(u))?;
     }
     assert_eq!(events.len(), 1);
-    processor.push_packet(&frame, true, None, |u| events.push(u))?;
+    processor.push_packet(&frame, true, |u| events.push(u))?;
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].end, 37 * FRAME);
     Ok(())
@@ -248,8 +256,8 @@ fn each_due_preview_uses_new_audio_and_a_cut_wins_over_the_last_preview() -> Res
             }),
         )?;
         for _ in 0..(9 * RATE / FRAME) {
-            processor.push_packet(&frame, true, None, |u| updates.push(u))?;
-            processor.push_packet(&[], true, None, |u| updates.push(u))?;
+            processor.push_packet(&frame, true, |u| updates.push(u))?;
+            processor.push_packet(&[], true, |u| updates.push(u))?;
         }
         assert_eq!(calls.len(), count);
         assert_eq!(updates.len(), count);
@@ -278,7 +286,6 @@ fn quiet_frames_keep_the_preview_that_can_confirm_a_sentence() -> Result<(), Str
             calls.push((buf.len() / FRAME_BYTES, final_decode));
             Ok(DecodedSegment::normal("draft"))
         }),
-        None,
     )?;
     let previews: Vec<_> = events
         .iter()
@@ -300,7 +307,6 @@ fn pause_cut_takes_priority_over_a_due_preview() -> Result<(), StreamError> {
             chunk_irregular(&pcm, &[FRAME_BYTES]),
             StreamConfig::new(Segmenter::new(policy, 720, 9000, 440, 115.0)?),
             FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("draft"))),
-            None,
         )?;
         assert_eq!(events[0], Update::preview(0, 12 * FRAME, "draft"));
         if policy == Policy::Pause {
@@ -328,7 +334,6 @@ fn release_after_quiet_preview_decodes_all_samples() -> Result<(), StreamError> 
             assert_eq!(buf, &pcm[..buf.len()]);
             Ok(DecodedSegment::normal("draft"))
         }),
-        None,
     )?;
     assert_eq!(
         calls,
@@ -355,7 +360,6 @@ fn quiet_frames_do_not_hide_new_speech_or_delay_an_empty_preview() -> Result<(),
             chunk_irregular(&pcm, &[FRAME_BYTES]),
             StreamConfig::new(clean_segmenter()?),
             FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal(text))),
-            None,
         )?;
         assert_eq!(events[0], Update::preview(0, 12 * FRAME, text));
         assert_eq!(events[1], Update::preview(0, 36 * FRAME, text));
@@ -528,42 +532,27 @@ fn stream_processor_errors_are_strictly_terminal() -> Result<(), StreamError> {
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("ok"))),
     )?;
     let mut events = Vec::new();
-    let mut flushed = false;
-    let mut obs = |_frame: &[u8], flush: bool| {
-        if flush {
-            flushed = true;
-        }
-    };
-    proc.push_packet(&pcm_sample(900, FRAME), false, Some(&mut obs), |u| {
-        events.push(u)
-    })?;
-    let err = proc.push_packet(&vec![0u8; FRAME_BYTES + 1], true, Some(&mut obs), |u| {
-        events.push(u)
-    });
+    proc.push_packet(&pcm_sample(900, FRAME), false, |u| events.push(u))?;
+    let err = proc.push_packet(&vec![0u8; FRAME_BYTES + 1], true, |u| events.push(u));
     assert!(matches!(err, Err(StreamError::PacketTooLarge { .. })));
     assert_eq!(
-        proc.push_packet(&pcm_sample(900, FRAME), true, Some(&mut obs), |u| {
-            events.push(u)
-        }),
+        proc.push_packet(&pcm_sample(900, FRAME), true, |u| events.push(u)),
         Err(StreamError::Terminated)
     );
     assert_eq!(
-        proc.finish(Some(&mut obs), |u| events.push(u)),
+        proc.finish(|u| events.push(u)),
         Err(StreamError::Terminated)
     );
     // Cancelling after an error must not clear the terminal error state.
     proc.cancel();
     assert_eq!(
-        proc.push_packet(&pcm_sample(900, FRAME), true, Some(&mut obs), |u| {
-            events.push(u)
-        }),
+        proc.push_packet(&pcm_sample(900, FRAME), true, |u| events.push(u)),
         Err(StreamError::Terminated)
     );
     assert_eq!(
-        proc.finish(Some(&mut obs), |u| events.push(u)),
+        proc.finish(|u| events.push(u)),
         Err(StreamError::Terminated)
     );
-    assert!(!flushed);
     assert!(events.is_empty());
     Ok(())
 }
@@ -578,10 +567,10 @@ fn stream_processor_cancel_and_finish_are_idempotent_no_ops() -> Result<(), Stre
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("ok"))),
     )?;
     let mut events = Vec::new();
-    cancelled.push_packet(&frame, false, None, |u| events.push(u))?;
+    cancelled.push_packet(&frame, false, |u| events.push(u))?;
     cancelled.cancel();
-    cancelled.push_packet(&frame, true, None, |u| events.push(u))?;
-    cancelled.finish(None, |u| events.push(u))?;
+    cancelled.push_packet(&frame, true, |u| events.push(u))?;
+    cancelled.finish(|u| events.push(u))?;
     assert!(events.is_empty());
 
     // Finish transitions to closed; subsequent pushes, finish, and cancel emit nothing.
@@ -590,21 +579,20 @@ fn stream_processor_cancel_and_finish_are_idempotent_no_ops() -> Result<(), Stre
         FnRecognizer(|_: &[u8], _| Ok(DecodedSegment::normal("ok"))),
     )?;
     let mut closed_events = Vec::new();
-    closed.push_packet(&frame, false, None, |u| closed_events.push(u))?;
-    closed.finish(None, |u| closed_events.push(u))?;
+    closed.push_packet(&frame, false, |u| closed_events.push(u))?;
+    closed.finish(|u| closed_events.push(u))?;
     let count_after_finish = closed_events.len();
     assert_eq!(count_after_finish, 2);
-    closed.push_packet(&frame, true, None, |u| closed_events.push(u))?;
-    closed.finish(None, |u| closed_events.push(u))?;
+    closed.push_packet(&frame, true, |u| closed_events.push(u))?;
+    closed.finish(|u| closed_events.push(u))?;
     closed.cancel();
-    closed.finish(None, |u| closed_events.push(u))?;
+    closed.finish(|u| closed_events.push(u))?;
     assert_eq!(closed_events.len(), count_after_finish);
     Ok(())
 }
 
 #[test]
-fn retry_decoder_cache_hit_and_replace_terms_final_decode_reuse_features() -> Result<(), StreamError>
-{
+fn retry_decoder_cache_hit_and_final_retry_reuse_features() -> Result<(), StreamError> {
     #[derive(Default)]
     struct CountingBackend {
         encodes: usize,
@@ -656,13 +644,14 @@ fn retry_decoder_cache_hit_and_replace_terms_final_decode_reuse_features() -> Re
     assert_eq!(decoder.backend().encodes, 1);
     assert_eq!(decoder.backend().decodes, 1);
 
-    // Replacing terms invalidates cached text while reusing cached encoder features on final decode.
-    decoder.replace_terms(vec!["fail".to_owned()]);
+    // A final decode that needs a retry reuses the features of the last preview.
+    let mut decoder = RetryDecoder::new(CountingBackend::default(), vec!["fail".to_owned()], true);
+    assert!(!decoder.decode(&pcm, false)?.valid);
     let retried = decoder.decode(&pcm, true)?;
     assert_eq!(retried.status, SegmentStatus::RetriedEmpty);
     assert_eq!(retried.text, format!("ok:{}:", pcm.len()));
     assert_eq!(decoder.backend().encodes, 1);
-    assert_eq!(decoder.backend().decodes, 3);
+    assert_eq!(decoder.backend().decodes, 2);
 
     // Final decode cleared the cached segment, so the next segment encodes fresh.
     let fresh = decoder.decode(&pcm, false)?;
@@ -672,62 +661,27 @@ fn retry_decoder_cache_hit_and_replace_terms_final_decode_reuse_features() -> Re
 }
 
 #[test]
-fn push_packet_aligned_and_split_packets_produce_identical_frames_and_events()
--> Result<(), StreamError> {
+fn aligned_and_split_packets_produce_identical_events() -> Result<(), StreamError> {
     let mut pcm = Vec::with_capacity(FRAME_BYTES * 25);
     for idx in 0..25 {
         pcm.extend_from_slice(&pcm_sample(300 + (idx as i16) * 10, FRAME));
     }
-    let make_cfg = || -> Result<StreamConfig, StreamError> {
+    let run = |sizes: &[usize]| {
         let mut cfg = StreamConfig::new(segmenter(Policy::Pause)?);
         cfg.first_preview_ms = Some(240);
         cfg.preview_ms = 480;
-        Ok(cfg)
+        stream_packets(
+            chunk_irregular(&pcm, sizes),
+            cfg,
+            FnRecognizer(|buf: &[u8], fin| Ok(DecodedSegment::normal(format!("{fin}:{buf:?}")))),
+        )
     };
-
-    // Aligned fast path: every packet is exactly FRAME_BYTES with empty pending buffer.
-    let mut aligned_frames = Vec::new();
-    let mut aligned_events = Vec::new();
-    {
-        let mut proc = StreamProcessor::new(
-            make_cfg()?,
-            FnRecognizer(|buf: &[u8], fin| {
-                Ok(DecodedSegment::normal(format!("{fin}:{}", buf.len())))
-            }),
-        )?;
-        let mut obs = |frame: &[u8], flush: bool| {
-            aligned_frames.push((frame.to_vec(), flush));
-        };
-        for chunk in pcm.chunks(FRAME_BYTES) {
-            proc.push_packet(chunk, true, Some(&mut obs), |u| aligned_events.push(u))?;
-        }
-        proc.finish(Some(&mut obs), |u| aligned_events.push(u))?;
-    }
-
-    // Split buffered path: irregular chunks crossing FRAME_BYTES boundaries.
-    let mut split_frames = Vec::new();
-    let mut split_events = Vec::new();
-    {
-        let mut proc = StreamProcessor::new(
-            make_cfg()?,
-            FnRecognizer(|buf: &[u8], fin| {
-                Ok(DecodedSegment::normal(format!("{fin}:{}", buf.len())))
-            }),
-        )?;
-        let mut obs = |frame: &[u8], flush: bool| {
-            split_frames.push((frame.to_vec(), flush));
-        };
-        for item in chunk_irregular(&pcm, &[100, 540, 333, 77, 640]) {
-            let (chunk, backlog_empty) = item?;
-            proc.push_packet(&chunk, backlog_empty, Some(&mut obs), |u| {
-                split_events.push(u)
-            })?;
-        }
-        proc.finish(Some(&mut obs), |u| split_events.push(u))?;
-    }
-
-    assert_eq!(aligned_frames, split_frames);
-    assert_eq!(aligned_events, split_events);
+    let aligned = run(&[FRAME_BYTES])?;
+    assert_eq!(
+        aligned.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        [UpdateKind::Preview, UpdateKind::Commit, UpdateKind::End]
+    );
+    assert_eq!(aligned, run(&[100, 540, 333, 77, 640])?);
     Ok(())
 }
 
@@ -877,7 +831,7 @@ fn invalid_preview_keeps_previous_draft_without_emitting_blank() -> Result<(), S
     let frame = pcm_sample(800, FRAME);
     let mut previews = Vec::new();
     for _ in 0..3 {
-        processor.push_packet(&frame, true, None, |u| {
+        processor.push_packet(&frame, true, |u| {
             if u.kind == UpdateKind::Preview {
                 previews.push(u.text);
             }

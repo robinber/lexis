@@ -177,7 +177,7 @@ pub(super) fn run_session<R: SegmentRecognizer>(
     pack: Option<Arc<LanguagePack>>,
     corrector: Option<Arc<dyn ProofreadBackend>>,
     config: &Config,
-    make_decoder: impl FnMut(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
+    make_decoder: impl FnOnce(TranscriptionMode, WritingProfile, &[String]) -> Result<R, SessionError>,
 ) -> Result<()> {
     let Job {
         open,
@@ -228,9 +228,9 @@ pub(super) fn run_session<R: SegmentRecognizer>(
             match command {
                 Command::Audio(pcm) => {
                     // Pending audio and a pending Finish both suppress previews.
-                    session.push_audio_chunk(&pcm, input.is_empty(), None, emit)?;
+                    session.push_audio_chunk(&pcm, input.is_empty(), emit)?;
                 }
-                Command::Finish => return session.finish(None, emit),
+                Command::Finish => return session.finish(emit),
             }
         }
         session.cancel(|_| {})
@@ -249,7 +249,7 @@ fn session_message(error: &SessionError) -> &'static str {
         SessionError::TranscriptTooLong => "Transcript too long",
         SessionError::InvalidPreviewInterval => "Preview intervals must be positive integers",
         SessionError::CorrectionNotLoaded => "Correction requested but no proofreader is loaded",
-        SessionError::ContextTooLong(_) => "Writing context exceeds available decoder positions",
+        SessionError::ContextTooLong => "Writing context exceeds available decoder positions",
         SessionError::Prompt(_) => "Invalid writing context",
         SessionError::Stream(StreamError::UnpairedTrailingByte) => {
             "Unpaired byte at end of PCM16 stream"

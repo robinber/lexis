@@ -160,8 +160,6 @@ pub struct AsrOutput {
     pub eos: bool,
     /// Number of leading draft tokens confirmed by the decoder.
     pub verified: usize,
-    /// Number of stale speculative cache entries removed.
-    pub cropped: usize,
     /// Whether this session reused the exact PCM encoder features.
     pub cache_hit: bool,
 }
@@ -173,7 +171,6 @@ impl fmt::Debug for AsrOutput {
             .field("prefix_len", &self.prefix.len())
             .field("eos", &self.eos)
             .field("verified", &self.verified)
-            .field("cropped", &self.cropped)
             .field("cache_hit", &self.cache_hit)
             .finish_non_exhaustive()
     }
@@ -441,13 +438,6 @@ impl Backend for MockAsr {
                 .map(|ch| u32::from(ch) + 1)
                 .collect(),
             verified,
-            cropped: if self.fixture.chars().nth(verified).is_some()
-                && verified + 1 < request.max_tokens
-            {
-                request.draft.len().saturating_sub(verified + 1)
-            } else {
-                0
-            },
             cache_hit,
         })
     }
@@ -567,7 +557,6 @@ mod tests {
             prefix: vec![],
             eos: true,
             verified: 0,
-            cropped: 0,
             cache_hit: false,
         }
     }
@@ -703,16 +692,16 @@ mod tests {
         assert!(first.eos);
         req.draft = &first.tokens;
         let same = session.transcribe(req, Control::default())?;
-        assert_eq!((same.verified, same.cropped), (4, 0));
+        assert_eq!(same.verified, 4);
         let mut wrong = first.tokens.clone();
         wrong[1] = 0;
         req.draft = &wrong;
         let mismatch = session.transcribe(req, Control::default())?;
-        assert_eq!((mismatch.verified, mismatch.cropped), (1, 2));
+        assert_eq!(mismatch.verified, 1);
         assert_eq!(mismatch.tokens, first.tokens);
         req.max_tokens = 1;
         let limited = session.transcribe(req, Control::default())?;
-        assert_eq!((limited.verified, limited.cropped), (1, 0));
+        assert_eq!(limited.verified, 1);
         assert_eq!(limited.tokens.len(), 1);
         assert!(!limited.eos);
         Ok(())
